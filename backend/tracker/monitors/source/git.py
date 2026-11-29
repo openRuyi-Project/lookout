@@ -9,9 +9,11 @@ or a changed parser environment requires a full reconciliation.
 Following nv.py, subprocess calls and pure parsing are separate for testability.
 """
 import hashlib
+import io
 import re
 import subprocess
 import time
+from itertools import batched
 from pathlib import Path
 
 from tracker.monitors.schedule import Schedule
@@ -36,13 +38,13 @@ def head(repo, git='git'):
     return value.strip() if value else None, error
 
 
-def packages(repo, revision='HEAD', git='git'):
-    """Complete source-package directory names from regular SPEC blobs at one revision."""
+def spec_catalogue(repo, revision='HEAD', git='git'):
+    """Map each source package to its preferred regular blob, if present."""
     listing, error = _git_text(['-C', repo, 'ls-tree', '-r', '-z', '--full-tree',
                                 revision, '--', 'SPECS'], git)
     if error or listing is None:
         return None, error
-    names = set()
+    catalogue = {}
     for record in listing.split('\0'):
         if not record:
             continue
@@ -54,8 +56,11 @@ def packages(repo, revision='HEAD', git='git'):
         if (fields[0] in ('100644', '100755') and fields[1] == 'blob'
                 and len(parts) == 3 and parts[0] == 'SPECS'
                 and parts[1] and parts[2].endswith('.spec')):
-            names.add(parts[1])
-    return sorted(names), None
+            name = parts[1]
+            catalogue.setdefault(name, None)
+            if parts[2] == f'{name}.spec' and re.fullmatch(r'[A-Za-z0-9_.+-]+', name):
+                catalogue[name] = fields[2]
+    return catalogue, None
 
 
 def is_ancestor(repo, previous, current, git='git'):
@@ -205,6 +210,49 @@ def read_spec(repo, name, git='git', *, revision='HEAD'):
     if data is None or len(data) > _SIZE_LIMIT:
         return None
     return data
+
+
+def _batch_blobs(repo, oids, git):
+    """Read immutable blobs; never request contents before admitting their sizes."""
+    def run(mode, objects):
+        return subprocess.run([git, '-C', repo, 'cat-file', mode],
+                              input=b'\n'.join(objects) + b'\n', capture_output=True,
+                              timeout=60, check=True).stdout
+
+    result = {}
+    try:
+        sizes = {}
+        for oid, header in zip(oids, run('--batch-check', oids).splitlines(), strict=True):
+            fields = header.split()
+            if len(fields) == 3 and fields[:2] == [oid, b'blob']:
+                size = int(fields[2])
+                if 0 <= size <= _SIZE_LIMIT:
+                    sizes[oid] = size
+        if sizes:
+            stream = io.BytesIO(run('--batch', sizes))
+            for oid, size in sizes.items():
+                expected = oid + b' blob ' + str(size).encode() + b'\n'
+                if stream.readline() != expected:
+                    break
+                data = stream.read(size)
+                if len(data) != size or stream.read(1) != b'\n':
+                    break
+                result[oid] = data
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass  # Unconfirmed objects use the single-package reader.
+    return result
+
+
+def spec_contents(repo, names, catalogue, git, revision):
+    # At most 16 MiB of admitted payload per Git response.
+    for group in batched(names, 16):
+        preferred = {name: oid.encode('ascii') for name in group
+                     if (oid := catalogue.get(name))}
+        contents = (_batch_blobs(repo, dict.fromkeys(preferred.values()), git)
+                    if len(preferred) > 1 else {})
+        for name in group:
+            data = contents.get(preferred.get(name))
+            yield name, data if data is not None else read_spec(repo, name, git=git, revision=revision)
 
 
 def declared_checks(data):

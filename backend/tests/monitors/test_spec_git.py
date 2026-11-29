@@ -239,3 +239,24 @@ def test_oversized_blob_is_rejected_before_content_allocation(monkeypatch, size)
     monkeypatch.setattr(sg.subprocess, 'run', run)
     assert sg._git_bytes(['-C', '/repo', 'cat-file', '-p', 'fixed:SPECS/pkg/pkg.spec']) is None
     assert len(calls) == 1
+
+
+def test_batch_matches_single_reads_at_pinned_commit(tmp_path):
+    def git(*args):
+        return subprocess.check_output(['git', '-C', tmp_path, *args]).decode().strip()
+
+    git('init', '-q')
+    for name, file, data in [('alpha', 'alpha', b'a\n\x00b'), ('empty', 'empty', b''),
+                             ('alias', 'other', b'fallback'), ('dup', 'dup', b'a\n\x00b'),
+                             ('large', 'large', b'x' * (sg._SIZE_LIMIT + 1))]:
+        directory = tmp_path / 'SPECS' / name
+        directory.mkdir(parents=True)
+        (directory / f'{file}.spec').write_bytes(data)
+    git('add', '.')
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'fixture')
+    revision = git('rev-parse', 'HEAD')
+    catalogue, error = sg.spec_catalogue(tmp_path, revision)
+    assert not error
+    expected = {n: sg.read_spec(tmp_path, n, revision=revision) for n in catalogue}
+    assert expected['large'] is None and expected['empty'] == b''
+    assert dict(sg.spec_contents(tmp_path, sorted(catalogue), catalogue, 'git', revision)) == expected

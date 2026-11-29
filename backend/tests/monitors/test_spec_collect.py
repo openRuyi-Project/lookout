@@ -159,7 +159,7 @@ def test_macro_failure_retains_prior_evidence_and_success_times(config, tmp_path
     state.commit(db, old, previous=state.read_cached(db))
     monkeypatch.setattr(spec_git, 'fetch', lambda *_a, **_kw: (True, None))
     monkeypatch.setattr(spec_git, 'head', lambda *_a, **_kw: ('new-head', None))
-    monkeypatch.setattr(spec_git, 'packages', lambda *_a, **_kw: (['bash'], None))
+    monkeypatch.setattr(spec_git, 'spec_catalogue', lambda *_a, **_kw: ({'bash': None}, None))
     monkeypatch.setattr(spec_git, 'changelogs', lambda *_a, **_kw: ({'bash': [cl('new-head')]}, None))
     def broken_macros(*_a, **_kw):
         raise spec_git.MacroReadError(failure)
@@ -197,7 +197,7 @@ def test_macro_admission_failure_retains_the_entire_batch(config, tmp_path, monk
     state.commit(db, old, previous=state.read_cached(db))
     monkeypatch.setattr(spec_git, 'fetch', lambda *a, **k: (True, None))
     monkeypatch.setattr(spec_git, 'head', lambda *a, **k: ('new-head', None))
-    monkeypatch.setattr(spec_git, 'packages', lambda *a, **k: (['bash', 'gcc'], None))
+    monkeypatch.setattr(spec_git, 'spec_catalogue', lambda *a, **k: ({'bash': None, 'gcc': None}, None))
     monkeypatch.setattr(spec_git, 'changelogs', lambda *a, **k: ({}, None))
     data = b'%fixture 1\n'
     macro = ({'sha256': hashlib.sha256(data).hexdigest()}, data)

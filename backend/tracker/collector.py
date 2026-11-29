@@ -244,7 +244,7 @@ def _check_retry(fact):
     return any(check.get('error') for check in checks.values())
 
 
-def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.describe, *, observed_at=None, tree_head=None):
+def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.describe, *, observed_at=None, tree_head=None, catalogue=None):
     """Parse pinned inputs; cache identity is independent of display history."""
     spec = config['spec']
     repo, git = spec['repo'], spec.get('git', 'git')
@@ -259,12 +259,11 @@ def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.desc
     origin = {k: spec.get(k) for k in ('url', 'branch', 'source_url_template')}
     observed_at = observed_at or now
     result = {}
-    for name in names:
+    for name, data in spec_git.spec_contents(repo, names, catalogue or {}, git, tree_head or 'HEAD'):
         previous = old_specs.get(name, {})
         entries = logs.get(name, [])
         head = tree_head or (entries[0]['commit'] if entries else None)
         source_names = spec.get('local_sources', {}).get(name, [])
-        data = spec_git.read_spec(repo, name, git=git, revision=tree_head or 'HEAD')
         input_fingerprint = None
         try:
             inputs = {'local_sources': spec_git.read_local_sources(repo, name, source_names, git, revision=tree_head or 'HEAD')} if source_names else {}
@@ -346,11 +345,12 @@ def check_specs(config, db, describe=native_spec.describe):
         if ok or offline:
             error = head_error
             if not error and head:
+                catalogue = None
                 if prior.get('catalog_head') == head:
                     names = list(specs)
                 else:
-                    names, error = spec_git.packages(repo, head, git)
-                names = names if names is not None else []
+                    catalogue, error = spec_git.spec_catalogue(repo, head, git)
+                    names = sorted(catalogue or {})
                 try:
                     runtime = native_spec.runtime_identity()
                 except native_spec.MacroInputError as failure:
@@ -399,7 +399,7 @@ def check_specs(config, db, describe=native_spec.describe):
                     try:
                         refreshed = refresh_specs(config, specs, sorted(selected), logs, now, describe,
                                                   observed_at=prior['fetched_at'] if offline else now,
-                                                  tree_head=head)
+                                                  tree_head=head, catalogue=catalogue)
                     except (spec_git.MacroReadError, native_spec.MacroInputError) as failure:
                         error = str(failure)
                     else:

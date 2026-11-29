@@ -125,14 +125,14 @@ def test_pinned_tree_counts_only_regular_direct_spec_blobs(repository):
     (link / 'package.spec').symlink_to('../../binutils/package.spec')
     write('new-package')
     commit()
-    assert source_git.packages(str(repo), old) == (['binutils', 'git-only', 'invalid-spec'], None)
-    assert source_git.packages(str(repo)) == (['binutils', 'git-only', 'invalid-spec', 'new-package'], None)
+    assert set(source_git.spec_catalogue(str(repo), old)[0]) == {'binutils', 'git-only', 'invalid-spec'}
+    assert set(source_git.spec_catalogue(str(repo))[0]) == {'binutils', 'git-only', 'invalid-spec', 'new-package'}
 
 
 @pytest.mark.parametrize('listing,error', [(None, 'git exited 128'), ('malformed\0', None)])
 def test_unconfirmed_tree_is_not_an_empty_catalogue(monkeypatch, listing, error):
     monkeypatch.setattr(source_git, '_git_text', lambda *args, **kwargs: (listing, error))
-    names, failure = source_git.packages('/fixture')
+    names, failure = source_git.spec_catalogue('/fixture')
     assert names is None and failure
 
 
@@ -174,7 +174,7 @@ def test_list_detail_batch_export_and_ui_share_package_identity(repository, tmp_
     assert client.get('/api/v2/packages:batchGet', params={'names': ['LICENSES']}).status_code == 404
 
 
-@pytest.mark.parametrize('failed_step', ['fetch', 'packages', 'read_macros'])
+@pytest.mark.parametrize('failed_step', ['fetch', 'spec_catalogue', 'read_macros'])
 def test_failed_refresh_retains_catalogue_and_evidence(repository, monkeypatch, failed_step):
     repo, _, write, commit, _, poll = repository
     first = poll()
@@ -216,7 +216,7 @@ def test_git_rename_and_addition_do_not_wait_for_obs(repository):
 def test_unchanged_revision_reuses_complete_catalogue(repository, monkeypatch):
     _, _, _, _, _, poll = repository
     first = poll()
-    monkeypatch.setattr(source_git, 'packages', lambda *args, **kwargs: pytest.fail('unchanged tree'))
+    monkeypatch.setattr(source_git, 'spec_catalogue', lambda *args, **kwargs: pytest.fail('unchanged tree'))
     second = poll()
     assert second['components']['spec_git']['catalog_head'] == first['components']['spec_git']['catalog_head']
     assert second['components']['spec_git']['selected_packages'] == 1  # failed parse only
