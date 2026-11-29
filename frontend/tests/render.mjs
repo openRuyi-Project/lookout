@@ -297,6 +297,7 @@ mock.listen(serving ? 8099 : 0, '127.0.0.1'); await once(mock, 'listening');
 const reserve = createServer(); reserve.listen(0, '127.0.0.1'); await once(reserve, 'listening');
 const port = serving ? 8080 : reserve.address().port; await new Promise(resolve => reserve.close(resolve));
 const child = spawn(process.execPath, ['server.mjs'], {env: {...process.env,
+  LOOKOUT_SERVER_TIMING: process.env.LOOKOUT_SERVER_TIMING ?? '1',
   HOST: '127.0.0.1', PORT: String(port), TRACKER_API_URL: `http://127.0.0.1:${mock.address().port}`}, stdio: ['ignore', 'pipe', 'pipe']});
 let logs = ''; child.stdout.on('data', chunk => logs += chunk); child.stderr.on('data', chunk => logs += chunk);
 async function read(path, cookie) {
@@ -865,13 +866,18 @@ try {
   assert.equal(prohibited.headers['content-encoding'],undefined);assert.deepEqual(prohibited.body,identity.body);
   const validated=await wire('/',{'If-None-Match':etag,'Accept-Encoding':'gzip'});
   assert.equal(validated.status,304);assert.equal(validated.body.length,0);assert.equal(validated.headers.etag,etag);
+  const timing = validated.headers['server-timing'];
+  if (process.env.LOOKOUT_SERVER_TIMING === '0') assert.equal(timing, undefined);
+  else assert.match(timing, /^api;dur=\d+\.\d+, key;dur=\d+\.\d+$/);
   assert.equal(validated.headers['cache-control'],'private, no-cache');assert.match(validated.headers.vary,/Cookie/);
   assert.equal((await wire('/',{'If-None-Match':'"not-this", '+etag.slice(2)})).status,304);
   const themed=await wire('/',{'If-None-Match':etag,Cookie:'theme=dark'});assert.equal(themed.status,200);assert.notEqual(themed.headers.etag,etag);
   assert.notEqual(fingerprint(themed), fingerprint(identity));
   assert.equal((await wire('/?q=success',{'If-None-Match':etag})).status,200);
   packages[0].current='2.0.1';
-  const changed=await wire('/',{'If-None-Match':etag});assert.equal(changed.status,200);assert.notEqual(changed.headers.etag,etag);
+  const changed=await wire('/',{'If-None-Match':etag});
+  if (process.env.LOOKOUT_SERVER_TIMING !== '0') assert.match(changed.headers['server-timing'], /, render;dur=\d+\.\d+$/);
+  assert.equal(changed.status,200);assert.notEqual(changed.headers.etag,etag);
   assert.notEqual(fingerprint(changed), fingerprint(identity));
   packages[0].current='2.0';
   const cssPath=identity.body.toString().match(/href="(\/_astro\/[^"]+\.css)"/)[1];
