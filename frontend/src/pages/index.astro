@@ -28,7 +28,7 @@ const hasSelection = data && [...data.controls.navigation, ...data.controls.choi
           <Pagination page={data} label="Pages above results"/>
         </div>
       </div>
-      <Table table={data.table}/>
+      <Table table={data.table} listingQuery={Astro.url.search}/>
       {data.pagination.length > 0 && <div class="results-toolbar"><Pagination page={data} label="Pages below results"/></div>}
       <div class="collection-meta"><Fields fields={data.meta} compact/></div>
     </section> : <div role="alert" class="notice">{status === 422 ? 'Invalid filter selection.' : 'Snapshot unavailable.'} <a href="/">Packages</a></div>}

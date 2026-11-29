@@ -491,7 +491,7 @@ try {
   }
   const activityRow = listing.match(/<tr data-key="success"[^]*?<\/tr>/)[0];
   for (const [kind, title, count] of [['pr', 'Open pull requests', 2], ['issue', 'Open issues', 1]]) {
-    const counter = activityRow.match(new RegExp(`<a href="/packages/success#github-${kind}"[^]*?</a>`))[0];
+    const counter = activityRow.match(new RegExp(`<a href="/packages/success\\?list=#github-${kind}"[^]*?</a>`))[0];
     assert.ok(counter.includes(`aria-label="success: ${title}: ${count}"`));
     assert.match(counter, /class="document-icon"/);
     assert.ok(counter.endsWith(`</span>${count}</a>`));
@@ -499,6 +499,26 @@ try {
   }
   assert.doesNotMatch(listing.match(/<tr data-key="ahead"[^]*?<\/tr>/)[0], /#github-/);
   const subset = await read(filtered([[['maintenance', 'Outdated'], ['maintenance', 'Advisory']]]));
+  const listingQuery = '?select=maintenance%3DOutdated&select=maintenance%3DAdvisory&per_page=1&page=2';
+  const selectedPage = await read('/' + listingQuery);
+  const link = selectedPage.match(/href="(\/packages\/([^/?#"]+)\?list=[^"#]+)"/);
+  assert.ok(link, 'package link carries the selected listing');
+  const returnLink = (await read(link[1])).match(/class="back" href="([^"]+)"/)[1].replaceAll('&amp;', '&');
+  assert.equal(returnLink, '/' + listingQuery + '#pkg-' + link[2]);
+  assert.ok((await read(returnLink)).includes(`id="pkg-${link[2]}"`));
+  const position = packages.findIndex(pkg => pkg.name === link[2]);
+  assert.notEqual(position, -1);
+  const [removed] = packages.splice(position, 1);
+  try {
+    const latest = rowKeys(await read(returnLink));
+    assert.equal(latest.size, 1);
+    assert.ok(!latest.has(removed.name));
+  } finally {
+    packages.splice(position, 0, removed);
+  }
+  for (const suffix of ['', '?list=%2F%2Fother.example']) {
+    assert.match(await read('/packages/success' + suffix), /class="back" href="\/"/);
+  }
   const outdatedKeys = rowKeys(await read(filtered([[['maintenance', 'Outdated']]])));
   const advisoryKeys = rowKeys(await read(filtered([[['maintenance', 'Advisory']]])));
   assert.deepEqual(rowKeys(subset), outdatedKeys.union(advisoryKeys));
@@ -516,7 +536,7 @@ try {
   const failedRow = listing.match(/<tr data-key="check-error"[^]*?<\/tr>/)[0];
   const failedCells = [...failedRow.matchAll(/<t[hd]\b[^>]*>([^]*?)<\/t[hd]>/g)].map(match => match[1]);
   assert.doesNotMatch(failedCells[0], />CheckFailed</);
-  assert.match(failedCells[1], /href="\/packages\/check-error#check-version"[^>]*>CheckFailed</);
+  assert.match(failedCells[1], /href="\/packages\/check-error\?list=#check-version"[^>]*>CheckFailed</);
 
   const errorPage = await read('/packages/check-error');
   for (const page of [listing, errorPage]) {
@@ -609,7 +629,7 @@ try {
   assert.deepEqual(rowKeys(await read(formURL(errorChoice))), rowKeys(listing));
   const packageRows = name => listing.match(new RegExp(`<tr data-key="${name}"[^]*?</tbody>`))?.[0] ?? '';
   const row = name => listing.match(new RegExp(`<tr data-key="${name}"[^]*?</tr>`))?.[0] ?? '';
-  assert.match(row('success'), /class="column-value"[^]*?>2\.0<[^]*?>→<[^]*?href="\/packages\/success#version"[^]*?tone-normal[^]*?>2\.1</);
+  assert.match(row('success'), /class="column-value"[^]*?>2\.0<[^]*?>→<[^]*?href="\/packages\/success\?list=#version"[^]*?tone-normal[^]*?>2\.1</);
   assert.match(row('success'), /data-appearance="buildsystem%3Acustom"/);
   assert.doesNotMatch(row('success'), /#build/);
   const successfulBuilds = [...row('success').matchAll(/<td class="column-status">[^]*?<\/td>/g)];
@@ -621,7 +641,7 @@ try {
   for (const version of ['1.9', '1.8', '1.7']) assert.ok(row('failed').includes(`>${version}</a>`));
   assert.doesNotMatch(listing, /9\.9-shared/);
   assert.match(row('failed'), /tone-negative/);
-  assert.match(row('failed'), /href="\/packages\/failed#check-version"/);
+  assert.match(row('failed'), /href="\/packages\/failed\?list=#check-version"/);
   const stylesheet = html => String(html).match(/href="(\/presentation[.]css[^"]*)"/)[1];
   const palettePage = await wire('/');
   const originalStylesheet = stylesheet(palettePage.body);
