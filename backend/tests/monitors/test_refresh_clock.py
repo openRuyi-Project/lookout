@@ -1,5 +1,5 @@
 """Observation clocks do not rewrite content or hide failed and missing evidence."""
-from tests.helpers.query import conjunction
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import sqlite3
 from types import SimpleNamespace
@@ -8,6 +8,7 @@ import pytest
 
 from tests.conftest import ProjectedClient
 from tests.helpers.obs import FakeOBS
+from tests.helpers.query import conjunction
 from tracker import api, collector, state
 from tracker.readmodel import cache as read_model, snapshot as view
 
@@ -31,7 +32,7 @@ def test_identical_build_poll_keeps_payload_revision_and_projection(config, snap
     state.commit(db, snapshot, previous=state.read_cached(db))
     first = collector.collect_builds(config, db)
     def stored():
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn:
             return conn.execute('SELECT payload FROM snapshot').fetchone(), conn.execute('SELECT revision FROM snapshot_clock').fetchone()
     original = stored()
     calls = []
@@ -151,7 +152,7 @@ def test_cached_storage_reads_backup_clock(tmp_path, snapshot):
     assert same == revision and before['builds'] != after['builds']
     assert before == snapshot  # Readers never mutate another request's snapshot.
     backup = tmp_path / 'backup.db'
-    with sqlite3.connect(db) as src, sqlite3.connect(backup) as dst:
+    with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(backup)) as dst:
         src.backup(dst)
     assert state.read(backup) == after
 
@@ -165,7 +166,7 @@ def test_restore_with_same_revision_does_not_reuse_a_newer_clock(snapshot, tmp_p
     snapshot['components']['builds'] = state.success({}, {}, at.isoformat())
     db = tmp_path / 'state.db'; backup = tmp_path / 'backup.db'
     state.commit(db, snapshot, previous=state.read_cached(db))
-    with sqlite3.connect(db) as src, sqlite3.connect(backup) as dst:
+    with closing(sqlite3.connect(db)) as src, closing(sqlite3.connect(backup)) as dst:
         src.backup(dst)
     now = at + timedelta(seconds=20)
     monkeypatch.setattr(read_model, 'time', SimpleNamespace(time=lambda: now.timestamp()))
@@ -178,7 +179,7 @@ def test_restore_with_same_revision_does_not_reuse_a_newer_clock(snapshot, tmp_p
     url = '/api/v2/packages/binutils'
     assert client.get(url).json()['monitors']['build']['check']['status'] == 'ok'
     # An in-place SQLite restore keeps both the inode and original content revision.
-    with sqlite3.connect(backup) as src, sqlite3.connect(db) as dst:
+    with closing(sqlite3.connect(backup)) as src, closing(sqlite3.connect(db)) as dst:
         src.backup(dst)
     assert client.get(url).json()['monitors']['build']['check']['status'] == 'expired'
     assert state.read(db) == snapshot

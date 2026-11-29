@@ -1,3 +1,4 @@
+from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import json
@@ -128,7 +129,8 @@ def test_atomic_bad_snapshot(tmp_path,snapshot):
     bad=deepcopy(snapshot);bad['bad']=object()
     with pytest.raises(ValueError, match="non-JSON"):state.commit(db,bad, previous=state.read_cached(db))
     assert state.read(db)==snapshot
-    with sqlite3.connect(db) as conn:assert conn.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
 
 def test_flock_excludes_overlap(tmp_path):
     with state.writer_lock(tmp_path/'db'):

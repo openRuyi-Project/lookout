@@ -262,10 +262,16 @@ state.commit(p,s,previous=previous)
              'import os; os.chown("/data/restored.sqlite3",10001,10001)'])
         run(['docker', 'cp', str(saved), loader + ':/data/restored.sqlite3'])
         run(['docker', 'start', '--attach', loader])
-        restore_code = ('from tracker import state; import sqlite3; '
-                        'p="/data/restored.sqlite3"; '
-                        'assert sqlite3.connect("file:"+p+"?mode=ro",uri=True).execute("pragma integrity_check").fetchone()[0]=="ok"; '
-                        'assert state.read(p)["sources"]["release-fixture"]["version"]=="1.2.3"')
+        restore_code = """
+from contextlib import closing
+import sqlite3
+from tracker import state
+
+p = "/data/restored.sqlite3"
+with closing(sqlite3.connect("file:" + p + "?mode=ro", uri=True)) as conn:
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+assert state.read(p)["sources"]["release-fixture"]["version"] == "1.2.3"
+"""
         run(['docker', 'run', '--rm', '--network', 'none', *PROTECTION,
              '--mount', f'type=volume,src={restore},dst=/data,readonly,volume-nocopy',
              '--entrypoint', PYTHON, image, '-c', restore_code])
