@@ -52,7 +52,7 @@ def test_single_completed_result_has_no_duplicate_final_publish(collection):
     one_package(collection)
     with patch.object(cfg, 'require_unchanged', wraps=cfg.require_unchanged) as guards, \
          patch.object(state, 'read_cached', wraps=state.read_cached) as reads, \
-         patch.object(state, 'commit', wraps=state.commit) as writes:
+         patch.object(state, 'commit_monitors', wraps=state.commit_monitors) as writes:
         result = run(collection)
     assert guards.call_count == 2  # Initial invalidation and completed result.
     assert reads.call_count == 3  # Initial snapshot plus one read per publication.
@@ -85,7 +85,7 @@ def test_last_result_in_coalescing_window_is_flushed(collection):
     state.commit(collection.db, collection.snapshot, previous=state.read_cached(collection.db))
     with patch.object(cfg, 'require_unchanged', wraps=cfg.require_unchanged) as guards, \
          patch.object(state, 'read_cached', wraps=state.read_cached) as reads, \
-         patch.object(state, 'commit', wraps=state.commit) as writes:
+         patch.object(state, 'commit_monitors', wraps=state.commit_monitors) as writes:
         result = run(collection)
     assert guards.call_count == 3  # Initial, first completion, final dirty batch.
     assert reads.call_count == 4
@@ -101,7 +101,7 @@ def test_idle_heartbeat_revalidates_once_without_writing_or_opening_pool(collect
     monkeypatch.setattr(monitor, 'ThreadPoolExecutor', lambda **kwargs: pytest.fail('no work to submit'))
     with patch.object(cfg, 'require_unchanged', wraps=cfg.require_unchanged) as guards, \
          patch.object(state, 'read_cached', wraps=state.read_cached) as reads, \
-         patch.object(state, 'commit', wraps=state.commit) as writes:
+         patch.object(state, 'commit_monitors', wraps=state.commit_monitors) as writes:
         result = run(collection)
     assert result == initial
     assert guards.call_count == 1 and reads.call_count == 2
@@ -112,7 +112,7 @@ def test_no_jobs_still_publishes_catalog_input_invalidation_and_recovery(collect
     one_package(collection)
     initial = run(collection)
     collection.adapter.TITLE = 'Renamed fixture'
-    with patch.object(state, 'commit', wraps=state.commit) as writes:
+    with patch.object(state, 'commit_monitors', wraps=state.commit_monitors) as writes:
         renamed = run(collection)
     assert writes.call_count == 1
     assert renamed['monitor_catalog']['fixture']['title'] == 'Renamed fixture'
@@ -120,13 +120,13 @@ def test_no_jobs_still_publishes_catalog_input_invalidation_and_recovery(collect
 
     renamed['sources']['binutils']['error'] = 'observation unavailable'
     state.commit(collection.db, renamed, previous=state.read_cached(collection.db))
-    with patch.object(state, 'commit', wraps=state.commit) as writes:
+    with patch.object(state, 'commit_monitors', wraps=state.commit_monitors) as writes:
         blocked = run(collection)
     assert writes.call_count == 1
     assert blocked['monitors']['binutils']['fixture']['input_status'] == 'unsupported'
     blocked['sources']['binutils']['error'] = None
     state.commit(collection.db, blocked, previous=state.read_cached(collection.db))
-    with patch.object(state, 'commit', wraps=state.commit) as writes:
+    with patch.object(state, 'commit_monitors', wraps=state.commit_monitors) as writes:
         recovered = run(collection)
     assert writes.call_count == 1
     assert recovered['monitors']['binutils']['fixture']['input_status'] == 'pending'
@@ -261,13 +261,14 @@ def test_slow_nvd_does_not_delay_another_monitor_publication(collection, monkeyp
     adapter = SimpleNamespace(VERSION=1, TITLE='Security', HOSTS=set(),
         inputs=lambda *args: {'vendor': 'fixture'}, prepare=security.prepare, check=nvd_check)
     monkeypatch.setitem(monitor_registry.REGISTRY, 'slow_security', adapter)
-    commit = state.commit
-    def record(db, snapshot, **kwargs):
-        commit(db, snapshot, **kwargs)
+    commit = state.commit_monitors
+    def record(db, fields, **kwargs):
+        snapshot = commit(db, fields, **kwargs)
         facts = snapshot.get('monitors', {}).get('binutils', {})
         if facts.get('fixture', {}).get('status') == 'ok':
             published.set()
-    monkeypatch.setattr(state, 'commit', record)
+        return snapshot
+    monkeypatch.setattr(state, 'commit_monitors', record)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(run, collection)
         try:

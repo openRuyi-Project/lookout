@@ -244,3 +244,64 @@ def test_two_initializers_cannot_replace_each_other(tmp_path):
     with pytest.raises(ValueError, match='changed since read'):
         state.commit(db, {**state.empty(), 'generation': 1}, previous=cold)
     assert state.read(db)['generation'] == 0
+
+
+def test_monitor_commit_changes_only_owned_rows_and_keeps_clock(tmp_path, monkeypatch):
+    db = tmp_path / 'snapshot.db'
+    initial = {**state.empty(), 'generation': 1, 'builds': {'widget': {'target': {'version': '1'}}},
+               'components': {'builds': {}}, 'tracks': {'widget': {'version': '2'}},
+               'monitors': {'widget': {'changed': {'value': True}, 'same': {'value': 'same'}, 'removed': {}},
+                            'gone': {'security': {}}}}
+    state.commit(db, initial)
+    stamp = '2026-12-01T00:00:00+00:00'
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('UPDATE snapshot_clock SET build_checked_at=?', (stamp,))
+    previous = state.read_cached(db)
+    before = rows(db)
+    actual_encode = state.storage.encode
+    dumps = []
+    def record(value):
+        dumps.append(value)
+        return actual_encode(value)
+    monkeypatch.setattr(state.storage, 'encode', record)
+    for name in ('pack', '_preserve_clock'):
+        monkeypatch.setattr(state.storage, name, lambda *a: pytest.fail('monitor commit used the full path'))
+    desired = {'widget': {'changed': {'value': 1}, 'same': {'value': 'same'}}, 'empty': {}}
+    published = state.commit_monitors(db, {'monitors': desired}, previous=previous)
+    after = rows(db)
+    assert len(dumps) == 2  # One changed fact and the snapshot header.
+    assert dumps[0] == {'value': 1}
+    assert after['monitors', 'widget', 'same'] == before['monitors', 'widget', 'same']
+    assert ('monitors', 'widget', 'removed') not in after and ('monitors', 'gone', 'security') not in after
+    assert {k: v for k, v in after.items() if k[0] != 'monitors'} == {
+        k: v for k, v in before.items() if k[0] != 'monitors'}
+    fresh, revision = state.read_cached(db)
+    cached, _ = state.read_cached(db, previous)
+    assert fresh == cached == published
+    assert type(fresh['monitors']['widget']['changed']['value']) is int
+    assert revision.build_stamp == stamp and revision.token != previous[1].token
+    assert fresh['builds']['widget']['target']['fetched_at'] == stamp
+
+
+def test_monitor_commit_rejects_stale_clock_and_rolls_back_failure(tmp_path, monkeypatch):
+    db = tmp_path / 'snapshot.db'
+    state.commit(db, {**state.empty(), 'generation': 1})
+    stale = state.read_cached(db)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('UPDATE snapshot_clock SET build_checked_at=?', ('2026-12-01T00:00:00+00:00',))
+    # Keep the test independent of the build projection overlay for this empty snapshot.
+    raw, revision, _ = state.storage.read(db)
+    update = {'monitors': {'widget': {'security': {'finding': True}}}}
+    with pytest.raises(ValueError, match='changed since read'):
+        state.commit_monitors(db, update, previous=stale)
+    before = db.read_bytes()
+    publish = state.storage._publish
+    def interrupt(*a):
+        publish(*a)
+        raise RuntimeError('fixture interruption')
+    monkeypatch.setattr(state.storage, '_publish', interrupt)
+    with pytest.raises(RuntimeError, match='fixture interruption'):
+        state.commit_monitors(db, update, previous=(raw, revision))
+    assert db.read_bytes() == before
+    with pytest.raises(ValueError, match='ownership'):
+        state.commit_monitors(db, {**update, 'builds': {}}, previous=(raw, revision))

@@ -346,7 +346,8 @@ def collect(config, config_path, db, *, io=None):
     io = io or IO(Path(db).parent / 'monitor-cache', workers=options['workers'])
     try:
         with state.writer_lock(str(db) + '.monitors'):
-            snapshot = state.read(db)
+            previous_snapshot = state.read_cached(db)
+            snapshot = previous_snapshot[0]
             observations, jobs = {}, []
             now = datetime.now(UTC)
             versions = version_status.evaluate_all(snapshot, now)
@@ -403,9 +404,10 @@ def collect(config, config_path, db, *, io=None):
             dependency_packages = config.get('openruyi', {}).get('dependencies', {})
             dependency_environments = config.get('openruyi', {}).get('dependency_environments', {})
             def publish():
+                nonlocal previous_snapshot
                 with state.writer_lock(db, timeout=60):
                     cfg.require_unchanged(config, config_path)
-                    previous_snapshot = state.read_cached(db)
+                    previous_snapshot = state.read_cached(db, previous_snapshot)
                     latest = previous_snapshot[0]
                     if latest.get('obs') != snapshot.get('obs'):
                         raise ValueError('monitor source scope changed during collection')
@@ -434,12 +436,11 @@ def collect(config, config_path, db, *, io=None):
                             latest.get('monitor_stale_after_seconds') == options['stale_after_seconds'] and
                             latest.get('monitor_refresh') == metrics):
                         return latest
-                    result = state.merge(latest, 'monitors', {'monitors': valid, 'monitor_catalog': catalog,
+                    result = state.commit_monitors(db, {'monitors': valid, 'monitor_catalog': catalog,
                         'dependency_packages': dependency_packages,
                         'dependency_environments': dependency_environments,
                         'monitor_stale_after_seconds': options['stale_after_seconds'],
-                        'monitor_refresh': metrics})
-                    state.commit(db, result, previous=previous_snapshot)
+                        'monitor_refresh': metrics}, previous=previous_snapshot)
                 return result
             # Publish input invalidation and completed checks without waiting for
             # the slowest provider; coalesce writes just like upstream collection.

@@ -4,7 +4,7 @@ import json
 import math
 import sqlite3
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -133,8 +133,13 @@ def _write(conn, header, records, snapshot):
         if old.get(key) != digest:
             changed.append((*key, payload, digest, revision))
     removed = old.keys() - records.keys()
+    return _publish(conn, header, changed, removed, revision, stamp)
+
+
+def _publish(conn, header, changed, removed, revision, stamp):
     conn.executemany('DELETE FROM snapshot_records WHERE section=? AND subject=? AND slot=?', removed)
-    conn.executemany('''INSERT INTO snapshot_records VALUES (?, ?, ?, ?, ?, ?)
+    conn.executemany('''INSERT INTO snapshot_records (section, subject, slot, payload, digest, revision)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(section, subject, slot) DO UPDATE SET
         payload=excluded.payload, digest=excluded.digest, revision=excluded.revision''', changed)
     conn.execute('INSERT INTO snapshot VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (header,))
@@ -144,8 +149,8 @@ def _write(conn, header, records, snapshot):
                 serialized_bytes=len(header.encode()) + sum(len(row[3].encode()) for row in changed))
 
 
-def commit(db, snapshot, *, previous=None):
-    header, records = pack(snapshot)
+@contextmanager
+def _transaction(db, previous):
     db = Path(db)
     db.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db, timeout=10)) as conn:
@@ -165,12 +170,77 @@ def commit(db, snapshot, *, previous=None):
             expected = (revision.token, revision.build_stamp) if revision else None
             if clock != expected:
                 raise ValueError('snapshot changed since read; refusing stale incremental write')
-            result = _write(conn, header, records, snapshot)
+            yield conn, clock
             conn.commit()
-            return result
         except BaseException:
             conn.rollback()
             raise
+
+
+def commit(db, snapshot, *, previous=None):
+    header, records = pack(snapshot)
+    with _transaction(db, previous) as (conn, _):
+        return _write(conn, header, records, snapshot)
+
+
+def _same_json(left, right):
+    """Equality for stored values, including the JSON spelling of numeric types."""
+    if left is right:
+        return True
+    if isinstance(left, str) and isinstance(right, str):
+        return left == right
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, float) and left == right == 0:
+        return math.copysign(1, left) == math.copysign(1, right)
+    return left == right
+
+
+def commit_monitor_changes(db, owned_fields, *, previous):
+    """Commit a monitor-only replacement against a freshly read, unchanged base."""
+    base, expected = previous
+    if expected is None:
+        raise ValueError('monitor publication requires a prepared snapshot')
+    monitors = owned_fields['monitors']
+    if not isinstance(monitors, dict):
+        raise ValueError('snapshot collection is not a mapping: monitors')
+    old_monitors = base.get('monitors', {})
+    revision = uuid.uuid4().hex
+    changed, removed, empty = [], [], []
+    for name, observations in monitors.items():
+        if not isinstance(name, str) or not isinstance(observations, dict):
+            raise ValueError('invalid monitor subject')
+        prior = old_monitors.get(name, {})
+        if not observations:
+            empty.append(name)
+        removed.extend(('monitors', name, slot) for slot in prior.keys() - observations.keys())
+        for slot, fact in observations.items():
+            if not isinstance(slot, str):
+                raise ValueError('invalid monitor slot')
+            if slot in prior and _same_json(fact, prior[slot]):
+                continue
+            validate_json(fact)
+            payload = encode(fact)
+            digest = hashlib.sha256(payload.encode()).hexdigest()
+            changed.append(('monitors', name, slot, payload, digest, revision))
+    for name in old_monitors.keys() - monitors.keys():
+        removed.extend(('monitors', name, slot) for slot in old_monitors[name])
+    metadata = {key: value for key, value in owned_fields.items() if key != 'monitors'}
+    validate_json(metadata)
+    with _transaction(db, previous) as (conn, clock):
+        saved = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
+        if saved is None or clock is None:
+            raise ValueError('snapshot header or clock row is missing')
+        header = json.loads(saved[0])
+        if header.get('storage') != FORMAT:
+            raise ValueError('snapshot payload is invalid')
+        header['sections']['monitors'] = empty
+        header['snapshot'].update(metadata, generation=base['generation'] + 1)
+        return _publish(conn, encode(header), changed, removed, revision, clock[1])
 
 
 def read(db, previous: tuple[Snapshot, Revision | None] | None = None) -> tuple[Snapshot, Revision, str | None]:

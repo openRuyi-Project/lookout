@@ -110,6 +110,18 @@ def commit(db, snapshot, *, previous=None):
     """
     return storage.commit(db, snapshot, previous=previous)
 
+def commit_monitors(db, fields, *, previous):
+    """Replace only phase-owned monitor data, without copying the rest of the snapshot."""
+    if 'monitors' not in fields or set(fields) - PHASE_FIELDS['monitors']:
+        raise ValueError('snapshot phase field ownership violation')
+    if previous[1] is None:
+        result = merge(previous[0], 'monitors', fields)
+        commit(db, result, previous=previous)
+        return result
+    storage.commit_monitor_changes(db, fields, previous=previous)
+    return {**previous[0], **fields, 'generation': previous[0]['generation'] + 1}
+
+
 @contextmanager
 def writer_lock(db, timeout=0):
     lock = Path(str(db) + '.lock')
