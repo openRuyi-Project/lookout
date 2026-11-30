@@ -245,3 +245,36 @@ def test_prepare_failure_does_not_block_other_providers(collection, monkeypatch)
     counts = result['monitor_refresh']['providers']
     assert counts['fixture']['failed_or_partial'] == 1
     assert counts['other']['fresh'] == 1
+
+
+def test_slow_nvd_does_not_delay_another_monitor_publication(collection, monkeypatch):
+    from tracker.monitors.security import monitor as security
+
+    one_package(collection)
+    collection.config['monitors']['workers'] = 2
+    collection.config['monitors']['enabled'].append('slow_security')
+    started, release, published = Event(), Event(), Event()
+    def nvd_check(*args):
+        started.set()
+        assert release.wait(4)
+        return {'status': 'ok', 'findings': [], 'note': None}
+    adapter = SimpleNamespace(VERSION=1, TITLE='Security', HOSTS=set(),
+        inputs=lambda *args: {'vendor': 'fixture'}, prepare=security.prepare, check=nvd_check)
+    monkeypatch.setitem(monitor_registry.REGISTRY, 'slow_security', adapter)
+    commit = state.commit
+    def record(db, snapshot, **kwargs):
+        commit(db, snapshot, **kwargs)
+        facts = snapshot.get('monitors', {}).get('binutils', {})
+        if facts.get('fixture', {}).get('status') == 'ok':
+            published.set()
+    monkeypatch.setattr(state, 'commit', record)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run, collection)
+        try:
+            assert started.wait(2)
+            assert published.wait(2)
+            assert not future.done()
+            assert state.read(collection.db)['monitors']['binutils']['slow_security']['status'] == 'pending'
+        finally:
+            release.set()
+        assert future.result(timeout=4)['monitors']['binutils']['slow_security']['status'] == 'ok'

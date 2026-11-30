@@ -248,9 +248,9 @@ def prepare(jobs, owner):
         settings, subject = proposed['inputs'], proposed['subject']
         age = min(policy.interval_seconds, policy.retry_seconds) if previous.get('status') in (
             'error', 'partial') else policy.interval_seconds
-        jobs_by_age[age].append((name, subject, settings))
         if 'vendor' in settings:
-            continue
+            continue  # NVD runs in the ordinary worker pool, not OSV batch preparation.
+        jobs_by_age[age].append((name, subject, settings))
         try:
             request = query(subject, settings)
         except (ValueError, KeyError, TypeError):

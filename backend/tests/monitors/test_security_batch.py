@@ -62,8 +62,9 @@ def test_epss_union_only_once_and_distributes_scores(monkeypatch):
         return httpx.Response(200, json={'data': [
             {'cve': cve, 'epss': '0.1', 'date': '2025-01-02'} for cve in cves]})
 
-    monkeypatch.setattr(monitor, 'load_entries', lambda subject, settings, io: entries[settings['vendor']])
-    jobs = [(name, {'inputs': {'vendor': name}, 'subject': {'version': '1'}}, {}, Schedule(3600))
+    monkeypatch.setattr(monitor, 'query', lambda *args: None)
+    monkeypatch.setattr(monitor, 'load_entries', lambda subject, settings, io: entries[settings['name']])
+    jobs = [(name, {'inputs': {'name': name}, 'subject': {'version': '1'}}, {}, Schedule(3600))
             for name in entries]
     with httpx.Client(transport=httpx.MockTransport(send)) as client:
         prepared = monitor.prepare(jobs, IO(client=client))
@@ -222,3 +223,20 @@ def test_appstream_microsecond_summary_does_not_exhaust_single_query_budget():
     assert all(prepared[name][0] == [detail] for name in names[:-1])
     assert prepared['empty'][0] == []
     assert calls == ['/v1/querybatch', '/v1/vulns/' + summary['id'], '/data/v1/epss']
+
+def test_nvd_jobs_do_not_block_osv_batch_preparation():
+    requested = []
+
+    def send(request):
+        requested.append(request.url.path)
+        assert request.url.path == '/v1/querybatch'
+        return httpx.Response(200, json={'results': [{}, {}]})
+
+    jobs = [(name, {'inputs': inputs, 'subject': {'version': '1'}}, {}, Schedule(3600))
+            for name, inputs in [('nvd', {'vendor': 'nvd', 'product': 'widget'}),
+                                 ('a', {'ecosystem': 'PyPI', 'name': 'a'}),
+                                 ('b', {'ecosystem': 'PyPI', 'name': 'b'})]]
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        prepared = monitor.prepare(jobs, IO(client=client))
+    assert set(prepared) == {'a', 'b'}
+    assert requested == ['/v1/querybatch']
