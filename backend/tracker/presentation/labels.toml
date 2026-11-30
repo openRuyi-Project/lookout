@@ -30,6 +30,10 @@ style = "important"
 [labels."Advisory"]
 style = "important"
 
+[labels."OSVMatch"]
+text = "OSV match"
+style = "warning"
+
 [labels."KEV"]
 style = "important"
 

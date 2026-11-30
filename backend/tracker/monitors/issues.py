@@ -9,6 +9,7 @@ class Issue(StrEnum):
     LICENSE_DIFF = 'LicenseDiff'
     DEP_MISMATCH = 'DepMismatch'
     ADVISORY = 'Advisory'
+    OSV_MATCH = 'OSVMatch'
     YANKED = 'Yanked'
     TESTS_DISABLED = 'TestsDisabled'
 

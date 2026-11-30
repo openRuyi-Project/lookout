@@ -13,6 +13,7 @@ from tracker.monitors.model import version_query as query_subject
 from tracker.monitors.schedule import Schedule
 from tracker.monitors.security import nvd
 from tracker.monitors.source.release import commit_hash, tag_matches_version
+from tracker.providers.client import failure_code
 
 __all__ = ['TITLE', 'VERSION', 'HOSTS', 'inputs', 'check', 'refresh', 'query_subject', 'prepare', 'check_prepared']
 
@@ -174,10 +175,21 @@ def matches_batch_revision(detail, summary):
             and exact[1].startswith(lower[1]))
 
 
+class IncompleteOSV(CheckError):
+    def __init__(self, entries, pending, error=None):
+        self.entries = entries
+        self.pending = pending
+        self.reasons = set(pending.values())
+        if error is not None:
+            self.reasons.add(error.code if isinstance(error, CheckError) else failure_code(error))
+        super().__init__(min(self.reasons))
+
+
 def osv_batch(requests, io, detail):
     """Keep pagination and errors attached to the original query index."""
     entries, seen = [[] for _ in requests], [set() for _ in requests]
     errors = {}
+    unresolved = [{} for _ in requests]
     pending = dict(enumerate(requests))
     for _ in range(20):
         try:
@@ -198,7 +210,16 @@ def osv_batch(requests, io, detail):
                     modified = row.get('modified') if isinstance(row, dict) else None
                     if not isinstance(identity, str) or not identity or not isinstance(modified, str) or not modified:
                         raise CheckError('osv_invalid_advisory_identity')
-                    item = detail(identity, modified)
+                    try:
+                        item = detail(identity, modified)
+                    except Exception as error:
+                        # Keep only the identifier actually returned for this query.
+                        if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}', identity) is None:
+                            raise CheckError('osv_invalid_advisory_identity') from error
+                        reason = error.code if isinstance(error, CheckError) else failure_code(error)
+                        unresolved[index][identity] = reason
+                        continue
+                    unresolved[index].pop(identity, None)
                     if not item.get('withdrawn'):
                         entries[index].append(item)
                 if token:
@@ -214,7 +235,9 @@ def osv_batch(requests, io, detail):
     else:
         for index in pending:
             errors[index] = CheckError('osv_batch_pagination_budget')
-    return [errors.get(index, rows) for index, rows in enumerate(entries)]
+    return [IncompleteOSV(rows, unresolved[index], errors.get(index))
+            if unresolved[index] or (rows and index in errors) else errors.get(index, rows)
+            for index, rows in enumerate(entries)]
 
 
 def prepare(jobs, owner):
@@ -263,17 +286,18 @@ def prepare(jobs, owner):
             results = osv_batch([json.loads(key) for key in chunk], scoped, detail)
             for key, result in zip(chunk, results, strict=True):
                 observed = tuple(scoped.observed)
-                if (requeries and isinstance(result, CheckError)
-                        and result.code == 'osv_detail_revision_mismatch'):
+                if (requeries and isinstance(result, IncompleteOSV)
+                        and 'osv_detail_revision_mismatch' in result.reasons):
                     requeries -= 1
                     # Re-query the affected identity, not the other batch members.
                     # A full single-query result does not need a second revision join.
                     single = owner.for_hosts(HOSTS, max_age=0)
                     try:
                         result = osv_query(json.loads(key), single)
-                    except Exception as error:
-                        result = error
-                    observed = tuple(single.observed)
+                    except Exception:
+                        pass  # The original batch match remains usable evidence.
+                    else:
+                        observed = tuple(single.observed)
                 for name in identities[key]:
                     prepared[name] = (result, observed)
     for age, items in jobs_by_age.items():
@@ -318,6 +342,21 @@ def prepare(jobs, owner):
 
 def check_prepared(subject, settings, io, prepared):
     entries, observed, *enrichment = prepared
+    if isinstance(entries, IncompleteOSV):
+        io.observed.extend(observed)
+        result = render(subject, settings, io, entries.entries)
+        known = {row['id'] for row in entries.entries}
+        for identity, reason in sorted(entries.pending.items()):
+            if identity in known:
+                continue
+            link = 'https://osv.dev/vulnerability/' + quote(identity, safe='')
+            result['findings'].append(finding('osv-match:' + identity, Issue.OSV_MATCH,
+                identity + ' · details pending',
+                [evidence('Matched advisory', identity, 'OSV', link),
+                 evidence('Details', reason, 'OSV', link)], link))
+        result['status'] = 'partial'
+        result['note'] = 'OSV results incomplete: ' + ', '.join(sorted(entries.reasons)) + '.'
+        return result
     if isinstance(entries, Exception):
         raise entries
     io.observed.extend(observed)
