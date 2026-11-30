@@ -54,7 +54,7 @@ class PackageList:
         for number, row in enumerate(self.rows):
             index['view']['all'].add(number)
             for mid, module in row['monitors'].items():
-                for family in ('check', 'retained', 'findings'):
+                for family in ('check', 'retained', 'findings', 'failure'):
                     dimension = family + ':' + mid
                     if dimension not in index:
                         index[dimension] = defaultdict(set)
@@ -75,6 +75,12 @@ class PackageList:
             status: len(members) for status, members in options.items()
             if status not in monitor_model.CHECK_GROUPS and members
         } for dimension, options in self.index.items() if dimension.startswith('check:')}
+
+    def failure_groups(self):
+        groups = [{'monitor': dimension.removeprefix('failure:'), 'error': reason, 'packages': len(rows)}
+                  for dimension, options in self.index.items() if dimension.startswith('failure:')
+                  for reason, rows in options.items() if rows]
+        return sorted(groups, key=lambda group: (-group['packages'], group['monitor'], group['error']))
 
     def select(self, *, filters=FilterQuery(), page=1, per_page=100,
                query=None, monitor=None, findings_only=False, search='name', pagination_scope=None):

@@ -10,7 +10,6 @@ from tracker import api, state
 from tracker.monitors import model as monitor_model
 from tracker.readmodel import monitors as monitor_views, snapshot as view
 from tracker.readmodel.packages import PackageList
-from tracker.readmodel.cache import failure_groups
 
 
 def test_new_monitors_share_coverage_counts_with_their_filters():
@@ -48,7 +47,7 @@ def test_indexed_coverage_and_status_preserve_the_published_response(snapshot, t
         'source_versions': sum(bool(row['monitors']['source']['data']['version']) for row in index.rows),
         'tracked_packages': sum(bool(row['monitors']['version']['data']['track']) for row in index.rows),
         'components': snap['components'], 'monitor_coverage': expected_coverage, 'monitor_refresh': None,
-        'failure_groups': failure_groups(index.rows),
+        'failure_groups': index.failure_groups(),
         'upstream_freshness': view.upstream_freshness(snap),
         'upstream_failures': [{'provider': 'forge.example', 'error': 'fixture timeout', 'count': 1, 'packages': ['binutils']}],
     }
@@ -106,9 +105,20 @@ def test_initial_component_snapshot_serves_empty_data_without_claiming_ready(tmp
 
 
 def test_shared_errors_count_packages_once():
-    rows = [{'monitors': {'github': {'check': {'error': 'cooldown', 'failures': ['cooldown']}}}}
-            for _ in range(3)]
-    assert failure_groups(rows) == [{'monitor': 'github', 'error': 'cooldown', 'packages': 3}]
+    adapter = monitor_views.Monitor('github', 'Activity', 'activity',
+        lambda _: {'check': {'status': 'error', 'error': 'cooldown', 'failures': ['cooldown']}, 'dimensions': {}})
+    rows = [{'name': f'pkg-{n}', 'monitors': {'github': adapter.read(None)}} for n in range(3)]
+    index = PackageList(rows, [])
+    assert index.failure_groups() == [{'monitor': 'github', 'error': 'cooldown', 'packages': 3}]
+    from tracker.presentation.status import data_status
+    from tests.helpers.query import filter_in
+
+    status = data_status({'packages': 3}, index.monitor_coverage(), [adapter.describe()], index.failure_groups())
+    assert status.table is not None
+    link = status.table.rows[0].cells[1].lines[-1][0]
+    assert link.text == '3 · cooldown' and link.href and 'section=coverage' in link.href
+    assert index.select(filters=filter_in(link.href))['total'] == 3
+    assert index.select(filters=conjunction({'failure:github': ['different']}))['total'] == 0
 
 def test_status_distinguishes_recent_upstream_success_from_complete_coverage(snapshot, tmp_path):
     from tracker import state

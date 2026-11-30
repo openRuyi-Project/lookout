@@ -147,6 +147,7 @@ class Monitor:
         if result['check']['status'] == 'ok' and monitor_model.check_failed(result['check']):
             result['check']['status'] = 'partial'
         result['dimensions']['check:' + self.id] = [result['check']['status']]
+        result['dimensions']['failure:' + self.id] = monitor_model.failure_reasons(result['check'])
         if monitor_model.check_failed(result['check']):
             result['dimensions']['check:' + self.id].append('failed')
             result['dimensions'].setdefault('maintenance', []).append(Issue.CHECK_FAILED)

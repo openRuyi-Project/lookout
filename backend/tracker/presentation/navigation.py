@@ -102,6 +102,8 @@ def _condition_label(condition: Condition, payload) -> str:
     if kind == 'build':
         target = next((t['label'] for t in payload['targets'] if t['id'] == identifier), identifier)
         return target + ': ' + build_status.label(value)
+    if kind == 'failure':
+        return titles.get(identifier, identifier) + ': ' + value
     if kind in ('check', 'retained'):
         return titles.get(identifier, identifier) + ': ' + (
             'Retained' if kind == 'retained' else

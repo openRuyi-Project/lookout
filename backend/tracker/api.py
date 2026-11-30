@@ -554,6 +554,7 @@ def create_app(db=None):
             raise HTTPException(422, str(error)) from None
         if document:
             result['monitor_coverage'] = index.monitor_coverage()
+            result['failure_groups'] = index.failure_groups()
             result['query'] = filters.model_copy(update={'section': section, 'page': result['page']}).model_dump(exclude_defaults=True)
             result['query']['filters'] = filters.filters.model_dump()
         return {**result,
@@ -606,7 +607,7 @@ def create_app(db=None):
             if history['total']:
                 document.sections.insert(len(document.sections) - 1, activity_presentation.section(name, kind, history))
         document.data_status = presentation_pages.data_status(collection, index.monitor_coverage(),
-            [module.describe() for module in monitor_views.registry(snap)])
+            [module.describe() for module in monitor_views.registry(snap)], index.failure_groups())
         return document
 
     def activity_history(name, kind, cursor, per_page):

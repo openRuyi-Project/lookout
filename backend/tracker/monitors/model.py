@@ -40,6 +40,13 @@ class CheckError(ValueError):
         self.code = code
 
 
+def failure_reasons(check):
+    reasons = set(check.get('failures') or [])
+    if reason := check.get('error'):
+        reasons.add(reason)
+    return sorted(reasons)
+
+
 def check_failed(check):
     return check['status'] == 'error' or bool(check.get('failures'))
 

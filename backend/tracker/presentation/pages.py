@@ -111,12 +111,13 @@ def listing(payload, query):
     return ListingDocument(theme_revision=theme(payload.get('presentation', {}))['revision'], title=title, navigation=navigation, controls=controls,
         table=table, total=payload['total'], page=payload['page'],
         pages=payload['pages'], pagination=pagination, meta=meta,
-        data_status=data_status(payload['collection'], payload.get('monitor_coverage', {}), payload['monitors']),
+        data_status=data_status(payload['collection'], payload.get('monitor_coverage', {}), payload['monitors'],
+                                payload.get('failure_groups', [])),
         notices=notices)
 
 
 def _coverage_table(payload, focus, links, title):
-    filtered = any(c.dimension == 'check:' + focus['id']
+    filtered = any(c.dimension in ('check:' + focus['id'], 'failure:' + focus['id'])
                    for c in links.filters.conditions)
     reasons = {pkg['name']: check_diagnostics(pkg['monitors'][focus['id']]['check'])
                for pkg in payload['items']} if filtered else {}
