@@ -114,12 +114,25 @@ def commit_monitors(db, fields, *, previous):
     """Replace only phase-owned monitor data, without copying the rest of the snapshot."""
     if 'monitors' not in fields or set(fields) - PHASE_FIELDS['monitors']:
         raise ValueError('snapshot phase field ownership violation')
-    if previous[1] is None:
-        result = merge(previous[0], 'monitors', fields)
+    return _commit_sections(db, 'monitors', fields, {}, previous)
+
+
+def commit_upstreams(db, fields, components, *, previous):
+    """Replace the upstream phase's tracks and patch its component atomically."""
+    if 'tracks' not in fields or set(fields) - PHASE_FIELDS['upstreams'] or set(components) - {'nvchecker'}:
+        raise ValueError('snapshot phase field ownership violation')
+    return _commit_sections(db, 'upstreams', fields, components, previous)
+
+
+def _commit_sections(db, phase, fields, components, previous):
+    base, revision = previous
+    if revision is None:
+        result = merge(base, phase, fields, components)
         commit(db, result, previous=previous)
         return result
-    storage.commit_monitor_changes(db, fields, previous=previous)
-    return {**previous[0], **fields, 'generation': previous[0]['generation'] + 1}
+    changes = {**fields, 'components': {**base['components'], **components}} if components else fields
+    storage.commit_sections(db, changes, previous=previous)
+    return {**base, **changes, 'generation': base['generation'] + 1}
 
 
 @contextmanager

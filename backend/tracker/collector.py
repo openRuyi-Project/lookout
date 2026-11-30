@@ -224,7 +224,7 @@ def refresh_success_versions(config, snapshot, client, now):
             # source.version or an unrelated architecture/build's binary.
             fact['last_success'] = {**success, 'version_error': f'RPM version unavailable: {type(error).__name__}'}
 
-def merge_upstreams(config, latest, tracks, error, now, selected=None):
+def _upstream_changes(config, latest, tracks, error, now, selected=None):
     """Merge into the newest snapshot: a slow upstream run must not rewind OBS."""
     if latest.get('obs') and latest['obs'] != config['obs']:
         raise ValueError('OBS scope changed while checking upstreams')
@@ -237,7 +237,7 @@ def merge_upstreams(config, latest, tracks, error, now, selected=None):
                  'options_fingerprint': cfg.track_fingerprint(config.get('native_options', {}))}
         components['nvchecker'] = (state.failure(prior, error or 'some upstream tracks failed', now)
             if error or any(t.get('error') for t in tracks.values()) else state.success(prior, {}, now))
-    return state.merge(latest, 'upstreams', fields, components)
+    return fields, components
 
 
 def _check_retry(fact):
@@ -473,8 +473,8 @@ def check_upstreams(config, config_path, db, run_nv=nv.run, tracks=None, attempt
             with state.writer_lock(db, timeout=60):
                 guard()
                 previous = state.read_cached(db)
-                latest = merge_upstreams(config, previous[0], completed, None, now, selected=list(completed))
-                state.commit(db, latest, previous=previous)
+                fields, components = _upstream_changes(config, previous[0], completed, None, now, selected=list(completed))
+                state.commit_upstreams(db, fields, components, previous=previous)
         if due and not selected:
             tracks, error = {}, None
         elif selected is None:
@@ -499,7 +499,7 @@ def check_upstreams(config, config_path, db, run_nv=nv.run, tracks=None, attempt
                     if attempt is not None:
                         attempt.update(selected_track_count=0, track_errors={}, command_error=None)
                     return latest
-                snapshot = merge_upstreams(config, latest, retained, error, now)
+                fields, components = _upstream_changes(config, latest, retained, error, now)
                 # The oldest successful member dates total coverage. A subset must
                 # not relabel untouched tracks as freshly checked.
                 successes = [fact.get('fetched_at') for fact in retained.values()]
@@ -512,10 +512,10 @@ def check_upstreams(config, config_path, db, run_nv=nv.run, tracks=None, attempt
                                                any(fact.get('error') for fact in retained.values()) else None)}
                 if complete:
                     component['fetched_at'] = min(successes, key=datetime.fromisoformat, default=now)
-                snapshot['components']['nvchecker'] = component
+                components['nvchecker'] = component
             else:
-                snapshot = merge_upstreams(config, latest, tracks, error, now, selected)
-            state.commit(db, snapshot, previous=previous)
+                fields, components = _upstream_changes(config, latest, tracks, error, now, selected)
+            snapshot = state.commit_upstreams(db, fields, components, previous=previous)
         if attempt is not None:
             attempt.update(selected_track_count=len(tracks),
                            track_errors={name: fact['error'] for name, fact in tracks.items() if fact.get('error')},

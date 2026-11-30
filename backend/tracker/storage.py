@@ -200,36 +200,51 @@ def _same_json(left, right):
     return left == right
 
 
-def commit_monitor_changes(db, owned_fields, *, previous):
-    """Commit a monitor-only replacement against a freshly read, unchanged base."""
-    base, expected = previous
-    if expected is None:
-        raise ValueError('monitor publication requires a prepared snapshot')
-    monitors = owned_fields['monitors']
-    if not isinstance(monitors, dict):
-        raise ValueError('snapshot collection is not a mapping: monitors')
-    old_monitors = base.get('monitors', {})
-    revision = uuid.uuid4().hex
+def _section_delta(section, before, after, revision):
+    if not isinstance(after, dict):
+        raise ValueError('snapshot collection is not a mapping: ' + section)
+    nested = DEPTH[section] == 2
     changed, removed, empty = [], [], []
-    for name, observations in monitors.items():
-        if not isinstance(name, str) or not isinstance(observations, dict):
-            raise ValueError('invalid monitor subject')
-        prior = old_monitors.get(name, {})
-        if not observations:
-            empty.append(name)
-        removed.extend(('monitors', name, slot) for slot in prior.keys() - observations.keys())
-        for slot, fact in observations.items():
+    for subject, value in after.items():
+        if not isinstance(subject, str) or (nested and not isinstance(value, dict)):
+            raise ValueError('invalid snapshot subject: ' + section)
+        if subject in before and value is before[subject]:
+            if nested and not value:
+                empty.append(subject)
+            continue
+        entries = value if nested else {'': value}
+        prior = before.get(subject, {}) if nested else ({'': before[subject]} if subject in before else {})
+        if nested and not entries:
+            empty.append(subject)
+        removed.extend((section, subject, slot) for slot in prior.keys() - entries.keys())
+        for slot, fact in entries.items():
             if not isinstance(slot, str):
-                raise ValueError('invalid monitor slot')
+                raise ValueError('invalid snapshot slot: ' + section)
             if slot in prior and _same_json(fact, prior[slot]):
                 continue
             validate_json(fact)
             payload = encode(fact)
             digest = hashlib.sha256(payload.encode()).hexdigest()
-            changed.append(('monitors', name, slot, payload, digest, revision))
-    for name in old_monitors.keys() - monitors.keys():
-        removed.extend(('monitors', name, slot) for slot in old_monitors[name])
-    metadata = {key: value for key, value in owned_fields.items() if key != 'monitors'}
+            changed.append((section, subject, slot, payload, digest, revision))
+    for subject in before.keys() - after.keys():
+        removed.extend((section, subject, slot) for slot in (before[subject] if nested else ('',)))
+    return changed, removed, empty
+
+
+def commit_sections(db, fields, *, previous):
+    """Replace only supplied sections and metadata against a freshly read base."""
+    base, expected = previous
+    if expected is None:
+        raise ValueError('incremental publication requires a prepared snapshot')
+    revision = uuid.uuid4().hex
+    changed, removed, sections, metadata = [], [], {}, {}
+    for key, value in fields.items():
+        if key not in DEPTH:
+            metadata[key] = value
+            continue
+        puts, deletes, sections[key] = _section_delta(key, base.get(key, {}), value, revision)
+        changed.extend(puts)
+        removed.extend(deletes)
     validate_json(metadata)
     with _transaction(db, previous) as (conn, clock):
         saved = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
@@ -238,7 +253,7 @@ def commit_monitor_changes(db, owned_fields, *, previous):
         header = json.loads(saved[0])
         if header.get('storage') != FORMAT:
             raise ValueError('snapshot payload is invalid')
-        header['sections']['monitors'] = empty
+        header['sections'].update(sections)
         header['snapshot'].update(metadata, generation=base['generation'] + 1)
         return _publish(conn, encode(header), changed, removed, revision, clock[1])
 

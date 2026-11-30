@@ -193,13 +193,15 @@ def test_full_streaming_uses_an_ephemeral_native_config(config,tmp_path,monkeypa
 def test_partial_publication_retains_global_failure_and_newer_other_phases(config,snapshot,tmp_path,monkeypatch):
     config['nv_digest']='same';db=tmp_path/'state.db';snapshot['components']['nvchecker']['error']='prior failure';state.commit(db,snapshot, previous=state.read_cached(db))
     monkeypatch.setattr(cfg,'require_unchanged',lambda *_args:None)
+    commit = state.commit
+    monkeypatch.setattr(state, 'commit', lambda *_args, **_kwargs: pytest.fail('used a full upstream commit'))
     def execute(config,previous,now,on_results=None,tracks=None):
         facts,_=nv.import_events('{"name":"binutils","event":"updated","version":"9.0"}',{'binutils':config['native']['binutils']},previous,now)
         on_results(facts)
         visible=state.read(db)
         assert visible['tracks']['binutils']['version']=='9.0'
         assert visible['components']['nvchecker']==snapshot['components']['nvchecker']
-        visible['sources']['binutils']['version']='8.0';visible['generation']+=1;state.commit(db,visible, previous=state.read_cached(db))
+        visible['sources']['binutils']['version']='8.0';visible['generation']+=1;commit(db,visible, previous=state.read_cached(db))
         return {**previous,**facts},None
     result=collector.check_upstreams(config,'unused',db,run_nv=execute)
     assert result['sources']['binutils']['version']=='8.0'

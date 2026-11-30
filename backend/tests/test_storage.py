@@ -305,3 +305,38 @@ def test_monitor_commit_rejects_stale_clock_and_rolls_back_failure(tmp_path, mon
     assert db.read_bytes() == before
     with pytest.raises(ValueError, match='ownership'):
         state.commit_monitors(db, {**update, 'builds': {}}, previous=(raw, revision))
+
+
+def test_upstream_commit_matches_full_write_without_rewriting_other_rows(tmp_path, monkeypatch):
+    db = tmp_path / 'delta.db'
+    reference = tmp_path / 'reference.db'
+    initial = {**state.empty(), 'generation': 1,
+               'builds': {'widget': {'target': {'version': '1'}}},
+               'components': {'builds': {}, 'nvchecker': {'error': 'old'}},
+               'tracks': {'widget': {'version': '2'}, 'keep': {}, 'removed': {}}}
+    stamp = '2026-12-01T00:00:00+00:00'
+    for path in (db, reference):
+        state.commit(path, initial)
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute('UPDATE snapshot_clock SET build_checked_at=?', (stamp,))
+    fields = {'tracks': {'widget': {'version': '3'}, 'keep': {}}, 'native_ids': ['widget', 'keep']}
+    components = {'nvchecker': {'error': None}}
+    ref = state.read_cached(reference)
+    expected = state.merge(ref[0], 'upstreams', fields, components)
+    state.commit(reference, expected, previous=ref)
+    before = rows(db)
+    base = state.read_cached(db)
+    for name in ('pack', '_preserve_clock'):
+        monkeypatch.setattr(storage, name, lambda *a: pytest.fail('upstream commit used the full path'))
+    with pytest.raises(ValueError, match='ownership'):
+        state.commit_upstreams(db, fields, {'builds': {}}, previous=base)
+    result = state.commit_upstreams(db, fields, components, previous=base)
+    after = rows(db)
+    assert after.keys() == before.keys() - {('tracks', 'removed', '')}
+    updated = {('tracks', 'widget', ''), ('components', 'nvchecker', '')}
+    assert {key for key in after if after[key] != before[key]} == updated
+    cached, revision = state.read_cached(db, base)
+    assert cached == state.read(db) == result == state.read(reference) == expected
+    assert revision.build_stamp == stamp
+    with pytest.raises(ValueError, match='changed since read'):
+        state.commit_upstreams(db, fields, components, previous=base)
