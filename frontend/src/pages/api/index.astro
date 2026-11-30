@@ -29,7 +29,7 @@ const batch = '/api/v2/packages:batchGet?names=bash&names=openssl&include=versio
         <tr><td><a href="/api/v2/tracks/meson"><code>/tracks/{'{id}'}</code></a></td><td>Saved version-track observation.</td></tr>
         <tr><td><a href="/api/v2/targets"><code>/targets</code></a></td><td>OBS target identities.</td></tr>
         <tr><td><a href="/api/v2/version"><code>/version</code></a></td><td>Running application version and source commit.</td></tr>
-        <tr><td><a href="/api/v2/status"><code>/status</code></a></td><td>Collection freshness, per-monitor coverage and grouped failures.</td></tr>
+        <tr><td><a href="/api/v2/status"><code>/status</code></a></td><td>Collection freshness, per-monitor coverage and grouped failures. Upstream freshness separates the latest success from the full-coverage timestamp.</td></tr>
         <tr><td><a href="/api/v2/export"><code>/export</code></a></td><td>Streamed, unpaginated snapshot, schema 2. Reject incomplete JSON. Not a database backup.</td></tr>
       </tbody>
     </table>

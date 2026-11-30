@@ -109,6 +109,7 @@ class ProjectionCache:
                 'components': view.component_status(snapshot['components']),
                 'monitor_coverage': index.monitor_coverage(),
                 'failure_groups': failure_groups(rows),
+                'upstream_freshness': view.upstream_freshness(snapshot),
                 'upstream_failures': view.upstream_failures(
                     (row['name'], row['monitors']['version']['data']['upstream']) for row in rows),
             }

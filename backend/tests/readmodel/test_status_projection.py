@@ -49,6 +49,7 @@ def test_indexed_coverage_and_status_preserve_the_published_response(snapshot, t
         'tracked_packages': sum(bool(row['monitors']['version']['data']['track']) for row in index.rows),
         'components': snap['components'], 'monitor_coverage': expected_coverage,
         'failure_groups': failure_groups(index.rows),
+        'upstream_freshness': view.upstream_freshness(snap),
         'upstream_failures': [{'provider': 'forge.example', 'error': 'fixture timeout', 'count': 1, 'packages': ['binutils']}],
     }
     original = deepcopy(index.rows)
@@ -108,3 +109,22 @@ def test_shared_errors_count_packages_once():
     rows = [{'monitors': {'github': {'check': {'error': 'cooldown', 'failures': ['cooldown']}}}}
             for _ in range(3)]
     assert failure_groups(rows) == [{'monitor': 'github', 'error': 'cooldown', 'packages': 3}]
+
+def test_status_distinguishes_recent_upstream_success_from_complete_coverage(snapshot, tmp_path):
+    from tracker import state
+    from tracker.api import create_app
+    from tests.conftest import ProjectedClient
+
+    snapshot['native_ids'] = ['widget@3', 'widget@4', 'not-yet-observed']
+    snapshot['tracks']['widget@3']['fetched_at'] = '2026-01-01T09:00:00+00:00'
+    snapshot['tracks']['widget@4']['fetched_at'] = '2026-01-01T12:00:00+00:00'
+    snapshot['tracks']['removed'] = {'fetched_at': '2026-01-01T13:00:00+00:00'}
+    snapshot['components']['nvchecker'] = {'attempted_at': '2026-01-01T14:00:00+00:00'}
+    db = tmp_path / 'snapshot.sqlite3'
+    state.commit(db, snapshot)
+    result = ProjectedClient(create_app(db)).get('/api/v2/status').json()
+    assert result['upstream_updated_at'] is None
+    assert result['upstream_freshness'] == {
+        'last_success_at': '2026-01-01T12:00:00+00:00',
+        'tracks_with_success': 2, 'tracks_without_success': 1,
+    }

@@ -88,6 +88,25 @@ def collection(snapshot, rows, now):
                       tracked_packages=sum(bool(r['monitors']['version']['data']['track']) for r in rows))
 
 
+def upstream_freshness(snapshot):
+    """Report recent successes separately from the complete-coverage watermark."""
+    tracks = snapshot['tracks']
+    stamps = []
+    missing = 0
+    for name in set(snapshot.get('native_ids', ())):
+        stamp = tracks.get(name, {}).get('fetched_at')
+        try:
+            parsed = datetime.fromisoformat(stamp)
+            if parsed.tzinfo is None:
+                raise ValueError('timestamp has no timezone')
+        except (ValueError, TypeError):
+            missing += 1
+        else:
+            stamps.append((parsed, stamp))
+    return {'last_success_at': max(stamps, default=(None, None))[1],
+            'tracks_with_success': len(stamps), 'tracks_without_success': missing}
+
+
 def source_repository(snapshot):
     """Use the repository checkpoint, not a package's last changed commit.
 
