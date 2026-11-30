@@ -554,3 +554,34 @@ def test_conditional_get_keeps_body_age_and_failed_validation_keeps_disk(tmp_pat
             read()
         assert read()[0] == {'new': True}
     assert validators == [None, '"one"', '"one"', '"one"']
+
+
+def test_retry_after_survives_new_collector_without_blocking_healthy_host(tmp_path, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(monitor_io.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(monitor_io.time, 'monotonic', lambda: clock[0])
+    calls = []
+    limited = 'https://example.org/limited'
+    healthy = 'https://other.example/healthy'
+
+    def send(request):
+        calls.append(str(request.url))
+        if len(calls) == 1:
+            return httpx.Response(429, headers={'Retry-After': '120'})
+        return httpx.Response(200, json={'ok': True})
+
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        first = monitor_io.IO(tmp_path, client=client)
+        with pytest.raises(httpx.HTTPStatusError) as initial:
+            first.json('GET', limited)
+        with pytest.raises(monitor_io.CachedProviderFailure) as repeated:
+            first.json('GET', limited)
+        assert monitor_io.failure_code(initial.value) == monitor_io.failure_code(repeated.value) == 'provider_rate_limited'
+        clock[0] += 30
+        second = monitor_io.IO(tmp_path, client=client)
+        with pytest.raises(monitor_io.ProviderCooldown):
+            second.json('GET', limited + '/another')
+        assert second.json('GET', healthy) == {'ok': True}
+        clock[0] += 90
+        assert monitor_io.IO(tmp_path, client=client).json('GET', limited) == {'ok': True}
+    assert calls == [limited, healthy, limited]

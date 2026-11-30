@@ -16,7 +16,7 @@ from tracker.monitors.requires.model import validate_provides
 from tracker.monitors.schedule import Schedule
 from tracker.monitors.source.release import pinned_revision, pinned_tag, source_archives
 from tracker.monitors.version import compare as version_status
-from tracker.providers.client import IO
+from tracker.providers.client import IO, failure_code
 
 DEFAULT_REFRESH = Schedule(interval_seconds=21600)
 
@@ -230,7 +230,7 @@ def failed(proposed, previous, error, attempted_at):
             'failures': old.get('failures', 0) + 1,
             'checked_at': old.get('checked_at'), 'findings': old.get('findings', []),
             'evidence_revision': old.get('evidence_revision'), 'changed_at': old.get('changed_at'),
-            'error': error.code if isinstance(error, CheckError) else type(error).__name__, 'note': 'Check failed; matching prior findings are retained, not refreshed.'}
+            'error': error.code if isinstance(error, CheckError) else failure_code(error), 'note': 'Check failed; matching prior findings are retained, not refreshed.'}
     if proposed['scope'] == 'current_and_upgrade':
         scopes = [scope for scope in ('current', 'upgrade') if same_release_inputs(proposed, previous, scope)]
         result['findings'] = [f for f in (previous or {}).get('findings', []) if f['scope'] in scopes]

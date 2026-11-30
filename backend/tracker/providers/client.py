@@ -22,11 +22,31 @@ def valid_validator(value):
     return isinstance(value, str) and 0 < len(value) <= 1024 and value.isascii() and value.isprintable()
 
 
+class ProviderCooldown(ValueError):
+    """The upstream host is still within its Retry-After window."""
+
+
+class CachedProviderFailure(ValueError):
+    def __init__(self, reason):
+        super().__init__('provider request failed earlier in this run')
+        self.reason = reason
+
+
+def failure_code(error):
+    if isinstance(error, CachedProviderFailure):
+        return error.reason
+    if isinstance(error, ProviderCooldown):
+        return 'provider_cooldown'
+    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429:
+        return 'provider_rate_limited'
+    return type(error).__name__
+
+
 class IO:
     """Share request results and host pacing within one collection batch.
 
-    Successful responses may survive in the disk cache; failures and Retry-After
-    cooldowns live only in this instance. Injected clients remain caller-owned
+    Successful responses and host Retry-After deadlines may survive on disk.
+    Individual request failures are memoized only for this batch. Injected clients remain caller-owned
     and must disable redirects and configure finite transport timeouts. Close
     this owner only after its worker requests have finished.
     """
@@ -82,20 +102,40 @@ class IO:
     def for_hosts(self, hosts, *, max_age=None):
         return ProviderIO(self, frozenset(hosts), max_age)
 
+    def cooldown_path(self, host):
+        if self.cache and host:
+            key = hashlib.sha256(host.encode()).hexdigest()
+            return self.cache / 'cooldowns' / key
+        return None
+
+    def restore_cooldown(self, host):
+        if host in self.cooldowns:
+            return
+        path = self.cooldown_path(host)
+        remaining = 0.0
+        if path:
+            try:
+                with path.open('r') as stream:
+                    remaining = float(stream.read(128)) - time.time()
+            except (OSError, ValueError):
+                pass
+        self.cooldowns[host] = time.monotonic() + max(0.0, remaining) if math.isfinite(remaining) else 0
+
     def wait_for_host(self, host, interval):
         if not isinstance(interval, (int, float)) or not math.isfinite(interval) or not 0 <= interval <= 60:
             raise ValueError('invalid provider request interval')
         with self.guard:
             lock = self.host_locks[host]
         with lock:
+            self.restore_cooldown(host)
             if self.cooldowns.get(host, 0) > time.monotonic():
-                raise ValueError('provider requested a cooldown')
+                raise ProviderCooldown('provider requested a cooldown')
             delay = self.next_request.get(host, 0) - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
                 # Another worker may have received Retry-After while we waited.
                 if self.cooldowns.get(host, 0) > time.monotonic():
-                    raise ValueError('provider requested a cooldown')
+                    raise ProviderCooldown('provider requested a cooldown')
             if interval:
                 self.next_request[host] = time.monotonic() + interval
 
@@ -112,6 +152,15 @@ class IO:
         with self.guard:
             deadline = time.monotonic() + max(60, delay)
             self.cooldowns[host] = max(self.cooldowns.get(host, 0), deadline)
+            path = self.cooldown_path(host)
+            if path:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    temp = path.with_suffix('.tmp')
+                    temp.write_text(str(time.time() + self.cooldowns[host] - time.monotonic()))
+                    temp.replace(path)
+                except OSError:
+                    pass  # In-memory throttling remains in force.
 
     def json(self, method, url, body=None, *, max_age=None, min_interval=0):
         return self._read(method, url, body, max_age=max_age, min_interval=min_interval)
@@ -149,7 +198,7 @@ class IO:
             if cached and 0 <= now - cached.get('validated', cached['time']) < ttl:
                 self.memory[key] = cached
                 if cached.get('error'):
-                    raise ValueError('provider request failed earlier in this run')
+                    raise CachedProviderFailure(cached['error'])
                 if observed is not None:
                     observed.append((cached['time'], cached.get('validated', cached['time'])))
                 return cached['data']
@@ -201,9 +250,9 @@ class IO:
                 if observed is not None:
                     observed.append((cached['time'], cached.get('validated', cached['time'])))
                 return data
-            except Exception:
+            except Exception as error:
                 # A broken global KEV endpoint must not be retried for every package.
-                self.memory[key] = {'time': now, 'error': True}
+                self.memory[key] = {'time': now, 'error': failure_code(error)}
                 raise
 
 
