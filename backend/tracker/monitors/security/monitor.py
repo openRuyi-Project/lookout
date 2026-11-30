@@ -145,7 +145,7 @@ def advisory_revision(value):
         return None
     whole, fraction, offset = match.groups()
     try:
-        return datetime.fromisoformat(whole + offset.upper()).astimezone(UTC), (fraction or '').rstrip('0')
+        return datetime.fromisoformat(whole + offset.upper()).astimezone(UTC), (fraction or '')
     except (ValueError, OverflowError):
         return None
 
@@ -154,7 +154,24 @@ def same_advisory_revision(reported, expected):
     if reported == expected:
         return True
     expected_instant = advisory_revision(expected)
-    return expected_instant is not None and advisory_revision(reported) == expected_instant
+    detail_instant = advisory_revision(reported)
+    if expected_instant is None or detail_instant is None:
+        return False
+    return (detail_instant[0] == expected_instant[0]
+            and detail_instant[1].rstrip('0') == expected_instant[1].rstrip('0'))
+
+
+def matches_batch_revision(detail, summary):
+    if same_advisory_revision(detail, summary):
+        return True
+    lower = advisory_revision(summary)
+    exact = advisory_revision(detail)
+    if lower is None or exact is None:
+        return False
+    # OSV querybatch may emit a microsecond projection of the full detail timestamp.
+    # This rule is directional: an older detail or a different microsecond needs a requery.
+    return (lower[0] == exact[0] and len(lower[1]) == 6 and 6 < len(exact[1]) <= 9
+            and exact[1].startswith(lower[1]))
 
 
 def osv_batch(requests, io, detail):
@@ -236,7 +253,7 @@ def prepare(jobs, owner):
                                        cache_version=modified)
                     if not isinstance(item, dict) or item.get('id') != identity:
                         raise CheckError('osv_detail_identity_mismatch')
-                    if not same_advisory_revision(item.get('modified'), modified):
+                    if not matches_batch_revision(item.get('modified'), modified):
                         raise CheckError('osv_detail_revision_mismatch')
                     details[key] = item, tuple(scoped.observed[-1:])
                 item, times = details[key]

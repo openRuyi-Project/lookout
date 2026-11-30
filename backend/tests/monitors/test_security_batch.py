@@ -191,3 +191,34 @@ def test_wire_timestamp_representation_does_not_trigger_requery(detail_id, expec
     else:
         assert [row['id'] for row in value] == expected
     assert prepared['b'][0] == []
+
+
+def test_appstream_microsecond_summary_does_not_exhaust_single_query_budget():
+    # Minimal projection of the AppStream CVE-2026-136413 wire observation.
+    summary = {'id': 'CVE-2026-136413', 'modified': '2026-11-27T11:12:26.546246Z'}
+    detail = {**summary, 'modified': '2026-11-27T11:12:26.546246251Z', 'affected': []}
+    assert not monitor.same_advisory_revision(detail['modified'], summary['modified'])
+    assert not monitor.matches_batch_revision(summary['modified'], detail['modified'])
+    assert not monitor.matches_batch_revision(detail['modified'], '2026-11-27T11:12:26.546245Z')
+    assert not monitor.matches_batch_revision(detail['modified'], '2026-11-27T11:12:26.546247Z')
+
+    count = monitor.OSV_REVISION_REQUERIES + 4
+    calls = []
+
+    def send(request):
+        calls.append(request.url.path)
+        if request.url.path == '/v1/querybatch':
+            return httpx.Response(200, json={'results': [{'vulns': [summary]}] * count + [{}]})
+        if request.url.path == '/data/v1/epss':
+            return httpx.Response(200, json={'data': []})
+        assert request.url.path == '/v1/vulns/' + summary['id']
+        return httpx.Response(200, json=detail)
+
+    names = [f'fixture{i}' for i in range(count)] + ['empty']
+    jobs = [(name, {'inputs': {'ecosystem': 'PyPI', 'name': name}, 'subject': {'version': '1.2.1'}},
+             {}, Schedule(3600)) for name in names]
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        prepared = monitor.prepare(jobs, IO(client=client))
+    assert all(prepared[name][0] == [detail] for name in names[:-1])
+    assert prepared['empty'][0] == []
+    assert calls == ['/v1/querybatch', '/v1/vulns/' + summary['id'], '/data/v1/epss']
