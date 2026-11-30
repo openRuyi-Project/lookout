@@ -339,3 +339,36 @@ def test_exact_source_distribution_evidence_and_dynamic_fields():
     with pytest.raises(UnsupportedRelease, match='static'):
         pypi.declarations(settings, '1.0', io, {'requires-dist'})
     assert pypi.withdrawal(settings, '1.0', io).yanked is True
+
+
+@pytest.mark.parametrize('provider', ['yanked', 'requires'])
+def test_revalidation_refreshes_monitor_clock_without_changing_release_evidence(
+        config, snapshot, tmp_path, monkeypatch, provider):
+    from tracker.providers import client as transport
+
+    config['native']['binutils'] = {'source': 'pypi', 'pypi': 'upstream-fixture'}
+    monkeypatch.setattr(state, 'compare', lambda *args: 'current')
+    now = [1000.0]
+    monkeypatch.setattr(transport.time, 'time', lambda: now[0])
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if request.headers.get('If-None-Match'):
+            return httpx.Response(304)
+        version = request.url.path.split('/')[-2]
+        return httpx.Response(200, headers={'ETag': '"release"'}, json={'info': {
+            'name': 'upstream-fixture', 'version': version, 'yanked': True, 'requires_python': '>=3.8'}})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        proposed = monitor.plan(config, snapshot, 'binutils', provider)
+        def run(previous=None):
+            return monitor.execute(provider, proposed, IO(tmp_path, client=client, ttl=10), previous)
+        first = run()
+        now[0] += 11
+        second = run(first)
+        assert len(calls) == 2 and first['status'] == second['status'] == 'ok'
+        assert first['findings'] == second['findings'] and first['evidence_revision'] == second['evidence_revision']
+        assert first['checked_at'] < second['checked_at']
+        now[0] += 2
+        assert run(second)['checked_at'] == second['checked_at'] and len(calls) == 2

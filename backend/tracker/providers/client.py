@@ -151,7 +151,7 @@ class IO:
                 if cached.get('error'):
                     raise ValueError('provider request failed earlier in this run')
                 if observed is not None:
-                    observed.append(cached['time'])
+                    observed.append((cached['time'], cached.get('validated', cached['time'])))
                 return cached['data']
             try:
                 host = urlsplit(url).hostname
@@ -199,7 +199,7 @@ class IO:
                         pass
                 self.memory[key] = cached
                 if observed is not None:
-                    observed.append(cached['time'])
+                    observed.append((cached['time'], cached.get('validated', cached['time'])))
                 return data
             except Exception:
                 # A broken global KEV endpoint must not be retried for every package.
@@ -219,12 +219,20 @@ class ProviderIO:
         self.today = owner.today
         self.observed = []
 
+    def _oldest(self, clock):
+        if self.observed:
+            return datetime.fromtimestamp(min(stamps[clock] for stamps in self.observed), UTC).isoformat(timespec='seconds')
+        return None
+
     @property
     def observed_at(self):
-        """Oldest successful response used by this check, including cache hits."""
-        if self.observed:
-            return datetime.fromtimestamp(min(self.observed), UTC).isoformat(timespec='seconds')
-        return None
+        """Oldest successful validation of a representation used by this check."""
+        return self._oldest(1)
+
+    @property
+    def content_at(self):
+        """Oldest download time; a conditional 304 never changes this clock."""
+        return self._oldest(0)
 
     def json(self, method, url, body=None, *, min_interval=0, accept=None, cache_version=None):
         self.validate(method, url)
