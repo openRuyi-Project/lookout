@@ -156,3 +156,38 @@ def test_osv_reason_survives_generic_monitor_error_projection():
                   CheckError('osv_detail_identity_mismatch'), '2026-01-01T00:00:00Z')
     assert fact['error'] == 'osv_detail_identity_mismatch'
     assert fact['status'] == 'error'
+
+
+@pytest.mark.parametrize(('left', 'right', 'same'), [
+    ('2026-02-01T00:00:00Z', '2026-02-01T01:00:00.000+01:00', True),
+    ('2026-02-01T00:00:00.123456789Z', '2026-02-01T00:00:00.1234567890+00:00', True),
+    ('2026-02-01T00:00:00.123456789Z', '2026-02-01T00:00:00.123456788Z', False),
+    ('2026-02-01T00:00:00.1Z', '2026-02-01T00:00:01Z', False),
+    ('2026-02-01T00:00:00', '2026-02-01T00:00:00Z', False),
+])
+def test_advisory_revision_precision(left, right, same):
+    assert monitor.same_advisory_revision(left, right) is same
+
+
+@pytest.mark.parametrize(('detail_id', 'expected'), [('OSV-1', ['OSV-1']), ('different', None)])
+def test_wire_timestamp_representation_does_not_trigger_requery(detail_id, expected):
+    latest = {'id': detail_id, 'modified': '2026-02-01T00:00:00.000Z', 'affected': []}
+
+    def send(request):
+        if request.url.path.endswith('/querybatch'):
+            return httpx.Response(200, json={'results': [
+                {'vulns': [{'id': 'OSV-1', 'modified': '2026-02-01T00:00:00Z'}]}, {},
+            ]})
+        assert request.url.path.endswith('/vulns/OSV-1')
+        return httpx.Response(200, json=latest)
+
+    jobs = [(name, {'inputs': {'ecosystem': 'PyPI', 'name': name}, 'subject': {'version': '1'}},
+             {}, Schedule(3600)) for name in ('a', 'b')]
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        prepared = monitor.prepare(jobs, IO(client=client))
+    value = prepared['a'][0]
+    if expected is None:
+        assert value.code == 'osv_detail_identity_mismatch'
+    else:
+        assert [row['id'] for row in value] == expected
+    assert prepared['b'][0] == []

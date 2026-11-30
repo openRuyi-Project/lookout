@@ -3,7 +3,7 @@
 import json
 import re
 from collections import defaultdict
-from datetime import date
+from datetime import UTC, date, datetime
 from ipaddress import ip_address
 from urllib.parse import quote, urlsplit
 
@@ -135,6 +135,28 @@ OSV_REVISION_REQUERIES = 8
 OSV_URL = 'https://api.osv.dev/v1/'
 
 
+def advisory_revision(value):
+    """Exact RFC 3339 instant without truncating fractions to microseconds."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r'([0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2})'
+                         r'(?:\.([0-9]+))?([Zz]|[+-][0-9]{2}:[0-9]{2})', value)
+    if not match:
+        return None
+    whole, fraction, offset = match.groups()
+    try:
+        return datetime.fromisoformat(whole + offset.upper()).astimezone(UTC), (fraction or '').rstrip('0')
+    except (ValueError, OverflowError):
+        return None
+
+
+def same_advisory_revision(reported, expected):
+    if reported == expected:
+        return True
+    expected_instant = advisory_revision(expected)
+    return expected_instant is not None and advisory_revision(reported) == expected_instant
+
+
 def osv_batch(requests, io, detail):
     """Keep pagination and errors attached to the original query index."""
     entries, seen = [[] for _ in requests], [set() for _ in requests]
@@ -214,7 +236,7 @@ def prepare(jobs, owner):
                                        cache_version=modified)
                     if not isinstance(item, dict) or item.get('id') != identity:
                         raise CheckError('osv_detail_identity_mismatch')
-                    if item.get('modified') != modified:
+                    if not same_advisory_revision(item.get('modified'), modified):
                         raise CheckError('osv_detail_revision_mismatch')
                     details[key] = item, tuple(scoped.observed[-1:])
                 item, times = details[key]
