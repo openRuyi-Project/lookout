@@ -235,3 +235,16 @@ def test_shipped_fast_polling_retains_a_bulk_request_budget():
 def test_global_monitor_interval_is_not_an_implicit_override():
     with pytest.raises(ValueError, match='unknown monitor runner setting'):
         monitor.settings({'monitors': {'interval_seconds': 1800}})
+
+
+def test_partial_scoped_unsupported_uses_regular_schedule():
+    checked = datetime.fromisoformat('2026-11-30T12:00:00+00:00')
+    policy = Schedule(43200, 300, 3600)
+    stable = {'status': 'partial', 'fingerprint': 'same', 'attempted_at': checked.isoformat(),
+              'failures': 99, 'scope_checks': {'current': {'status': 'ok'}, 'upgrade': {'status': 'unsupported'}}}
+    failed = {**stable, 'scope_checks': {'current': {'status': 'ok'}, 'upgrade': {'status': 'error'}}}
+    assert not policy.due(stable, 'same', checked + timedelta(hours=1))
+    assert policy.due(stable, 'same', checked + timedelta(hours=12))
+    assert policy.due(stable, 'changed', checked)
+    assert policy.due(failed, 'same', checked + timedelta(hours=1))
+    assert policy.due({**stable, 'scope_checks': {}}, 'same', checked + timedelta(hours=1))

@@ -3,6 +3,15 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 
+def needs_retry(observation):
+    status = observation.get('status')
+    if status != 'partial':
+        return status == 'error'
+    scopes = observation.get('scope_checks')
+    # Unscoped partial checks (such as security enrichment) remain retryable.
+    return not scopes or any(scope['status'] == 'error' for scope in scopes.values())
+
+
 @dataclass(frozen=True)
 class Schedule:
     interval_seconds: int
@@ -31,7 +40,7 @@ class Schedule:
     def deadline(self, previous):
         stamp = previous.get('attempted_at') or previous.get('checked_at')
         failures = (max(1, previous.get('failures', 0))
-                    if previous.get('status') in ('error', 'partial') else 0)
+                    if needs_retry(previous) else 0)
         try:
             previous_at = datetime.fromisoformat(stamp)
             if previous_at.tzinfo is not None:

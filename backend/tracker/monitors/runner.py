@@ -13,7 +13,7 @@ from tracker.monitors import observations as history
 from tracker.monitors.model import CORE_IDS, CheckError, fingerprint, validate_findings, validate_url
 from tracker.monitors.registry import REGISTRY
 from tracker.monitors.requires.model import validate_provides
-from tracker.monitors.schedule import Schedule
+from tracker.monitors.schedule import Schedule, needs_retry
 from tracker.monitors.source.release import pinned_revision, pinned_tag, source_archives
 from tracker.monitors.version import compare as version_status
 from tracker.providers.client import IO, failure_code
@@ -258,7 +258,7 @@ def execute(provider, proposed, io, previous=None, *, schedule=None, prepared=No
         policy = schedule or refresh_policy(provider, proposed, old, {})
         # A short module recheck must not silently reuse the transport's six-hour cache.
         max_age = policy.interval_seconds
-        if old.get('status') in ('error', 'partial'):
+        if needs_retry(old):
             max_age = min(max_age, policy.retry_seconds)
         scoped_io = io.for_hosts(REGISTRY[provider].HOSTS, max_age=max_age)
         adapter = REGISTRY[provider]
@@ -295,7 +295,7 @@ def execute(provider, proposed, io, previous=None, *, schedule=None, prepared=No
         checked_at = (max((c['checked_at'] for c in output['scope_checks'].values() if c.get('checked_at')), default=None)
                       if combined else observed_at)
         result = {**proposed, **output, 'attempted_at': attempted_at, 'checked_at': checked_at,
-                'failures': old.get('failures', 0) + 1 if output['status'] in ('partial', 'error') else 0,
+                'failures': old.get('failures', 0) + 1 if needs_retry(output) else 0,
                 'evidence_revision': revision,
                 'changed_at': old.get('changed_at') if unchanged else attempted_at}
         if output['status'] in ('error', 'partial', 'unsupported') and not history.has_primary_result(result):
