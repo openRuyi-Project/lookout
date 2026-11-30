@@ -172,7 +172,7 @@ It then migrates the data. If the storage-format change is unsupported, the upgr
 | SSR diagnostics | Set container environment variable `LOOKOUT_SERVER_TIMING=1` to include API, cache-key and (on render) HTML preparation times in the `Server-Timing` header on package pages and listings. Off by default. |
 | Port | `install.py --port`. Later, change `PublishPort=127.0.0.1:PORT:8080` in `$UNIT` |
 | Resource limits | `--memory 8g --cpus 4 --pids-limit 512`. Later, edit the Quadlet |
-| GitHub activity token (optional) | `LOOKOUT_GITHUB_TOKEN` in the container environment, with read-only repository access |
+| GitHub token (optional) | `LOOKOUT_GITHUB_TOKEN` in the container environment. Used by GitHub activity and nvchecker GitHub tracks. An explicit nvchecker GitHub key takes precedence. |
 | Monitor proxy | `--env TRACKER_MONITOR_PROXY=URL` |
 | Host-local proxy | `--network pasta:-T,7890 --env TRACKER_MONITOR_PROXY=http://127.0.0.1:7890` |
 | OBS, Git and monitor schedules | `tracker.toml` in the active `/config` mount |

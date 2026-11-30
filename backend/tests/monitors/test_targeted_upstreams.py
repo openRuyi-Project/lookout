@@ -283,3 +283,56 @@ def test_real_native_cli_two_selected_tracks_and_error_exit(config, snapshot, tm
         assert second['components'] == snapshot['components']
     finally:
         server.shutdown(); server.server_close(); thread.join()
+
+
+@pytest.mark.parametrize('subset', [None, ['binutils']])
+@pytest.mark.parametrize('explicit', [False, True])
+def test_github_token_is_scoped_and_temporary(config, tmp_path, monkeypatch, subset, explicit):
+    token = 'fixture-env-token'
+    monkeypatch.setenv('LOOKOUT_GITHUB_TOKEN', token)
+    config['native']['binutils'] = {'source': 'github', 'github': 'fixture/binutils'}
+    keys = tmp_path / 'keys.toml'
+    keys.write_text('[keys]\nother = "keep"\n' + ('github = "explicit"\n' if explicit else ''))
+    original_keys = keys.read_bytes()
+    original = write_native(tmp_path, config, {'keyfile': 'keys.toml'})
+    with nv.command_config(config, subset) as path:
+        config_path = Path(path)
+        assert token not in config_path.read_text()
+        parsed = tomllib.loads(config_path.read_text())
+        actual_path = config_path.parent / parsed['__config__']['keyfile']
+        assert tomllib.loads(actual_path.read_text())['keys'] == {
+            'other': 'keep', **({'github': 'explicit'} if explicit else {'github.com': token})}
+        if not explicit:
+            assert actual_path.stat().st_mode & 0o777 == 0o600
+    assert keys.read_bytes() == original_keys and original.exists()
+    assert actual_path.exists() is explicit
+    with nv.command_config(config, ['widget@3']) as path:
+        assert tomllib.loads(Path(path).read_text())['__config__']['keyfile'] == str(keys)
+
+def test_nvchecker_github_adapter_authenticates_only_github_dot_com(config, tmp_path, monkeypatch):
+    import asyncio
+
+    from nvchecker_source import github
+
+    monkeypatch.setenv('LOOKOUT_GITHUB_TOKEN', 'fixture-token')
+    config['native']['binutils'] = {'source': 'github', 'github': 'fixture/binutils', 'use_latest_release': True}
+    config['native']['widget@3'] = {'source': 'github', 'github': 'fixture/widget',
+                                    'host': 'git.fixture.invalid', 'use_latest_release': True}
+    original = write_native(tmp_path, config)
+    calls = []
+
+    class Cache:
+        async def get_json(self, url, *, headers):
+            calls.append((url, headers.get('Authorization')))
+            return {'tag_name': 'v2', 'html_url': 'https://example.invalid/releases/v2'}
+
+    with nv.command_config(config, None) as path:
+        parsed = tomllib.loads(Path(path).read_text())
+        assert 'fixture-token' not in Path(path).read_text()
+        keyfile = github.KeyManager(Path(parsed['__config__']['keyfile']))
+        keyfile.netrc = {}  # No machine credentials in the fixture.
+        for name in ('binutils', 'widget@3'):
+            asyncio.run(github.get_version_real(name, parsed[name], cache=Cache(), keymanager=keyfile))
+    assert original.exists()
+    assert [(url.split('/')[2], auth) for url, auth in calls] == [
+        ('api.github.com', 'token fixture-token'), ('api.git.fixture.invalid', None)]
