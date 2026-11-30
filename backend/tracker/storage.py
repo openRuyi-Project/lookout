@@ -144,37 +144,55 @@ def _publish(conn, header, changed, removed, revision, stamp):
         payload=excluded.payload, digest=excluded.digest, revision=excluded.revision''', changed)
     conn.execute('INSERT INTO snapshot VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload', (header,))
     conn.execute('INSERT OR REPLACE INTO snapshot_clock VALUES (1, ?, ?)', (revision, stamp))
-    conn.execute(f'PRAGMA user_version={FORMAT}')
     return dict(changed_records=len(changed), deleted_records=len(removed),
                 serialized_bytes=len(header.encode()) + sum(len(row[3].encode()) for row in changed))
+
+
+@contextmanager
+def _write_transaction(db, *, create=False):
+    uri = Path(db).resolve().as_uri() + ('?mode=rwc' if create else '?mode=rw')
+    with closing(sqlite3.connect(uri, uri=True, timeout=10, autocommit=True)) as conn:
+        conn.execute('PRAGMA synchronous=FULL')
+        conn.execute('PRAGMA trusted_schema=OFF')
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            yield conn
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
 
 
 @contextmanager
 def _transaction(db, previous):
     db = Path(db)
     db.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db, timeout=10)) as conn:
-        conn.execute('PRAGMA journal_mode=DELETE')
-        conn.execute('PRAGMA synchronous=FULL')
-        conn.execute('BEGIN IMMEDIATE')
-        try:
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name='snapshot'").fetchone()
-            if version != FORMAT and (version != 0 or exists):
-                raise ValueError('database migration required; use deploy/migrate-state.py before starting collectors')
+    with _write_transaction(db, create=previous is None or previous[1] is None) as conn:
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version == 0 and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='snapshot'").fetchone():
             _create(conn)
-            clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
-            if exists and clock is None:
-                raise ValueError('snapshot clock row is missing')
-            revision = previous[1] if previous is not None else None
-            expected = (revision.token, revision.build_stamp) if revision else None
-            if clock != expected:
-                raise ValueError('snapshot changed since read; refusing stale incremental write')
-            yield conn, clock
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
+            conn.execute(f'PRAGMA user_version={FORMAT}')
+        elif version != FORMAT:
+            raise ValueError('database migration required; use deploy/migrate-state.py before starting collectors')
+        clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
+        if version == FORMAT and clock is None:
+            raise ValueError('snapshot clock row is missing')
+        revision = previous[1] if previous is not None else None
+        expected = (revision.token, revision.build_stamp) if revision else None
+        if clock != expected:
+            raise ValueError('snapshot changed since read; refusing stale incremental write')
+        yield conn, clock
+
+
+def update_build_clock(db, stamp, revision):
+    with _write_transaction(db) as conn:
+        updated = conn.execute(
+            'UPDATE snapshot_clock SET build_checked_at=? WHERE id=1 AND revision=? AND build_checked_at IS ?',
+            (stamp, revision.token, revision.build_stamp))
+        if updated.rowcount != 1:
+            raise ValueError('snapshot changed since read; refusing stale heartbeat')
 
 
 def commit(db, snapshot, *, previous=None):
@@ -260,7 +278,8 @@ def commit_sections(db, fields, *, previous):
 
 def read(db, previous: tuple[Snapshot, Revision | None] | None = None) -> tuple[Snapshot, Revision, str | None]:
     """Capture rows in one read transaction, then decode after releasing its lock."""
-    with closing(sqlite3.connect(Path(db).resolve().as_uri() + '?mode=ro', uri=True, timeout=10)) as conn:
+    with closing(sqlite3.connect(Path(db).resolve().as_uri() + '?mode=ro', uri=True, timeout=10,
+                                 autocommit=True)) as conn:
         conn.execute('BEGIN')
         version = conn.execute('PRAGMA user_version').fetchone()[0]
         if version not in (0, 2, FORMAT):
@@ -336,42 +355,33 @@ def migrate(db):
     The caller must stop collectors and create a verified backup first. Readers
     can inspect the old format; ordinary writes never migrate it implicitly.
     """
-    path = Path(db)
-    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=rw', uri=True, timeout=10)) as conn:
-        conn.execute('PRAGMA synchronous=FULL')
-        conn.execute('BEGIN IMMEDIATE')
-        try:
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version == FORMAT:
-                conn.rollback()
-                return False
-            if version == 2:
-                row = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
-                if row is None:
-                    raise ValueError('snapshot row is missing')
-                header = json.loads(row[0])
-                if header.get('storage') != 2:
-                    raise ValueError('snapshot storage header is invalid')
-                header['storage'] = FORMAT
-                conn.execute('UPDATE snapshot SET payload=? WHERE id=1', (encode(header),))
-                conn.execute('UPDATE snapshot_clock SET revision=? WHERE id=1', (uuid.uuid4().hex,))
-                conn.execute(f'PRAGMA user_version={FORMAT}')
-                conn.commit()
-                return True
-            if version != 0:
-                raise ValueError('unsupported database storage version')
+    with _write_transaction(db) as conn:
+        version = conn.execute('PRAGMA user_version').fetchone()[0]
+        if version == FORMAT:
+            return False
+        if version == 2:
             row = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
-            clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
-            if row is None or clock is None:
-                raise ValueError('snapshot or clock row is missing')
-            snapshot = json.loads(row[0])
-            header, records = pack(snapshot)
-            _create(conn)
-            _write(conn, header, records, snapshot)
-            # Heartbeats are observations too; migration must not erase their time.
-            conn.execute('UPDATE snapshot_clock SET build_checked_at=? WHERE id=1', (clock[1],))
-            conn.commit()
+            if row is None:
+                raise ValueError('snapshot row is missing')
+            header = json.loads(row[0])
+            if header.get('storage') != 2:
+                raise ValueError('snapshot storage header is invalid')
+            header['storage'] = FORMAT
+            conn.execute('UPDATE snapshot SET payload=? WHERE id=1', (encode(header),))
+            conn.execute('UPDATE snapshot_clock SET revision=? WHERE id=1', (uuid.uuid4().hex,))
+            conn.execute(f'PRAGMA user_version={FORMAT}')
             return True
-        except BaseException:
-            conn.rollback()
-            raise
+        if version != 0:
+            raise ValueError('unsupported database storage version')
+        row = conn.execute('SELECT payload FROM snapshot WHERE id=1').fetchone()
+        clock = conn.execute('SELECT revision, build_checked_at FROM snapshot_clock WHERE id=1').fetchone()
+        if row is None or clock is None:
+            raise ValueError('snapshot or clock row is missing')
+        snapshot = json.loads(row[0])
+        header, records = pack(snapshot)
+        _create(conn)
+        _write(conn, header, records, snapshot)
+        conn.execute(f'PRAGMA user_version={FORMAT}')
+        # Heartbeats are observations too; migration must not erase their time.
+        conn.execute('UPDATE snapshot_clock SET build_checked_at=? WHERE id=1', (clock[1],))
+        return True

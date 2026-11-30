@@ -43,6 +43,8 @@ class StateConnectionTests(unittest.TestCase):
 
         def open_connection(*args, **kwargs):
             connection = connect(*args, factory=Connection, **kwargs)
+            connection.statements = []
+            connection.set_trace_callback(connection.statements.append)
             connections.append(connection)
             return connection
 
@@ -53,6 +55,15 @@ class StateConnectionTests(unittest.TestCase):
         self.assertTrue(connections[0].closed)
         with self.assertRaises(sqlite3.ProgrammingError):
             connections[0].execute('SELECT 1')
+
+    def assert_regular_write(self, connections):
+        self.assert_closed(connections)
+        connection = connections[0]
+        statements = connection.statements
+        self.assertEqual(statements[:3], ['PRAGMA synchronous=FULL', 'PRAGMA trusted_schema=OFF', 'BEGIN IMMEDIATE'])
+        self.assertEqual(statements[-1], 'COMMIT')
+        self.assertFalse(any(sql.startswith(('CREATE TABLE', 'PRAGMA journal_mode=', 'PRAGMA user_version='))
+                             for sql in statements))
 
     def heartbeat(self):
         stamp = '2026-09-25T00:01:00+00:00'
@@ -65,7 +76,7 @@ class StateConnectionTests(unittest.TestCase):
         connections, recording = self.record_connections()
         with recording:
             state.commit(self.db, changed, previous=self.previous)
-        self.assert_closed(connections)
+        self.assert_regular_write(connections)
         self.assertEqual(state.read(self.db), changed)
 
     def test_missing_database_is_a_cold_start_without_creating_it(self):
@@ -103,13 +114,14 @@ class StateConnectionTests(unittest.TestCase):
         with recording, self.assertRaises(sqlite3.OperationalError):
             state.commit(self.db, changed, previous=self.previous)
         self.assert_closed(connections)
+        self.assertEqual(connections[0].statements[-1], 'ROLLBACK')
         self.assertEqual(state.read(self.db), self.snapshot)
 
     def test_heartbeat_closes_after_committing(self):
         connections, recording = self.record_connections()
         with recording:
             self.assertTrue(self.heartbeat())
-        self.assert_closed(connections)
+        self.assert_regular_write(connections)
         actual = state.read(self.db)
         self.assertEqual(actual['components']['builds']['fetched_at'], '2026-09-25T00:01:00+00:00')
         self.assertEqual(actual['generation'], self.snapshot['generation'])

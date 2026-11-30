@@ -89,13 +89,8 @@ def commit_build_heartbeat(db, latest, patches, component, *, revision):
                     or {k: v for k, v in fact.items() if k not in stamps} !=
                        {k: v for k, v in old.items() if k in BUILD_FIELDS['builds'] - stamps}):
                 return False
-    with closing(sqlite3.connect(db, timeout=10)) as conn, conn:
-        updated = conn.execute(
-            'UPDATE snapshot_clock SET build_checked_at=? WHERE id=1 AND revision=? AND build_checked_at IS ?',
-            (stamp, revision.token, revision.build_stamp))
-        if updated.rowcount != 1:
-            raise ValueError('snapshot changed since read; refusing stale heartbeat')
-        return True
+    storage.update_build_clock(db, stamp, revision)
+    return True
 
 
 def commit(db, snapshot, *, previous=None):
