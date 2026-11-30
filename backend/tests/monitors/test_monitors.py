@@ -286,11 +286,12 @@ def test_monitor_batch_fairness_and_partial_publication(config, snapshot, monkey
     config.update(monitors={'enabled':['first','second'], 'batch_size':2, 'workers':1}, config_digest='fixture', nv_digest='fixture')
     monkeypatch.setattr(monitor.cfg, 'require_unchanged', lambda config, path: None)
     db = tmp_path/'state.db';state.commit(db, snapshot, previous=state.read_cached(db))
-    commit = state.commit
-    def capture(path, new, **kwargs):
-        published.append(deepcopy(new))
-        return commit(path, new, **kwargs)
-    monkeypatch.setattr(state, 'commit', capture)
+    commit = state.commit_monitors
+    def capture(path, fields, **kwargs):
+        result = commit(path, fields, **kwargs)
+        published.append(state.read(path))
+        return result
+    monkeypatch.setattr(state, 'commit_monitors', capture)
     result = monitor.collect(config, 'unused', db, io=FixtureIO({}))
     assert Counter(calls) == {'first': 1, 'second': 1}
     assert len(published) >= 3
