@@ -138,6 +138,12 @@ The service and both timers must be active. The backup status must report
 | `/readyz`, or compatibility `/healthz` | The snapshot and its projection are readable. HTTP 200 may still report `degraded`. |
 | `/api/v2/status` | Collection timestamps, coverage and failures. |
 
+`monitor_refresh` in `/api/v2/status` reports the last round that selected work.
+Compare `due` with `selected` for backlog, and `completed` with `fresh` for checks
+that did not advance evidence time. `failed_or_partial` and `discarded` identify
+failure and input changes during publication. `oldest_deadline` covers only due
+jobs with a known deadline; newly eligible jobs may not have one.
+
 Initial collection is asynchronous. The installer waits a limited time for readiness to change from 503.
 On the target host, check provider access and service recovery after logout and reboot.
 

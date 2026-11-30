@@ -1,6 +1,6 @@
 """Pure refresh policy shared by batch collectors and per-subject monitors."""
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 @dataclass(frozen=True)
@@ -28,14 +28,20 @@ class Schedule:
             return self.interval_seconds
         return min(self.retry_seconds * 2 ** min(failures - 1, 20), self.max_retry_seconds)
 
-    def due(self, previous, fingerprint, now):
-        if previous.get('fingerprint') != fingerprint:
-            return True
+    def deadline(self, previous):
         stamp = previous.get('attempted_at') or previous.get('checked_at')
         failures = (max(1, previous.get('failures', 0))
                     if previous.get('status') in ('error', 'partial') else 0)
         try:
-            age = (now - datetime.fromisoformat(stamp)).total_seconds()
-            return age < -300 or age >= self.delay(failures)
-        except (ValueError, TypeError):
+            previous_at = datetime.fromisoformat(stamp)
+            if previous_at.tzinfo is not None:
+                return previous_at, previous_at + timedelta(seconds=self.delay(failures))
+        except (ValueError, TypeError, OverflowError):
+            pass
+        return None
+
+    def due(self, previous, fingerprint, now):
+        if previous.get('fingerprint') != fingerprint:
             return True
+        timing = self.deadline(previous)
+        return timing is None or now >= timing[1] or timing[0] - now > timedelta(minutes=5)

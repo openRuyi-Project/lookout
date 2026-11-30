@@ -263,6 +263,8 @@ def execute(provider, proposed, io, previous=None, *, schedule=None, prepared=No
         scoped_io = io.for_hosts(REGISTRY[provider].HOSTS, max_age=max_age)
         adapter = REGISTRY[provider]
         args = (proposed['subject'], proposed['inputs'], scoped_io)
+        if isinstance(prepared, Exception):
+            raise prepared
         output = adapter.check(*args) if prepared is None else getattr(adapter, 'check_prepared')(*args, prepared)
         # Reinterpreting cached bytes is not a new upstream observation.
         observed_at = getattr(scoped_io, 'observed_at', None) or attempted_at
@@ -310,6 +312,34 @@ def check(config, snapshot, name, provider, io):
     return execute(provider, proposed, io, schedule=refresh_policy(provider, proposed, {}, settings(config)))
 
 
+def refresh_counts(queue, completed, valid):
+    counts_by_provider = {provider: dict(counts) for provider, counts in queue.items()}
+
+    def advanced(new, old):
+        checked = new.get('checked_at')
+        return checked and checked > (old.get('checked_at') or '')
+
+    for (name, provider), (fact, previous) in completed.items():
+        counts = counts_by_provider[provider]
+        counts['completed'] += 1
+        published = valid.get(name, {}).get(provider, {})
+        if (published.get('fingerprint') != fact['fingerprint']
+                or published.get('attempted_at') != fact['attempted_at']
+                or published.get('input_status') != 'pending'):
+            counts['discarded'] += 1
+            continue
+        if fact['status'] in ('error', 'partial'):
+            counts['failed_or_partial'] += 1
+        if scopes := fact.get('scope_checks'):
+            newer = any(advanced(check, previous.get('scope_checks', {}).get(scope, {}))
+                        for scope, check in scopes.items())
+        else:
+            newer = advanced(fact, previous)
+        if newer:
+            counts['fresh'] += 1
+    return counts_by_provider
+
+
 def collect(config, config_path, db, *, io=None):
     options = settings(config)
     own_io = io is None
@@ -320,6 +350,9 @@ def collect(config, config_path, db, *, io=None):
             observations, jobs = {}, []
             now = datetime.now(UTC)
             versions = version_status.evaluate_all(snapshot, now)
+            queue = {provider: {'due': 0, 'selected': 0, 'completed': 0, 'fresh': 0,
+                                'failed_or_partial': 0, 'discarded': 0, 'oldest_deadline': None}
+                     for provider in options['enabled']}
             for name, version in versions.items():
                 observations[name] = {}
                 for provider in options['enabled']:
@@ -341,6 +374,12 @@ def collect(config, config_path, db, *, io=None):
                                                         else retain_current(proposed, previous))
                         if (policy.due(previous, proposed['fingerprint'], now)
                                 or pending):
+                            counts = queue[provider]
+                            counts['due'] += 1
+                            timing = policy.deadline(previous) if same and not pending else None
+                            if timing and timing[1] <= now:
+                                oldest = counts['oldest_deadline']
+                                counts['oldest_deadline'] = min(oldest, timing[1]) if oldest else timing[1]
                             jobs.append((previous.get('attempted_at', '') if same else '', provider, name, proposed, previous, policy))
             # Retry failures fairly; never let a bad first package monopolize batches.
             jobs.sort(key=lambda row: row[:3])
@@ -353,8 +392,13 @@ def collect(config, config_path, db, *, io=None):
                     if len(selected_jobs) == options['batch_size']:
                         break
                     selected_jobs.append(queues[provider].popleft())
+                    queue[provider]['selected'] += 1
                     if not queues[provider]:
                         del queues[provider]
+            completed = {}
+            for counts in queue.values():
+                deadline = counts['oldest_deadline']
+                counts['oldest_deadline'] = deadline.isoformat() if deadline else None
             catalog = {mid: {'title': getattr(REGISTRY[mid], 'TITLE', mid)} for mid in options['enabled']}
             dependency_packages = config.get('openruyi', {}).get('dependencies', {})
             dependency_environments = config.get('openruyi', {}).get('dependency_environments', {})
@@ -382,15 +426,19 @@ def collect(config, config_path, db, *, io=None):
                                 # Keep the original check time; rebind only identical query inputs.
                                 valid[name][provider] = {**fact, 'subject': expected['subject'],
                                                         'input_status': 'pending', 'input_note': None}
+                    metrics = ({'started_at': now.isoformat(), 'providers': refresh_counts(queue, completed, valid)}
+                               if selected_jobs else latest.get('monitor_refresh'))
                     if (latest.get('monitors') == valid and latest.get('monitor_catalog') == catalog and
                             latest.get('dependency_packages', {}) == dependency_packages and
                             latest.get('dependency_environments', {}) == dependency_environments and
-                            latest.get('monitor_stale_after_seconds') == options['stale_after_seconds']):
+                            latest.get('monitor_stale_after_seconds') == options['stale_after_seconds'] and
+                            latest.get('monitor_refresh') == metrics):
                         return latest
                     result = state.merge(latest, 'monitors', {'monitors': valid, 'monitor_catalog': catalog,
                         'dependency_packages': dependency_packages,
                         'dependency_environments': dependency_environments,
-                        'monitor_stale_after_seconds': options['stale_after_seconds']})
+                        'monitor_stale_after_seconds': options['stale_after_seconds'],
+                        'monitor_refresh': metrics})
                     state.commit(db, result, previous=previous_snapshot)
                 return result
             # Publish input invalidation and completed checks without waiting for
@@ -404,14 +452,22 @@ def collect(config, config_path, db, *, io=None):
             for _, provider, name, proposed, previous, policy in selected_jobs:
                 if getattr(REGISTRY[provider], 'prepare', None):
                     batches[provider].append((name, proposed, previous, policy))
-            prepared = {provider: getattr(REGISTRY[provider], 'prepare')(batch, io) for provider, batch in batches.items()}
+            prepared = {}
+            for provider, batch in batches.items():
+                try:
+                    prepared[provider] = getattr(REGISTRY[provider], 'prepare')(batch, io)
+                except Exception as error:
+                    # A failed provider preflight must not prevent other providers from running.
+                    prepared[provider] = dict.fromkeys((name for name, *_ in batch), error)
             with ThreadPoolExecutor(max_workers=options['workers'], thread_name_prefix='monitor') as pool:
                 pending = {pool.submit(execute, provider, proposed, io, previous, schedule=policy,
-                                       prepared=prepared.get(provider, {}).get(name)): (name, provider)
+                                       prepared=prepared.get(provider, {}).get(name)): (name, provider, previous)
                            for _, provider, name, proposed, previous, policy in selected_jobs}
                 for future in as_completed(pending):
-                    name, provider = pending[future]
-                    observations[name][provider] = future.result()
+                    name, provider, previous = pending[future]
+                    fact = future.result()
+                    observations[name][provider] = fact
+                    completed[name, provider] = fact, previous
                     unpublished = True
                     if time.monotonic() - last_published >= 5:
                         result = publish()

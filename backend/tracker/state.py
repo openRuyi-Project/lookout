@@ -231,7 +231,7 @@ PHASE_FIELDS = {
     'upstreams': frozenset(('tracks', 'native_ids', 'nv_digest', 'bindings')),
     'specs': frozenset(('specs', 'spec_interval_seconds')),
     'monitors': frozenset(('monitors', 'monitor_catalog', 'monitor_stale_after_seconds', 'dependency_packages',
-                           'dependency_environments')),
+                           'dependency_environments', 'monitor_refresh')),
     'builds': frozenset(('builds',)),
     'github': frozenset(('github_items', 'github_links', 'github_repositories')),
 }

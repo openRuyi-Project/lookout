@@ -107,6 +107,7 @@ class ProjectionCache:
             statistics = {
                 'source_versions': sum(bool(row['monitors']['source']['data']['version']) for row in rows),
                 'components': view.component_status(snapshot['components']),
+                'monitor_refresh': snapshot.get('monitor_refresh'),
                 'monitor_coverage': index.monitor_coverage(),
                 'failure_groups': failure_groups(rows),
                 'upstream_freshness': view.upstream_freshness(snapshot),

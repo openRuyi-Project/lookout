@@ -214,3 +214,34 @@ def test_recovered_input_waits_as_pending(collection):
     facts = [providers['fixture'] for providers in result['monitors'].values()]
     assert sorted(fact['status'] for fact in facts) == ['ok', 'pending']
     assert all(fact.get('note') != 'Current source version/revision is not established.' for fact in facts)
+
+def test_status_reports_batch_backlog_and_published_evidence(collection):
+    from tracker.readmodel.cache import ProjectionCache
+
+    collection.config['monitors']['batch_size'] = 1
+    state.commit(collection.db, collection.snapshot)
+    run(collection)
+    cache = ProjectionCache(collection.db)
+    cache.refresh()
+    counts = cache.read_status()['monitor_refresh']['providers']['fixture']
+    assert counts == {'due': 2, 'selected': 1, 'completed': 1, 'fresh': 1,
+                      'failed_or_partial': 0, 'discarded': 0, 'oldest_deadline': None}
+
+
+def test_prepare_failure_does_not_block_other_providers(collection, monkeypatch):
+    one_package(collection)
+    passing = SimpleNamespace(VERSION=1, TITLE='Other', HOSTS=set(),
+                              inputs=lambda *args: {}, check=collection.checked)
+    monkeypatch.setitem(monitor_registry.REGISTRY, 'other', passing)
+    collection.config['monitors']['enabled'].append('other')
+
+    def broken(*args):
+        raise ValueError('invalid batch')
+    collection.adapter.prepare = broken
+    result = run(collection)
+    providers = result['monitors']['binutils']
+    assert providers['fixture']['status'] == 'error'
+    assert providers['other']['status'] == 'ok'
+    counts = result['monitor_refresh']['providers']
+    assert counts['fixture']['failed_or_partial'] == 1
+    assert counts['other']['fresh'] == 1

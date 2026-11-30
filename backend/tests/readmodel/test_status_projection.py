@@ -47,7 +47,7 @@ def test_indexed_coverage_and_status_preserve_the_published_response(snapshot, t
         **collection, 'packages': len(index.rows),
         'source_versions': sum(bool(row['monitors']['source']['data']['version']) for row in index.rows),
         'tracked_packages': sum(bool(row['monitors']['version']['data']['track']) for row in index.rows),
-        'components': snap['components'], 'monitor_coverage': expected_coverage,
+        'components': snap['components'], 'monitor_coverage': expected_coverage, 'monitor_refresh': None,
         'failure_groups': failure_groups(index.rows),
         'upstream_freshness': view.upstream_freshness(snap),
         'upstream_failures': [{'provider': 'forge.example', 'error': 'fixture timeout', 'count': 1, 'packages': ['binutils']}],
