@@ -8,7 +8,7 @@ from ipaddress import ip_address
 from urllib.parse import quote, urlsplit
 
 from tracker.monitors.issues import Issue
-from tracker.monitors.model import evidence, finding
+from tracker.monitors.model import CheckError, evidence, finding
 from tracker.monitors.model import version_query as query_subject
 from tracker.monitors.schedule import Schedule
 from tracker.monitors.security import nvd
@@ -92,10 +92,10 @@ def query(subject, settings):
 
 def osv_page(response):
     if not isinstance(response, dict) or response.keys() - {'vulns', 'next_page_token'}:
-        raise ValueError('Invalid OSV query result')
+        raise CheckError('osv_invalid_query_result')
     rows, token = response.get('vulns', []), response.get('next_page_token')
     if not isinstance(rows, list) or token is not None and not isinstance(token, str):
-        raise ValueError('Invalid OSV pagination')
+        raise CheckError('osv_invalid_pagination')
     return rows, token
 
 
@@ -103,13 +103,22 @@ def osv(subject, settings, io):
     request = query(subject, settings)
     if request is None:
         return None
+    return osv_query(request, io)
+
+
+def osv_query(request, io):
     entries, token, seen = [], None, set()
     for _ in range(20):
         response = io.json('POST', 'https://api.osv.dev/v1/query', {**request, **({'page_token': token} if token else {})})
         rows, token = osv_page(response)
         for item in rows:
+            identity = item.get('id') if isinstance(item, dict) else None
+            if not isinstance(identity, str) or not identity:
+                raise CheckError('osv_invalid_advisory_identity')
             if 'affected' not in item:
-                item = io.json('GET', 'https://api.osv.dev/v1/vulns/' + quote(item['id'], safe=''))
+                item = io.json('GET', OSV_URL + 'vulns/' + quote(identity, safe=''))
+                if not isinstance(item, dict) or item.get('id') != identity:
+                    raise CheckError('osv_detail_identity_mismatch')
             if not item.get('withdrawn'):
                 entries.append(item)
         if not token:
@@ -117,11 +126,12 @@ def osv(subject, settings, io):
         if token in seen:
             break
         seen.add(token)
-    raise ValueError('OSV pagination exceeds budget')
+    raise CheckError('osv_pagination_budget')
 
 
 
 OSV_BATCH_SIZE = 100
+OSV_REVISION_REQUERIES = 8
 OSV_URL = 'https://api.osv.dev/v1/'
 
 
@@ -133,9 +143,9 @@ def osv_batch(requests, io, detail):
     for _ in range(20):
         try:
             response = io.json('POST', OSV_URL + 'querybatch', {'queries': list(pending.values())})
-            results = response['results']
+            results = response.get('results') if isinstance(response, dict) else None
             if not isinstance(results, list) or len(results) != len(pending):
-                raise ValueError('OSV batch response does not match the queries')
+                raise CheckError('osv_batch_shape')
         except Exception as error:
             for index in pending:
                 errors[index] = error
@@ -145,15 +155,16 @@ def osv_batch(requests, io, detail):
             try:
                 rows, token = osv_page(result)
                 for row in rows:
-                    identity, modified = row['id'], row['modified']
+                    identity = row.get('id') if isinstance(row, dict) else None
+                    modified = row.get('modified') if isinstance(row, dict) else None
                     if not isinstance(identity, str) or not identity or not isinstance(modified, str) or not modified:
-                        raise ValueError('Invalid OSV advisory identity')
+                        raise CheckError('osv_invalid_advisory_identity')
                     item = detail(identity, modified)
                     if not item.get('withdrawn'):
                         entries[index].append(item)
                 if token:
                     if token in seen[index]:
-                        raise ValueError('Repeated OSV page token')
+                        raise CheckError('osv_repeated_page_token')
                     seen[index].add(token)
                     next_page[index] = {**requests[index], 'page_token': token}
             except Exception as error:
@@ -163,7 +174,7 @@ def osv_batch(requests, io, detail):
             break
     else:
         for index in pending:
-            errors[index] = ValueError('OSV batch pagination exceeds budget')
+            errors[index] = CheckError('osv_batch_pagination_budget')
     return [errors.get(index, rows) for index, rows in enumerate(entries)]
 
 
@@ -185,6 +196,7 @@ def prepare(jobs, owner):
         if request is not None:
             by_age[age][json.dumps(request, sort_keys=True)].append(name)
     prepared = {}
+    requeries = OSV_REVISION_REQUERIES
     for age, identities in by_age.items():
         keys = list(identities)
         # A single identity costs one query without detail fan-out.
@@ -200,8 +212,10 @@ def prepare(jobs, owner):
                 if key not in details:
                     item = scoped.json('GET', OSV_URL + 'vulns/' + quote(identity, safe=''),
                                        cache_version=modified)
-                    if item.get('id') != identity or item.get('modified') != modified:
-                        raise ValueError('OSV detail does not match queried advisory revision')
+                    if not isinstance(item, dict) or item.get('id') != identity:
+                        raise CheckError('osv_detail_identity_mismatch')
+                    if item.get('modified') != modified:
+                        raise CheckError('osv_detail_revision_mismatch')
                     details[key] = item, tuple(scoped.observed[-1:])
                 item, times = details[key]
                 scoped.observed.extend(times)
@@ -209,8 +223,20 @@ def prepare(jobs, owner):
 
             results = osv_batch([json.loads(key) for key in chunk], scoped, detail)
             for key, result in zip(chunk, results, strict=True):
+                observed = tuple(scoped.observed)
+                if (requeries and isinstance(result, CheckError)
+                        and result.code == 'osv_detail_revision_mismatch'):
+                    requeries -= 1
+                    # Re-query the affected identity, not the other batch members.
+                    # A full single-query result does not need a second revision join.
+                    single = owner.for_hosts(HOSTS, max_age=0)
+                    try:
+                        result = osv_query(json.loads(key), single)
+                    except Exception as error:
+                        result = error
+                    observed = tuple(single.observed)
                 for name in identities[key]:
-                    prepared[name] = (result, tuple(scoped.observed))
+                    prepared[name] = (result, observed)
     for age, items in jobs_by_age.items():
         if len(items) < 2:
             continue

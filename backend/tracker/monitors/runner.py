@@ -10,7 +10,7 @@ from tracker import config as cfg
 from tracker import identity as package_identity
 from tracker import state
 from tracker.monitors import observations as history
-from tracker.monitors.model import CORE_IDS, fingerprint, validate_findings, validate_url
+from tracker.monitors.model import CORE_IDS, CheckError, fingerprint, validate_findings, validate_url
 from tracker.monitors.registry import REGISTRY
 from tracker.monitors.requires.model import validate_provides
 from tracker.monitors.schedule import Schedule
@@ -92,7 +92,7 @@ def plan(config, snapshot, name, provider, *, version=None):
         input_error = None
     except Exception as error:
         # A bad package identity must not abort checks for other packages/providers.
-        inputs, input_error = None, type(error).__name__
+        inputs, input_error = None, (error.code if isinstance(error, CheckError) else type(error).__name__)
     note, status = None, 'pending'
     if input_error:
         status, note = 'error', 'Monitor input configuration could not be prepared.'
@@ -127,7 +127,8 @@ def plan(config, snapshot, name, provider, *, version=None):
         input_fingerprint = fingerprint({'provider': provider, 'adapter_version': adapter.VERSION,
                                          'subject': query_subject, 'inputs': fingerprint_inputs})
     except Exception as error:
-        status, note, input_error = 'error', 'Monitor query input could not be prepared.', type(error).__name__
+        status, note, input_error = 'error', 'Monitor query input could not be prepared.', (
+            error.code if isinstance(error, CheckError) else type(error).__name__)
         input_fingerprint = fingerprint({'provider': provider, 'subject': current, 'inputs': fingerprint_inputs,
                                          'adapter_version': adapter.VERSION, 'query_error': input_error})
     return {'subject': current, 'scope': scope, 'fingerprint': input_fingerprint,
@@ -229,7 +230,7 @@ def failed(proposed, previous, error, attempted_at):
             'failures': old.get('failures', 0) + 1,
             'checked_at': old.get('checked_at'), 'findings': old.get('findings', []),
             'evidence_revision': old.get('evidence_revision'), 'changed_at': old.get('changed_at'),
-            'error': type(error).__name__, 'note': 'Check failed; matching prior findings are retained, not refreshed.'}
+            'error': error.code if isinstance(error, CheckError) else type(error).__name__, 'note': 'Check failed; matching prior findings are retained, not refreshed.'}
     if proposed['scope'] == 'current_and_upgrade':
         scopes = [scope for scope in ('current', 'upgrade') if same_release_inputs(proposed, previous, scope)]
         result['findings'] = [f for f in (previous or {}).get('findings', []) if f['scope'] in scopes]

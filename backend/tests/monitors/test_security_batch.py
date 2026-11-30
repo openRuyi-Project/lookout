@@ -122,3 +122,37 @@ def test_batch_and_single_agree_after_compacting_pending_queries():
     with pytest.raises(ValueError):
         monitor.osv(subjects[1], settings, io)
     assert isinstance(batched[1], ValueError)
+
+
+def test_revision_race_requeries_only_the_affected_identity():
+    calls = []
+    latest = {'id': 'OSV-1', 'modified': '2026-02-01T00:00:00Z', 'affected': []}
+
+    def send(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith('/querybatch'):
+            return httpx.Response(200, json={'results': [
+                {'vulns': [{'id': latest['id'], 'modified': '2026-01-01T00:00:00Z'}]}, {},
+            ]})
+        if request.url.path.endswith('/query'):
+            assert json.loads(request.content)['package']['name'] == 'a'
+            return httpx.Response(200, json={'vulns': [latest]})
+        return httpx.Response(200, json=latest)
+
+    jobs = [(name, {'inputs': {'ecosystem': 'PyPI', 'name': name}, 'subject': {'version': '1'}},
+             {}, Schedule(3600)) for name in ('a', 'b')]
+    with httpx.Client(transport=httpx.MockTransport(send)) as client:
+        prepared = monitor.prepare(jobs, IO(client=client))
+    assert prepared['a'][0] == [latest]
+    assert prepared['b'][0] == []
+    assert calls == ['/v1/querybatch', '/v1/vulns/OSV-1', '/v1/query']
+
+
+def test_osv_reason_survives_generic_monitor_error_projection():
+    from tracker.monitors.model import CheckError
+    from tracker.monitors.runner import failed
+
+    fact = failed({'scope': 'current', 'fingerprint': 'fixture'}, {},
+                  CheckError('osv_detail_identity_mismatch'), '2026-01-01T00:00:00Z')
+    assert fact['error'] == 'osv_detail_identity_mismatch'
+    assert fact['status'] == 'error'
