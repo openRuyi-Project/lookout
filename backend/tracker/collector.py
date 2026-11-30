@@ -232,7 +232,7 @@ def merge_upstreams(config, latest, tracks, error, now, selected=None):
                   bindings={name: cfg.binding(config, name) for name in config.get('packages', {})})
     components = {}
     if selected is None:
-        prior = {**latest['components'].get('nvchecker', {}),
+        prior = {**latest['components'].get('nvchecker', {}), 'command_error': error,
                  'options_fingerprint': cfg.track_fingerprint(config.get('native_options', {}))}
         components['nvchecker'] = (state.failure(prior, error or 'some upstream tracks failed', now)
             if error or any(t.get('error') for t in tracks.values()) else state.success(prior, {}, now))
@@ -483,6 +483,7 @@ def check_upstreams(config, config_path, db, run_nv=nv.run, tracks=None, attempt
                 prior = latest['components'].get('nvchecker', {})
                 complete = len(retained) == len(config['native']) and all(successes)
                 component = {**prior, 'attempted_at': now, 'selected_track_count': len(selected or ()),
+                             'command_error': error,
                              'options_fingerprint': cfg.track_fingerprint(config.get('native_options', {})),
                              'error': error or ('some upstream tracks failed' if not complete or
                                                any(fact.get('error') for fact in retained.values()) else None)}

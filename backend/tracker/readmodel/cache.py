@@ -135,6 +135,16 @@ class ProjectionCache:
         prepared, collection = self._read()
         return prepared.snapshot, prepared.index, collection
 
+    def read_readiness(self):
+        prepared, collection = self._read()
+        reasons = view.readiness_reasons(prepared.snapshot, self.now(), prepared.statistics['upstream_freshness'])
+        notice = collection.get('projection_notice')
+        if notice:
+            reasons.append('projection_unavailable')
+        return {'status': 'degraded' if reasons else 'ready', 'packages': len(prepared.index.rows),
+                'generation': collection['generation'], 'last_attempt': collection['last_attempt'],
+                'projection_notice': notice, 'reasons': reasons}
+
     def read_status(self):
         prepared, collection = self._read()
         return {**collection, **prepared.statistics}

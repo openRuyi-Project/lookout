@@ -88,6 +88,33 @@ def collection(snapshot, rows, now):
                       tracked_packages=sum(bool(r['monitors']['version']['data']['track']) for r in rows))
 
 
+def readiness_reasons(snapshot, now, upstream):
+    """Judge collector progress, not completeness of individual package observations."""
+    if 'targets' not in snapshot:
+        return ['initial_collection_pending']
+    components = snapshot['components']
+    reasons = []
+
+    def check(key, fact):
+        if fact.get('error'):
+            reasons.append(key + ':failed')
+        elif not (fact.get('checked_at') or fact.get('fetched_at')):
+            reasons.append(key + ':pending')
+        elif state.stale(fact, now, component_ttl(snapshot, key)):
+            reasons.append(key + ':stale')
+
+    for key in ('targets', 'inventory', 'source_index', 'builds'):
+        check(key, components.get(key, {}))
+    if 'spec_git' in components:
+        check('spec_git', components['spec_git'])
+    if snapshot.get('native_ids'):
+        # The full-coverage watermark may never exist; a real success must still
+        # occur within the upstream freshness budget. Attempts alone prove nothing.
+        check('nvchecker', {'fetched_at': upstream['last_success_at'],
+                            'error': components.get('nvchecker', {}).get('command_error')})
+    return reasons
+
+
 def upstream_freshness(snapshot):
     """Report recent successes separately from the complete-coverage watermark."""
     tracks = snapshot['tracks']

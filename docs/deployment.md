@@ -135,7 +135,7 @@ The service and both timers must be active. The backup status must report
 | Endpoint | Meaning |
 |---|---|
 | `/livez` | Node → FastAPI request chain works. |
-| `/readyz`, or compatibility `/healthz` | The snapshot and its projection are readable. HTTP 200 may still report `degraded`. |
+| `/readyz`, or compatibility `/healthz` | HTTP 503 if no prepared snapshot exists. HTTP 200 with `degraded` and reason codes if core collection is unavailable, stalled, or the projection serves retained data. Package-level failures stay in collection status. |
 | `/api/v2/status` | Collection timestamps, coverage and failures. |
 
 `monitor_refresh` in `/api/v2/status` reports the last round that selected work.

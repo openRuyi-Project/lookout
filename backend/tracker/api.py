@@ -525,10 +525,11 @@ def create_app(db=None):
         return {'status': 'ok'}
     @app.get('/readyz')
     def ready():
-        snap, index, collection = data()
-        return {'status': 'degraded' if collection['errors'] else 'ready', 'packages': len(index.rows),
-                'generation': snap['generation'], 'last_attempt': snap['last_attempt'],
-                'projection_notice': collection.get('projection_notice')}
+        try:
+            return cache.read_readiness()
+        except ValueError:
+            raise HTTPException(503, 'No prepared snapshot yet') from None
+
     def find_package(name, index):
         found = index.by_name.get(name)
         if found is None:
