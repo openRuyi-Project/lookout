@@ -10,6 +10,7 @@ from urllib.parse import quote
 from tracker import config as cfg
 from tracker import state
 from tracker.monitors.build import obs
+from tracker.monitors.schedule import Schedule
 from tracker.monitors.source import git as spec_git
 from tracker.monitors.source import rpm as native_spec
 from tracker.monitors.version import nvchecker as nv
@@ -244,6 +245,27 @@ def _check_retry(fact):
     return any(check.get('error') for check in checks.values())
 
 
+SPEC_RETRY = Schedule(interval_seconds=3600, retry_seconds=300, max_retry_seconds=3600)
+
+
+def _spec_failed(fact):
+    return bool(fact.get('error') or fact.get('metadata') is None or _check_retry(fact))
+
+
+def _spec_retry_due(fact, now):
+    attempt = fact.get('parse_attempt')
+    return _spec_failed(fact) and (not attempt or SPEC_RETRY.due(attempt, attempt['fingerprint'], now))
+
+
+def _record_spec_attempt(entry, previous, fingerprint, now):
+    entry.pop('parse_attempt', None)
+    if _spec_failed(entry):
+        old = previous.get('parse_attempt') or {}
+        failures = old.get('failures', 0) if old.get('fingerprint') == fingerprint else 0
+        entry['parse_attempt'] = {'fingerprint': fingerprint, 'attempted_at': now,
+                                  'status': 'error', 'failures': failures + 1}
+
+
 def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.describe, *, observed_at=None, tree_head=None, catalogue=None):
     """Parse pinned inputs; cache identity is independent of display history."""
     spec = config['spec']
@@ -302,6 +324,7 @@ def refresh_specs(config, old_specs, names, logs, now, describe=native_spec.desc
                                             'native_query': described.get('native_query', {}),
                                             'input_fingerprint': input_fingerprint, 'source_origin': origin}, observed_at)
             entry['attempted_at'] = now
+        _record_spec_attempt(entry, previous, input_fingerprint, now)
         result[name] = entry
     return result
 
@@ -378,7 +401,7 @@ def check_specs(config, db, describe=native_spec.describe):
                 else:
                     added = set(names) - specs.keys()
                     retry = {name for name, fact in specs.items()
-                             if fact.get('error') or fact.get('metadata') is None or _check_retry(fact)} & set(names)
+                             if _spec_retry_due(fact, datetime.fromisoformat(now))} & set(names)
                     if (added or retry) and not error and not history_error:
                         history_names = added | retry
                         history, history_error = spec_git.changelogs(
@@ -408,7 +431,7 @@ def check_specs(config, db, describe=native_spec.describe):
                             error = changed_error or 'SPEC HEAD changed during parsing'
                         else:
                             specs = {name: refreshed[name] if name in refreshed else
-                                     specs[name] if offline else state.success(specs[name], {}, now)
+                                     specs[name] if offline or _spec_failed(specs[name]) else state.success(specs[name], {}, now)
                                      for name in names}
                             context = {'head': head, 'catalog_head': head, 'input_fingerprint': fingerprint,
                                        'mode': 'incremental' if incremental else 'full',

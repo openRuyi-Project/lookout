@@ -219,7 +219,8 @@ def test_unchanged_revision_reuses_complete_catalogue(repository, monkeypatch):
     monkeypatch.setattr(source_git, 'spec_catalogue', lambda *args, **kwargs: pytest.fail('unchanged tree'))
     second = poll()
     assert second['components']['spec_git']['catalog_head'] == first['components']['spec_git']['catalog_head']
-    assert second['components']['spec_git']['selected_packages'] == 1  # failed parse only
+    assert second['components']['spec_git']['selected_packages'] == 0
+    assert second['specs']['invalid-spec'] == first['specs']['invalid-spec']
 
 
 def test_independent_monitor_check_accepts_source_only_package(repository, config, monkeypatch):

@@ -219,7 +219,7 @@ def test_unreadable_runtime_retains_successful_metadata(repository, monkeypatch)
 
 
 def test_partial_check_retried_at_same_head(repository):
-    config, db, _, _ = repository
+    config, db, _, clock = repository
     def observe(*args, **kwargs):
         record = describe(*args, **kwargs)
         record['metadata']['target_checks'] = {'riscv64': {'state': 'absent'}, 'x86_64': next(reference)}
@@ -227,7 +227,19 @@ def test_partial_check_retried_at_same_head(repository):
     reference = iter([{'error': 'native SPEC timeout'}, {'state': 'nonempty'}])
     first = collector.check_specs(config, db, observe)['specs']['widget']
     assert first['metadata']['version'] == '1' and not first.get('error')
+    assert collector.check_specs(config, db, observe)['specs']['widget'] == first
+    clock[0] = '2026-01-01T00:05:00+00:00'
     second = collector.check_specs(config, db, observe)['specs']['widget']
     assert second['head'] == first['head']
     assert second['metadata']['target_checks']['x86_64'] == {'state': 'nonempty'}
     collector.check_specs(config, db, observe)  # No third parse.
+
+def test_changed_spec_bypasses_retry_delay(repository):
+    config, db, commit, _ = repository
+    first = collector.check_specs(config, db, lambda *a, **k: {'metadata_error': 'native SPEC parse failed'})
+    before = first['specs']['widget']
+    assert before['parse_attempt']['fingerprint'] and not before.get('input_fingerprint')
+    commit('2')
+    second = collector.check_specs(config, db, describe)
+    assert second['specs']['widget']['metadata']['version'] == '2'
+    assert 'parse_attempt' not in second['specs']['widget']

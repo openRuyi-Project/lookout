@@ -214,7 +214,11 @@ def test_failed_parse_retains_success_provenance_until_recovery(config):
         'metadata': {'version': '1'}, 'native_query': {'spec_sha256': 'old-hash'}}, 'old-time')
     failed = collector.refresh_specs(config, {'bash': previous}, ['bash'], {'bash': [cl('new-head')]},
         'failed-time', lambda *a, **k: {'metadata': None, 'metadata_error': 'native SPEC parse failed'})['bash']
-    assert failed == {**previous, 'attempted_at': 'failed-time',
+    attempt = failed['parse_attempt']
+    assert attempt['fingerprint'] and attempt['failures'] == 1
+    assert attempt['attempted_at'] == 'failed-time'
+    assert {key: value for key, value in failed.items() if key != 'parse_attempt'} == {
+        **previous, 'attempted_at': 'failed-time',
                       'error': 'native SPEC parse failed'}
     recovered = collector.refresh_specs(config, {'bash': failed}, ['bash'], {'bash': [cl('new-head')]},
         'recovered-time', lambda *a, **k: {'metadata': {'version': '2'}, 'metadata_error': None})['bash']

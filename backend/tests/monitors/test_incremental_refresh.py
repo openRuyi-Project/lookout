@@ -145,6 +145,11 @@ def test_git_delta_rename_retry_macros_and_rewritten_history(config, snapshot, t
     second=collector.check_specs(config,db,describe)
     assert second['components']['spec_git']['selected_packages']==1 and parsed=={'1.0':2,'2.0':1}
     broken[0]=False
+    skipped=collector.check_specs(config,db,describe)
+    assert skipped['components']['spec_git']['selected_packages'] == 0
+    assert skipped['specs']['binutils'] == second['specs']['binutils']
+    retry_at = datetime.fromisoformat(second['specs']['binutils']['attempted_at']) + timedelta(minutes=5)
+    monkeypatch.setattr(state, 'utcnow', lambda: retry_at.isoformat())
     retried=collector.check_specs(config,db,describe)
     assert not retried['specs']['binutils']['error'] and parsed['2.0']==2
     # Git owns package identity; an OBS object left behind by a rename stays raw only.
