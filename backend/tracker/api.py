@@ -12,7 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from tracker import state
+from tracker import build_identity, state
 from tracker.monitors.model import RawFinding
 from tracker.monitors.requires.model import RequirementAssessment
 from tracker.presentation import activity as activity_presentation
@@ -509,7 +509,8 @@ def create_app(db=None):
             cache.stop()
             worker.join(timeout=15)
 
-    app = FastAPI(title='openRuyi Lookout', version='0.1.0', docs_url=None, redoc_url=None,
+    identity = build_identity.read(Path(__file__).resolve().parents[1])
+    app = FastAPI(title='openRuyi Lookout', version=identity.version, docs_url=None, redoc_url=None,
                   lifespan=lifespan,
                   description='Read-only collected facts. succeeded is not a release or revision verification claim.')
     app.state.projection = cache
@@ -649,6 +650,10 @@ def create_app(db=None):
     def targets():
         snap, _, _ = data()
         return snap.get('targets', [])
+    @app.get('/api/v2/version', response_model=build_identity.BuildIdentity)
+    def version():
+        return identity
+
     @app.get('/api/v2/status')
     def status():
         try:

@@ -212,7 +212,7 @@ let ready = {status: 200, body: {status: 'degraded', generation: 1}};
 let appearancePalette = {custom: {background: '#123456', foreground: '#ffffff', icon: 'gopher'}};
 const publicPaths = [
   '/api/v2/packages', '/api/v2/packages/security', '/api/v2/packages/security/activity', '/api/v2/tracks/widget',
-  '/api/v2/targets', '/api/v2/status', '/api/v2/export', '/api/v2/packages:batchGet',
+  '/api/v2/targets', '/api/v2/status', '/api/v2/version', '/api/v2/export', '/api/v2/packages:batchGet',
 ];
 const forwardedRequests = [];
 const mock = createServer((req, res) => {

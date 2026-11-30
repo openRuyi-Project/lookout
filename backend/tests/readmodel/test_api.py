@@ -59,6 +59,24 @@ def test_no_snapshot_is_not_empty_success(tmp_path):
     assert c.get('/readyz').status_code==503
     assert c.get('/api/v2/packages').status_code==503
 
+@pytest.mark.parametrize('revision', [None, 'a' * 40, 'not-a-commit'])
+def test_build_identity_does_not_need_snapshot(tmp_path, monkeypatch, revision):
+    from tracker import build_identity
+
+    (tmp_path / 'pyproject.toml').write_text('[project]\nversion = "2.3.4"\n')
+    if revision is not None:
+        (tmp_path / 'source-revision').write_text(revision + '\n')
+    read = build_identity.read
+    monkeypatch.setattr(build_identity, 'read', lambda _: read(tmp_path))
+    c = ProjectedClient(create_app(tmp_path / 'absent.db'))
+    assert c.get('/readyz').status_code == 503
+    response = c.get('/api/v2/version')
+    assert response.status_code == 200
+    assert response.headers['cache-control'] == 'no-store'
+    assert response.json() == {'version': '2.3.4', 'source_revision': revision if revision == 'a' * 40 else None}
+    assert c.get('/openapi.json').json()['info']['version'] == response.json()['version']
+
+
 def test_snapshot_reload_same_generation(tmp_path,snapshot):
     c,db=client(tmp_path,snapshot)
     assert c.get('/api/v2/packages').json()['total']==5
