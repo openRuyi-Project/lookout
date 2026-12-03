@@ -1,0 +1,63 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openruyi-lookout"
+version = "0.1.0.dev0"
+description = "Package engineering observatory for openRuyi distributions"
+authors = [{ name = "Jingwiw", email = "wangjingwei@iscas.ac.cn" }]
+license = "MulanPSL-2.0"
+license-files = ["LICENSES/MulanPSL-2.0.txt"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.14",
+    "Typing :: Typed",
+]
+requires-python = ">=3.14"
+dependencies = []
+
+[project.scripts]
+lookout = "lookout.cli:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.115",
+    "pyright>=1.1.390",
+    "pytest>=8.3",
+    # Keep cyclomatic complexity at 15 or below per function.
+    "radon>=6.0",
+    "reuse[charset-normalizer]>=5.0",
+    "ruff>=0.9",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+lookout = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+xfail_strict = true
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
