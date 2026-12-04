@@ -46,12 +46,14 @@ where = ["src"]
 lookout = ["py.typed"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --strict-config"
 xfail_strict = true
 
 [tool.pyright]
-include = ["src", "tests"]
+include = ["src", "scripts", "tests"]
+extraPaths = ["."]
 pythonVersion = "3.14"
 typeCheckingMode = "strict"
 
