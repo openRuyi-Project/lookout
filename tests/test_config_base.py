@@ -1,0 +1,368 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Contract and invariant tests for base catalog loading."""
+
+import os
+import tomllib
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+
+import pytest
+
+from lookout.config import ConfigError, load_catalog_dir
+
+REPO_CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog" / "openruyi"
+
+_MINIMAL_STREAMS = """
+[creek]
+display_name = "openRuyi Creek"
+version_policy = "latest"
+git_repo_url = "https://example.invalid/openruyi.git"
+git_branch = "main"
+obs_api_url = "https://build.example.invalid/public"
+obs_project = "openruyi"
+
+[creek.targets.rva23]
+label = "RVA23"
+repository = "riscv64"
+architecture = "riscv64"
+"""
+
+
+def _write_catalog(
+    root: Path,
+    *,
+    streams: str = _MINIMAL_STREAMS,
+    versions: str = 'openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n',
+    packages: str = 'openssl = { comparable = true, notes = "initial note" }\n',
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "streams.toml").write_text(streams, encoding="utf-8")
+    (root / "versions.toml").write_text(versions, encoding="utf-8")
+    (root / "packages.toml").write_text(packages, encoding="utf-8")
+    return root
+
+
+def test_shipped_openruyi_catalog_loads_and_cross_validates() -> None:
+    catalog = load_catalog_dir(REPO_CATALOG_DIR)
+
+    assert {"creek", "2027"} <= set(catalog.streams.keys())
+    assert all(stream.targets for stream in catalog.streams.values())
+    assert "__config__" not in catalog.tracks
+    assert len(catalog.catalog_digest) == 64
+
+
+def test_parser_models_targets_bindings_and_golden_track_fingerprint(tmp_path: Path) -> None:
+    streams = """
+[creek]
+display_name = "openRuyi Creek"
+version_policy = "latest"
+git_repo_url = "https://example.invalid/openruyi.git"
+git_branch = "main"
+obs_api_url = "https://build.example.invalid/public"
+obs_project = "openruyi"
+
+[creek.targets.rva23]
+label = "RISC-V RVA23"
+repository = "riscv64"
+architecture = "riscv64"
+
+[creek.targets.rva20]
+label = "RISC-V RVA20"
+repository = "rva20"
+architecture = "riscv64"
+
+[creek.targets.x86_64]
+label = "x86_64"
+repository = "x86_64"
+architecture = "x86_64"
+
+["2027"]
+display_name = "openRuyi 2027 LTS"
+version_policy = "same_minor"
+git_repo_url = "https://example.invalid/openruyi.git"
+git_branch = "2027-lts"
+obs_api_url = "https://build.example.invalid/public"
+obs_project = "openruyi:2027"
+
+["2027".targets.x86_64]
+label = "x86_64"
+repository = "x86_64"
+architecture = "x86_64"
+"""
+    versions = (
+        "__config__ = { max_concurrency = 16 }\n"
+        'glibc = { source = "anitya_stable", anitya_id = 5401 }\n'
+        '"glibc@commits" = { source = "gitea", gitea = "glibc/glibc-mirror", branch = "master" }\n'
+        'openssl = { source = "github", github = "openssl/openssl", '
+        'use_max_tag = true, prefix = "openssl-" }\n'
+    )
+    packages = (
+        'avahi = { comparable = false }\nglibc = { compare = "glibc@commits", watch = ["glibc"] }\n'
+    )
+    catalog = load_catalog_dir(
+        _write_catalog(tmp_path / "fixture", streams=streams, versions=versions, packages=packages)
+    )
+
+    creek = catalog.streams["creek"]
+    assert tuple(creek.targets.keys()) == ("rva23", "rva20", "x86_64")
+    assert creek.targets["rva23"].target_id == "rva23"
+    assert creek.targets["rva23"].repository == "riscv64"
+    assert creek.targets["rva20"].repository == "rva20"
+    assert creek.targets["rva23"].architecture == creek.targets["rva20"].architecture == "riscv64"
+    assert len(creek.fingerprint) == 32
+    assert catalog.streams["2027"].version_policy == "same_minor"
+
+    assert "__config__" not in catalog.tracks
+    assert catalog.tracks["openssl"].source == "github"
+    assert catalog.tracks["openssl"].options["prefix"] == "openssl-"
+    assert catalog.tracks["openssl"].fingerprint == "9d337ecdbaf8da6423853c441262d9bd"
+
+    assert catalog.packages["avahi"].comparable is False
+    assert catalog.packages["glibc"].compare == "glibc@commits"
+    assert catalog.packages["glibc"].watch == ("glibc",)
+
+
+def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "immutable",
+            versions='openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n',
+            packages=(
+                'openssl = { monitors = { security = { vendor = "openssl", '
+                'product = "openssl" } } }\n'
+            ),
+        )
+    )
+    openssl_policy = catalog.packages["openssl"]
+    openssl_track = catalog.tracks["openssl"]
+
+    with pytest.raises(FrozenInstanceError):
+        catalog.catalog_digest = "tampered"  # type: ignore[misc]
+
+    with pytest.raises(TypeError):
+        catalog.streams["creek"].targets["injected"] = catalog.streams["creek"].targets["rva23"]  # type: ignore[index]
+
+    with pytest.raises(TypeError):
+        catalog.packages["injected"] = openssl_policy  # type: ignore[index]
+
+    with pytest.raises(TypeError):
+        openssl_track.options["prefix"] = "tampered-"  # type: ignore[index]
+    assert openssl_track.options["prefix"] == "v"
+
+    with pytest.raises(TypeError):
+        openssl_policy.monitors["security"]["vendor"] = "tampered"  # type: ignore[index]
+    assert openssl_policy.monitors["security"]["vendor"] == "openssl"
+
+
+def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> None:
+    cat_a = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "a",
+            versions='openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n',
+            packages='openssl = { comparable = true, track_label = "3.x", notes = "first note" }\n',
+        )
+    )
+    cat_b = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "b",
+            versions=(
+                "# Extra comment that must not alter track hashes\n"
+                'openssl = { prefix = "v", github = "openssl/openssl", source = "github" }\n'
+            ),
+            packages=(
+                "# Reordered keys and updated human commentary\n"
+                'openssl = { notes = "updated maintainer note", track_label = "3.x" }\n'
+            ),
+        )
+    )
+
+    assert cat_a.tracks["openssl"].fingerprint == cat_b.tracks["openssl"].fingerprint
+    assert cat_a.packages["openssl"].fingerprint == cat_b.packages["openssl"].fingerprint
+    assert cat_a.catalog_digest == cat_b.catalog_digest
+
+    cat_changed_policy = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "c",
+            packages='openssl = { comparable = false, track_label = "3.x" }\n',
+        )
+    )
+    assert (
+        cat_changed_policy.packages["openssl"].fingerprint != cat_a.packages["openssl"].fingerprint
+    )
+    assert cat_changed_policy.catalog_digest != cat_a.catalog_digest
+
+    cat_changed_track = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "d",
+            versions=(
+                'openssl = { source = "github", github = "openssl/openssl", prefix = "openssl-" }\n'
+            ),
+            packages='openssl = { comparable = true, track_label = "3.x" }\n',
+        )
+    )
+    assert cat_changed_track.tracks["openssl"].fingerprint != cat_a.tracks["openssl"].fingerprint
+    assert cat_changed_track.catalog_digest != cat_a.catalog_digest
+
+    two_targets_a = (
+        _MINIMAL_STREAMS
+        + '\n[creek.targets.rva20]\nlabel = "RVA20"\n'
+        + 'repository = "rva20"\narchitecture = "riscv64"\n'
+    )
+    two_targets_reordered_fields = (
+        _MINIMAL_STREAMS
+        + '\n[creek.targets.rva20]\narchitecture = "riscv64"\n'
+        + 'repository = "rva20"\nlabel = "RVA20"\n'
+    )
+    two_targets_reordered_columns = _MINIMAL_STREAMS.replace(
+        '[creek.targets.rva23]\nlabel = "RVA23"\nrepository = "riscv64"\narchitecture = "riscv64"',
+        '[creek.targets.rva20]\nlabel = "RVA20"\nrepository = "rva20"\narchitecture = "riscv64"\n\n'
+        '[creek.targets.rva23]\nlabel = "RVA23"\nrepository = "riscv64"\narchitecture = "riscv64"',
+    )
+    cat_cols_a = load_catalog_dir(_write_catalog(tmp_path / "cols_a", streams=two_targets_a))
+    cat_fields_b = load_catalog_dir(
+        _write_catalog(tmp_path / "fields_b", streams=two_targets_reordered_fields)
+    )
+    cat_cols_b = load_catalog_dir(
+        _write_catalog(tmp_path / "cols_b", streams=two_targets_reordered_columns)
+    )
+    assert cat_cols_a.streams["creek"].fingerprint == cat_fields_b.streams["creek"].fingerprint
+    assert cat_cols_a.streams["creek"].fingerprint != cat_cols_b.streams["creek"].fingerprint
+
+
+def test_toml_errors_and_missing_files_chain_underlying_causes(tmp_path: Path) -> None:
+    corrupt_dir = _write_catalog(tmp_path / "corrupt", packages="[[unclosed_header\n")
+    with pytest.raises(ConfigError) as syntax_exc:
+        load_catalog_dir(corrupt_dir)
+    assert str(corrupt_dir / "packages.toml") in str(syntax_exc.value)
+    assert isinstance(syntax_exc.value.__cause__, tomllib.TOMLDecodeError)
+
+    duplicate_dir = _write_catalog(
+        tmp_path / "dup_key",
+        versions='openssl = { source = "github" }\nopenssl = { source = "pypi" }\n',
+    )
+    with pytest.raises(ConfigError) as dup_exc:
+        load_catalog_dir(duplicate_dir)
+    assert str(duplicate_dir / "versions.toml") in str(dup_exc.value)
+    assert isinstance(dup_exc.value.__cause__, tomllib.TOMLDecodeError)
+
+    missing_file_dir = _write_catalog(tmp_path / "missing")
+    (missing_file_dir / "versions.toml").unlink()
+    with pytest.raises(ConfigError) as io_exc:
+        load_catalog_dir(missing_file_dir)
+    assert str(missing_file_dir / "versions.toml") in str(io_exc.value)
+    assert isinstance(io_exc.value.__cause__, FileNotFoundError)
+
+    file_as_dir = tmp_path / "not_a_dir.toml"
+    file_as_dir.write_text("", encoding="utf-8")
+    with pytest.raises(ConfigError) as not_dir_exc:
+        load_catalog_dir(file_as_dir)
+    assert isinstance(not_dir_exc.value.__cause__, NotADirectoryError)
+
+
+def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path) -> None:
+    non_utf8_dir = _write_catalog(tmp_path / "non_utf8")
+    bad_packages = non_utf8_dir / "packages.toml"
+    bad_packages.write_bytes(b"\xff")
+    with pytest.raises(ConfigError) as utf8_exc:
+        load_catalog_dir(non_utf8_dir)
+    assert str(bad_packages) in str(utf8_exc.value)
+    assert isinstance(utf8_exc.value.__cause__, UnicodeDecodeError)
+
+    if hasattr(os, "mkfifo"):
+        fifo_dir = _write_catalog(tmp_path / "fifo")
+        fifo_versions = fifo_dir / "versions.toml"
+        fifo_versions.unlink()
+        os.mkfifo(fifo_versions)
+        with pytest.raises(ConfigError) as fifo_exc:
+            load_catalog_dir(fifo_dir)
+        assert str(fifo_versions) in str(fifo_exc.value)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "match"),
+    [
+        pytest.param(
+            "packages.toml",
+            "openssl = { comparble = false }\n",
+            "comparble",
+            id="unknown-policy-key",
+        ),
+        pytest.param(
+            "versions.toml",
+            'openssl = { source = "github", weight = 1.5 }\n',
+            "weight",
+            id="non-scalar-track-option",
+        ),
+        pytest.param(
+            "packages.toml",
+            '"bad\\u007fkey" = { comparable = false }\n',
+            "invalid entry key",
+            id="control-char-entry-key",
+        ),
+        pytest.param(
+            "versions.toml",
+            'openssl = { github = "openssl/openssl" }\n',
+            "missing required key",
+            id="missing-track-source",
+        ),
+        pytest.param(
+            "packages.toml",
+            'openssl = { monitors = { security = { "vendor name" = "openssl" } } }\n',
+            "invalid identifier",
+            id="invalid-monitor-param-key",
+        ),
+        pytest.param(
+            "versions.toml",
+            'openssl = { source = "github", "BAD_OPT" = "openssl/openssl" }\n',
+            "invalid identifier",
+            id="invalid-track-option-key",
+        ),
+        pytest.param(
+            "packages.toml",
+            'openssl = { compare = "nonexistent@track" }\n',
+            "nonexistent@track",
+            id="dangling-compare-track",
+        ),
+        pytest.param(
+            "packages.toml",
+            'openssl = { watch = ["missing_watch"] }\n',
+            "missing_watch",
+            id="dangling-watch-track",
+        ),
+        pytest.param(
+            "streams.toml",
+            (
+                _MINIMAL_STREAMS
+                + '\n[creek.targets.rva20]\nlabel = "RVA20 Copy Typo"\n'
+                + 'repository = "riscv64"\narchitecture = "riscv64"\n'
+            ),
+            "duplicate OBS coordinate",
+            id="duplicate-obs-coordinate",
+        ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace(
+                '[creek.targets.rva23]\nlabel = "RVA23"\n'
+                'repository = "riscv64"\narchitecture = "riscv64"',
+                "[creek.targets]",
+            ),
+            "at least one target",
+            id="empty-stream-targets",
+        ),
+    ],
+)
+def test_invalid_catalog_entries_are_rejected(
+    tmp_path: Path,
+    filename: str,
+    content: str,
+    match: str,
+) -> None:
+    catalog_dir = _write_catalog(tmp_path / "invalid")
+    (catalog_dir / filename).write_text(content, encoding="utf-8")
+    with pytest.raises(ConfigError, match=match):
+        load_catalog_dir(catalog_dir)

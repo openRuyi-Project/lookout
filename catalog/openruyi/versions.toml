@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+# Keep nvchecker-native flat tables so batch runners consume this file directly.
+# The loader skips the reserved __config__ table when indexing version tracks.
+
+__config__ = { max_concurrency = 16, http_timeout = 300 }
+
+avahi = { source = "github", github = "avahi/avahi", use_latest_release = true, prefix = "v" }
+glibc = { source = "anitya_stable", anitya_id = 5401, prefix = "v" }
+"glibc@commits" = { source = "gitea", gitea = "glibc/glibc-mirror", host = "forge.sourceware.org", branch = "master" }
+openssl = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-" }
+python-msgspec = { source = "pypi", pypi = "msgspec" }

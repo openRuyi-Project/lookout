@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+avahi = { comparable = false, notes = "Distro snapshot diverges from upstream tags." }
+glibc = { compare = "glibc@commits", watch = ["glibc"] }
+openssl = { track_label = "3.x", monitors = { security = { vendor = "openssl", product = "openssl" }, eol = { product = "openssl", cycle_parts = 2 } } }
