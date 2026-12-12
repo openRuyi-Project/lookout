@@ -7,20 +7,20 @@
 """Contract tests for the `lookout config-dump` CLI subcommand."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from lookout.cli import main
-from lookout.config import load_catalog_dir
+from lookout.config import ResolvedCatalog
 
 
 def test_config_dump_serializes_shipped_catalog_matching_input_order(
     repo_catalog_dir: Path,
+    shipped_catalog: ResolvedCatalog,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    expected = load_catalog_dir(repo_catalog_dir)
-
     exit_code = main(["config-dump", "--catalog-dir", str(repo_catalog_dir)])
     captured = capsys.readouterr()
 
@@ -28,11 +28,11 @@ def test_config_dump_serializes_shipped_catalog_matching_input_order(
     assert captured.err == ""
 
     payload = json.loads(captured.out)
-    assert payload["catalog_digest"] == expected.catalog_digest
-    assert payload["package_policy_count"] == len(expected.packages)
-    assert payload["track_count"] == len(expected.tracks)
-    assert list(payload["streams"]) == list(expected.streams)
-    for stream_id, stream in expected.streams.items():
+    assert payload["catalog_digest"] == shipped_catalog.catalog_digest
+    assert payload["package_policy_count"] == len(shipped_catalog.packages)
+    assert payload["track_count"] == len(shipped_catalog.tracks)
+    assert list(payload["streams"]) == list(shipped_catalog.streams)
+    for stream_id, stream in shipped_catalog.streams.items():
         assert list(payload["streams"][stream_id]["targets"]) == list(stream.targets)
 
 
@@ -66,6 +66,7 @@ def test_config_dump_preserves_non_alphabetical_target_order(
 
 
 def test_config_dump_reports_config_error_to_stderr(
+    repo_catalog_dir: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -75,3 +76,55 @@ def test_config_dump_reports_config_error_to_stderr(
     assert exit_code == 2
     assert captured.out == ""
     assert captured.err.startswith("error:")
+
+    bad_overlay = tmp_path / "null_path.toml"
+    bad_overlay.write_text('[runtime]\ngithub_token_file = "/tmp/\\u0000tok"\n', encoding="utf-8")
+    for argv in (
+        ["config-dump", "--catalog-dir", "bad\x00dir"],
+        ["config-dump", "--catalog-dir", str(repo_catalog_dir), "--overlay", str(bad_overlay)],
+    ):
+        code = main(argv)
+        err_capture = capsys.readouterr()
+        assert code == 2
+        assert err_capture.out == ""
+        assert "null characters" in err_capture.err
+
+
+def test_config_dump_applies_overlay_and_redacts_secrets(
+    repo_catalog_dir: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    canary = "ghp_CLI_OVERLAY_CANARY_424242"
+    token_path = tmp_path / "gh.token"
+    token_path.write_text(f"{canary}\n", encoding="utf-8")
+    os.chmod(token_path, 0o600)
+
+    overlay_path = tmp_path / "lookout.toml"
+    overlay_path.write_text(
+        "[runtime]\n"
+        'enabled_streams = ["creek"]\n'
+        f'github_token_file = "{token_path}"\n\n'
+        "[packages.openssl]\n"
+        "comparable = false\n",
+        encoding="utf-8",
+    )
+
+    exit_code = main(
+        [
+            "config-dump",
+            "--catalog-dir",
+            str(repo_catalog_dir),
+            "--overlay",
+            str(overlay_path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert canary not in captured.out
+    assert canary not in captured.err
+
+    payload = json.loads(captured.out)
+    assert list(payload["streams"]) == ["creek"]
+    assert payload["runtime"]["github_token"] == "***REDACTED***"

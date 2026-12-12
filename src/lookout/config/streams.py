@@ -110,7 +110,8 @@ def _parse_targets(raw_value: object, context: str) -> dict[str, BuildTarget]:
     return targets
 
 
-def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> StreamConfig:
+def parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> StreamConfig:
+    """Validate and construct one immutable StreamConfig from a decoded TOML table."""
     reject_unknown_keys(raw, _STREAM_KEYS, context)
 
     display_name = required_field(raw, "display_name", context, require_trimmed_str)
@@ -161,5 +162,5 @@ def parse_streams(raw_streams: Mapping[str, Any], source_path: Path) -> dict[str
         context = f"{source_path}: streams.{stream_id}"
         raw = require_table(stream_val, context)
         validate_identifier(stream_id, context)
-        streams[stream_id] = _parse_stream(stream_id, raw, context)
+        streams[stream_id] = parse_stream(stream_id, raw, context)
     return streams

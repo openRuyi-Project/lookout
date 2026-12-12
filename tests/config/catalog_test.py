@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from lookout.config import ConfigError, load_catalog_dir
+from lookout.config import ConfigError, ResolvedCatalog, load_catalog_dir
 
 _MINIMAL_STREAMS = """
 [creek]
@@ -45,13 +45,13 @@ def _write_catalog(
     return root
 
 
-def test_shipped_openruyi_catalog_loads_and_cross_validates(repo_catalog_dir: Path) -> None:
-    catalog = load_catalog_dir(repo_catalog_dir)
-
-    assert {"creek", "2027"} <= set(catalog.streams.keys())
-    assert all(stream.targets for stream in catalog.streams.values())
-    assert "__config__" not in catalog.tracks
-    assert len(catalog.catalog_digest) == 64
+def test_shipped_openruyi_catalog_loads_and_cross_validates(
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    assert {"creek", "2027"} <= set(shipped_catalog.streams.keys())
+    assert all(stream.targets for stream in shipped_catalog.streams.values())
+    assert "__config__" not in shipped_catalog.tracks
+    assert len(shipped_catalog.catalog_digest) == 64
 
 
 def test_parser_models_targets_bindings_and_golden_track_fingerprint(tmp_path: Path) -> None:

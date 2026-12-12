@@ -85,11 +85,12 @@ def _parse_monitors(
     return parsed
 
 
-def _parse_package_policy(
+def parse_package_policy(
     package_name: str,
     raw: Mapping[str, Any],
     context: str,
 ) -> PackagePolicy:
+    """Validate and construct one immutable PackagePolicy from a decoded TOML table."""
     reject_unknown_keys(raw, _POLICY_KEYS, context)
 
     comparable = optional_field(raw, "comparable", context, _require_bool, True)
@@ -138,5 +139,5 @@ def parse_packages(raw_packages: Mapping[str, Any], source_path: Path) -> dict[s
         context = f"{source_path}: packages.{pkg_name}"
         raw = require_table(policy_val, context)
         validate_catalog_key(pkg_name, context)
-        packages[pkg_name] = _parse_package_policy(pkg_name, raw, context)
+        packages[pkg_name] = parse_package_policy(pkg_name, raw, context)
     return packages
