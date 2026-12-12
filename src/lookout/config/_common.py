@@ -93,9 +93,7 @@ def require_trimmed_str(value: object, context: str) -> str:
 
 def require_scalar(value: object, context: str) -> ScalarValue:
     """Require a TOML string, integer, or boolean scalar."""
-    # Note: bool subclasses int in Python, so isinstance(True, (str, int, bool)) is True.
-    # Accept str, int, and bool while rejecting floats, dates, arrays, and nested tables.
-
+    # Reject TOML floats and datetimes so canonical JSON digests stay exact.
     if not isinstance(value, (str, int, bool)):
         raise ConfigError(f"{context}: expected a string, integer, or boolean scalar")
     return value

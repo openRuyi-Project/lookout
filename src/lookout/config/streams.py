@@ -42,9 +42,6 @@ _STREAM_KEYS = frozenset(
 _TARGET_KEYS = frozenset({"label", "repository", "architecture"})
 
 
-# Note: frozen=True blocks attribute reassignment; slots=True cuts per-object memory.
-
-
 @dataclass(frozen=True, slots=True)
 class BuildTarget:
     """One OBS build target keyed by target_id (for example, rva23 and rva20 share riscv64)."""
@@ -126,7 +123,7 @@ def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Strea
     targets = required_field(raw, "targets", context, _parse_targets)
     spec_macro_packages = optional_field(raw, "spec_macro_packages", context, require_str_tuple, ())
 
-    # Note: Hash targets as an ordered list so reordering UI target columns changes
+    # Hash targets as an ordered list so reordering UI target columns changes
     # the stream fingerprint, while field order inside each target remains irrelevant.
 
     fingerprint = canonical_digest(

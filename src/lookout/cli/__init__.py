@@ -4,12 +4,15 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Unified command-line entrypoint for openRuyi Lookout."""
+"""Unified command-line router for openRuyi Lookout."""
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from lookout import __version__
+from lookout.cli import config_dump
+
+type CommandHandler = Callable[[argparse.Namespace], int]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,19 +26,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="version",
         version=f"%(prog)s {__version__}",
     )
-    parser.add_subparsers(dest="command", metavar="<command>")
+    subparsers = parser.add_subparsers(dest="command", metavar="<command>")
+    config_dump.configure_parser(subparsers.add_parser("config-dump", help=config_dump.HELP))
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments and return a POSIX exit status."""
+    """Parse CLI arguments and dispatch to the selected subcommand handler."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command is None:
+    handler: CommandHandler | None = getattr(args, "handler", None)
+    if handler is None:
         parser.print_help()
         return 0
-    return 0
+    return handler(args)
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+__all__ = ["CommandHandler", "build_parser", "main"]
