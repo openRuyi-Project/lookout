@@ -81,11 +81,12 @@ def test_cross_domain_non_model_import_triggers_r3(tmp_path: Path) -> None:
 
 
 def test_cli_returns_nonzero_and_reports_to_stderr_on_violation(
+    repo_root: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    repo_src = Path(__file__).resolve().parents[1] / "src"
+    repo_src = repo_root / "src"
     monkeypatch.chdir(tmp_path)
     assert main(["--src-root", str(repo_src)]) == 0
 

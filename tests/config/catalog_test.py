@@ -15,8 +15,6 @@ import pytest
 
 from lookout.config import ConfigError, load_catalog_dir
 
-REPO_CATALOG_DIR = Path(__file__).resolve().parents[1] / "catalog" / "openruyi"
-
 _MINIMAL_STREAMS = """
 [creek]
 display_name = "openRuyi Creek"
@@ -47,8 +45,8 @@ def _write_catalog(
     return root
 
 
-def test_shipped_openruyi_catalog_loads_and_cross_validates() -> None:
-    catalog = load_catalog_dir(REPO_CATALOG_DIR)
+def test_shipped_openruyi_catalog_loads_and_cross_validates(repo_catalog_dir: Path) -> None:
+    catalog = load_catalog_dir(repo_catalog_dir)
 
     assert {"creek", "2027"} <= set(catalog.streams.keys())
     assert all(stream.targets for stream in catalog.streams.values())

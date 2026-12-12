@@ -4,7 +4,11 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Smoke tests for package installation and the top-level CLI entrypoint."""
+"""Smoke tests for top-level CLI routing and `python -m lookout.cli` execution."""
+
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -29,3 +33,16 @@ def test_cli_version_flag_outputs_package_version(
     captured = capsys.readouterr()
     assert exc_info.value.code == 0
     assert f"lookout {__version__}" in captured.out
+
+
+def test_cli_package_supports_module_invocation(repo_root: Path) -> None:
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "lookout.cli", "--version"],
+        cwd=repo_root,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.strip() == f"lookout {__version__}"
