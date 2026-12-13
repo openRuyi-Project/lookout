@@ -1,0 +1,295 @@
+<!--
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+-->
+
+# Configuration
+
+This manual covers host operations (Sections 1 to 3) and catalog rule authoring (Sections 4 and 5).
+
+## 1. Quick Start
+
+### Default Run (No Overlay)
+
+Lookout runs out of the box with the built-in catalog alone.
+No host overlay file and no credential files are required:
+
+```sh
+lookout config-dump --catalog-dir catalog/openruyi
+```
+
+Without `--overlay`, Lookout enables all shipped streams, binds `127.0.0.1:8080`, stores state under `data/`, and queries upstream APIs with anonymous public quotas.
+
+### Adding an Optional Host Overlay
+
+Create a host overlay (`lookout.toml`) only when you need custom runtime paths, API credentials, mirror URLs, or local rule overrides:
+
+```sh
+mkdir -p /tmp/lookout-check && umask 077
+printf 'ghp_example_token_value\n' > /tmp/lookout-check/gh.token
+
+cat << 'EOF' > /tmp/lookout-check/lookout.toml
+[runtime]
+enabled_streams = ["2027"]
+github_token_file = "/tmp/lookout-check/gh.token"
+
+[streams."2027"]
+display_name = "Local 2027"
+EOF
+
+lookout config-dump \
+  --catalog-dir catalog/openruyi \
+  --overlay /tmp/lookout-check/lookout.toml
+```
+
+Check three outcomes in the output:
+
+* `stdout` lists only stream `"2027"`, with `"display_name": "Local 2027"`.
+* `stdout` prints `"github_token": "***REDACTED***"`.
+* `stderr` is empty.
+
+Unrecoverable configuration errors exit with status `2`, write diagnostics to `stderr`, and leave `stdout` empty.
+A broken hot catalog can log a warning to `stderr`, fall back to the built-in catalog, and still exit `0`.
+Always inspect `stderr` during validation instead of checking exit status `0` alone.
+
+## 2. Host Configuration (Optional Overlay)
+
+### Configuration Sources and Fault Behavior
+
+Lookout selects one complete base catalog: the hot catalog if usable, or the built-in catalog otherwise.
+Lookout applies the optional host overlay last.
+The hot catalog replaces the built-in catalog as a whole rather than patching individual files.
+
+| Source | CLI / Config Entry | Required | Fault Behavior |
+| :--- | :--- | :--- | :--- |
+| **Built-in Catalog** | `--catalog-dir` (`catalog/openruyi/`) | Yes | Startup fails. Reload logs a warning and retains the last valid snapshot. |
+| **Hot Catalog** | `runtime.hot_catalog_dir` | No | If missing or empty, Lookout uses the built-in catalog. If corrupt, Lookout logs a warning and falls back to the built-in catalog. |
+| **Host Overlay** | `--overlay` (`lookout.toml`) | No | Startup fails. Reload logs a warning and retains the last valid snapshot. |
+
+The selected base catalog must validate on its own before overlay patches apply.
+An overlay cannot mask syntax errors, invalid field types, or dangling references in the base catalog.
+
+### `[runtime]` Settings and Paths
+
+Relative paths resolve against the process working directory, not the directory containing `lookout.toml`.
+Use absolute paths in service deployments.
+
+| Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `db_path` | `str` | `"data/lookout.sqlite3"` | SQLite database file path. |
+| `data_dir` | `str` | `"data"` | Working directory for local state. |
+| `listen_host` | `str` | `"127.0.0.1"` | HTTP bind address. |
+| `listen_port` | `int` | `8080` | TCP port in `1..65535`. |
+| `hot_catalog_dir` | `str` | `None` | Optional directory path for hot-reloaded base catalogs. |
+| `enabled_streams` | `list[str]` | `None` (all) | Non-empty list of active stream IDs, deduplicated in order. |
+| `github_token_file` | `str` | `None` | Path to a `0400` or `0600` regular file containing the GitHub token. |
+| `nvd_api_key_file` | `str` | `None` | Path to a `0400` or `0600` regular file containing the NVD API key. |
+
+Never write plaintext credentials in `lookout.toml`.
+Inline `github_token` and `nvd_api_key` keys fail validation.
+Store each secret in a separate regular UTF-8 file owned by the service user with POSIX mode `0400` or `0600`.
+
+### Independent Overlay Tasks and Merge Rules
+
+`lookout.toml` accepts four optional top-level tables (`[runtime]`, `[streams]`, `[versions]`, and `[packages]`).
+Include only the sections that match your operational task:
+
+```toml
+# Task A: Change port and storage paths (no tokens or rule patches needed)
+[runtime]
+db_path = "/var/lib/lookout/lookout.sqlite3"
+data_dir = "/var/lib/lookout"
+listen_port = 9000
+
+# Task B: Point one stream to an internal Git mirror
+[streams.creek]
+git_repo_url = "https://git.internal.example/openRuyi.git"
+
+# Task C: Pause a failing upstream track locally (inherited base bindings become untracked)
+[versions]
+avahi = false
+```
+
+Each overlay section follows specific merge granularity:
+
+* **`[streams.<stream_id>]`**: Scalar and array fields replace base fields. `targets.<target_id>` merges individual target fields. Lookout validates all streams before `runtime.enabled_streams` filters active streams.
+* **`[versions]`**: `__config__` merges individual scalar options. `<track_id> = { ... }` replaces the entire track. `<track_id> = false` removes the track, while rejecting any newly declared `[packages]` binding that references a missing track.
+* **`[packages.<pkg>]` and `[packages.<pkg>.branches.<stream_id>]`**: Scalar and array fields replace base fields. `monitors` merges per monitor name so overriding `monitors.security` replaces the whole `security` identity while preserving `monitors.eol`.
+
+## 3. Deployment and Hot Reload
+
+### Hot Reload vs Service Restart
+
+| Change Category | Fields / Inputs | Effect on `catalog_digest` | Runtime Effect on Reload |
+| :--- | :--- | :--- | :--- |
+| **Catalog rules** | Stream fields, target order, `enabled_streams`, `hot_catalog_dir`, `__config__`, tracks, `compare`, `watch`, `track_label`, `monitors`, diverging `branches` | Changes | Refreshes active catalog rules immediately and reports affected packages. |
+| **Secrets and commentary** | Rotated `*_file` secret contents, `notes` (shared or per-branch), TOML comments, key order | Unchanged | Refreshes credentials and commentary on the configuration snapshot immediately. |
+| **Process bindings** | `listen_host`, `listen_port`, `db_path`, `data_dir` | Unchanged | Updates snapshot values only. Restart the service to rebind sockets or reopen storage paths. |
+
+### Atomicity Boundaries
+
+* **Single file**: Write each update to a temporary file in the same directory, then atomically replace the destination file.
+* **Hot catalog directory**: Lookout opens `streams.toml`, `versions.toml`, and `packages.toml` through separate path reads. Flipping a directory symlink replaces the link itself atomically, but an in-flight reload can still read files across two versions. Publish each release into an immutable versioned directory, atomically update `hot_catalog_dir` in `lookout.toml`, and retain previous directories until active reloads finish:
+
+```toml
+# /etc/lookout/lookout.toml -> /catalogs/release-001, release-002, release-003
+[runtime]
+hot_catalog_dir = "/catalogs/release-003"
+```
+
+### Fallback Compatibility
+
+If host overrides reference streams or tracks defined only in the hot catalog, fallback to the built-in catalog fails.
+Validate `lookout.toml` against the built-in catalog before deployment:
+
+```sh
+lookout config-dump --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
+```
+
+## 4. Catalog Reference
+
+Catalog maintainers edit `streams.toml`, `versions.toml`, and `packages.toml` inside a catalog directory and validate changes directly with `lookout config-dump --catalog-dir catalog/openruyi`.
+
+### Naming Rules
+
+Quote TOML keys that contain `.` or `@` so the parser treats them as single keys.
+
+| Object | Pattern / Constraint |
+| :--- | :--- |
+| Stream ID | `1..64` characters matching `^[a-z0-9][a-z0-9._-]{0,63}$`. |
+| Target ID, Architecture | Same identifier pattern as Stream ID. |
+| Monitor name, Track option key | Same identifier pattern as Stream ID. |
+| Package name | Non-empty printable string without leading/trailing whitespace or `@`. |
+| Track ID | `<package>` or `<package>@<channel>`, where both parts follow Package name rules. |
+
+### `streams.toml`
+
+Each top-level `[<stream_id>]` table binds one distribution stream to a Git `.spec` repository and an OBS project.
+All stream fields contribute to the stream fingerprint.
+Target declaration order is significant because it defines UI column order, while field order inside one target is ignored.
+
+| Field | Type | Required | Rules |
+| :--- | :--- | :--- | :--- |
+| `display_name` | `str` | Yes | Trimmed non-empty label. |
+| `version_policy` | `"latest" \| "same_minor"` | Yes | Selects mainline or same-minor comparison rules. |
+| `git_repo_url` | `str` | Yes | Printable URL without credentials or a leading `-`. |
+| `git_branch` | `str` | Yes | Printable Git ref without credentials or a leading `-`. |
+| `obs_api_url` | `str` | Yes | HTTP(S) base URL without credentials, query, or fragment. |
+| `obs_web_url` | `str` | No | HTTP(S) base URL without credentials, query, or fragment. |
+| `obs_project` | `str` | Yes | Trimmed non-empty OBS project name. |
+| `spec_macro_packages` | `list[str]` | No | Source package names without `@`. Defaults to `[]`. |
+| `targets.<target_id>` | `table` | Yes (1+) | Requires `label`, `repository`, and `architecture`. `(repository, architecture)` must be unique per stream. |
+
+### `versions.toml`
+
+`versions.toml` defines flat `nvchecker`-compatible version probing tracks.
+
+* **`__config__`**: Optional top-level table of global scalar options (`str`, `int`, or `bool`).
+* **Default track (`<package>`)**: Matches the same-named source package unless `packages.toml` overrides `compare`.
+* **Auxiliary track (`"<package>@<channel>"`)**: Never binds automatically. A package must reference it via `compare` or `watch`.
+* **Track fields**: Requires `source` (`str`) plus scalar provider options. Base catalogs forbid `<track> = false`.
+
+Version observation and version comparison split across three files:
+
+| Setting | Responsibility |
+| :--- | :--- |
+| `versions.toml` track | Declares where and how to probe upstream versions. |
+| `packages.toml` `compare` | Selects which defined track a package compares against. |
+| `streams.toml` `version_policy` | Selects how downstream evaluators compare observed versions on that stream. |
+
+`version_policy = "same_minor"` never invents a missing LTS track.
+Downstream version evaluators interpret `version_policy` against the track selected by `compare`.
+
+### `packages.toml`
+
+Omitted packages use default rules: compare against the same-named track, with no extra `watch` tracks or configured `monitors`.
+
+| Field | Type | Default | Fingerprint | Rules |
+| :--- | :--- | :--- | :--- | :--- |
+| `compare` | `str \| false` | `<package_name>` | Yes | Track ID for version comparison, or `false` to disable version comparison. `true` is rejected. |
+| `watch` | `list[str]` | `[]` | Yes | Independent upstream track IDs to observe. |
+| `track_label` | `str` | `None` | Yes | Trimmed label for the tracked release series. |
+| `monitors.<name>` | `table \| false` | `{}` | Yes | Non-empty table configures the monitor. `false` disables the monitor. Empty `{}` and `true` are rejected. |
+| `notes` | `str` | `None` | **No** | Maintainer commentary. Editing `notes` does not trigger re-collection. |
+| `branches.<stream_id>` | `table` | `{}` | Divergence only | One-level per-stream override accepting `compare`, `watch`, `track_label`, `monitors`, and `notes`. Nested `branches` is rejected. |
+
+`compare` and `watch` operate independently:
+
+| Policy Configuration | Effective Behavior |
+| :--- | :--- |
+| No entry in `packages.toml` | Compares against the same-named upstream track. |
+| `compare = false` | Disables version comparison and upstream version observation. |
+| `compare = false`, `watch = ["pkg"]` | Disables version comparison, while still observing `"pkg"` releases. |
+| `compare = "pkg@lts"` | Compares against `"pkg@lts"`. |
+| `compare = "pkg@lts"`, `watch = ["pkg"]` | Compares against `"pkg@lts"` and observes mainline `"pkg"` alongside it. |
+
+When adding `[<package>.branches.<stream_id>]`, write the parent entry as a standard `[<package>]` table rather than an inline table:
+
+```toml
+[openssl]
+track_label = "3.x"
+monitors = { security = { vendor = "openssl", product = "openssl" }, eol = { product = "openssl", cycle_parts = 2 } }
+
+[openssl.branches."2027"]
+compare = "openssl@3.0"
+track_label = "3.0-lts"
+monitors = { eol = false }
+```
+
+This configuration produces the following effective policies across streams `"creek"` and `"2027"`:
+
+| Effective Field | `creek` | `2027` |
+| :--- | :--- | :--- |
+| `compare` | `openssl` | `openssl@3.0` |
+| `track_label` | `3.x` | `3.0-lts` |
+| `monitors.security` | Enabled (`openssl/openssl`) | Inherited (`openssl/openssl`) |
+| `monitors.eol` | Enabled (`cycle_parts = 2`) | Disabled (`false`) |
+
+Branch overrides follow four rules:
+
+1. Omitted fields inherit the package's shared policy.
+2. Array fields such as `watch` replace the shared list instead of appending to it.
+3. Each `monitors.<name>` entry replaces that monitor's configuration as a whole without affecting sibling monitors.
+4. Branch overrides never modify the shared policy used by other streams.
+
+## 5. Catalog Authoring Recipes
+
+### Observe Upstream Without Version Comparison
+
+The distribution maintains its own snapshot for `avahi`.
+Lookout observes upstream releases without treating them as upgrade candidates:
+
+```toml
+# packages.toml
+avahi = { compare = false, watch = ["avahi"], notes = "Distro snapshot diverges from upstream tags." }
+```
+
+### Track a Dedicated Maintenance Series on One Stream
+
+Define the series track in `versions.toml`, then bind only the LTS stream in `packages.toml`:
+
+```toml
+# versions.toml
+openssl = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-" }
+"openssl@3.0" = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-", include_regex = '^openssl-3\.0\.[0-9]+$' }
+
+# packages.toml
+[openssl]
+track_label = "3.x"
+
+[openssl.branches."2027"]
+compare = "openssl@3.0"
+track_label = "3.0-lts"
+```
+
+### Disable One Monitor Without Affecting Siblings
+
+```toml
+# packages.toml
+[openssl.monitors]
+security = { vendor = "openssl", product = "openssl" }
+eol = false
+```
