@@ -1,0 +1,307 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Contract tests for upstream evidence retention and stale in-flight task isolation."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lookout.config import ResolvedCatalog
+from lookout.kernel import (
+    ObservationWrite,
+    PackageSourceWrite,
+    StorageError,
+    UpstreamEvidenceWrite,
+    commit_package_batch,
+    commit_upstream_evidence,
+    open_writer,
+    read_meta_state,
+    sync_catalog_streams,
+)
+
+
+def test_upstream_evidence_retains_last_known_good_only_for_matching_fingerprint(
+    tmp_path: Path,
+) -> None:
+    writer = open_writer(tmp_path / "upstream.sqlite3", now=100)
+    try:
+        commit_upstream_evidence(writer, (), now=110)
+        assert read_meta_state(writer).revision == 0
+
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.fresh(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v1",
+                    evidence_json='{"tags":["3.5.1","3.0.16"]}',
+                    stale_after_sec=3600,
+                    next_due_at=4600,
+                    etag='"etag-1"',
+                ),
+            ),
+            now=1000,
+        )
+        assert read_meta_state(writer).revision == 1
+
+        # HTTP 304 revalidation advances checked_at and stale_at while preserving observed_at.
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.revalidated(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v1",
+                    stale_after_sec=3600,
+                    next_due_at=5600,
+                ),
+            ),
+            now=2000,
+        )
+        row = writer.execute(
+            "SELECT * FROM upstream_evidence "
+            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
+        ).fetchone()
+        assert row["check_state"] == "ok"
+        assert int(row["observed_at"]) == 1000
+        assert int(row["checked_at"]) == 2000
+        assert int(row["stale_at"]) == 5600
+        assert row["etag"] == '"etag-1"'
+
+        # Transient failure on matching input_fingerprint degrades health but retains evidence.
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.failed(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v1",
+                    stale_after_sec=3600,
+                    next_due_at=2300,
+                    error="http_502",
+                ),
+            ),
+            now=2100,
+        )
+        degraded = writer.execute(
+            "SELECT * FROM upstream_evidence "
+            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
+        ).fetchone()
+        assert degraded["check_state"] == "degraded"
+        assert int(degraded["failure_count"]) == 1
+        assert degraded["last_error"] == "http_502"
+        assert int(degraded["observed_at"]) == 1000
+        assert int(degraded["stale_at"]) == 5600
+        assert degraded["etag"] == '"etag-1"'
+        assert json.loads(degraded["evidence_json"]) == {"tags": ["3.5.1", "3.0.16"]}
+
+        # Revalidating against a mismatched fingerprint fails without mutating revision or rows.
+        rev_before = read_meta_state(writer).revision
+        with pytest.raises(StorageError, match="cannot revalidate"):
+            commit_upstream_evidence(
+                writer,
+                (
+                    UpstreamEvidenceWrite.revalidated(
+                        domain="upstream_version",
+                        subject_key="github:openssl/openssl",
+                        input_fingerprint="fp-v2",
+                        stale_after_sec=3600,
+                        next_due_at=6000,
+                    ),
+                ),
+                now=2200,
+            )
+        assert read_meta_state(writer).revision == rev_before
+
+        # Failure after input_fingerprint changed must NOT relabel old evidence as current.
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.failed(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v2",
+                    stale_after_sec=3600,
+                    next_due_at=2600,
+                    error="http_504",
+                ),
+            ),
+            now=2400,
+        )
+        cleared = writer.execute(
+            "SELECT * FROM upstream_evidence "
+            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
+        ).fetchone()
+        assert cleared["check_state"] == "error"
+        assert cleared["input_fingerprint"] == "fp-v2"
+        assert int(cleared["failure_count"]) == 2
+        assert cleared["observed_at"] is None
+        assert cleared["stale_at"] is None
+        assert cleared["etag"] is None
+        assert cleared["evidence_json"] is None
+    finally:
+        writer.close()
+
+
+def test_rowid_reuse_and_stale_in_flight_tasks_never_pollute_other_or_newer_packages(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = open_writer(tmp_path / "inflight.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+
+        # 1. Seed package 'x' (gets pkg_id = 1), then delete 'x' and add 'y' (reuses pkg_id = 1).
+        first = commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite(stream_id="creek", name="x", spec_commit="c1"),),
+            now=200,
+        )
+        x_id = first.package_ids[("creek", "x")]
+
+        second = commit_package_batch(
+            writer,
+            prune_stream_packages={"creek": frozenset()},
+            sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-1"),),
+            now=210,
+        )
+        y_id = second.package_ids[("creek", "y")]
+        assert y_id == x_id
+
+        # 2. Late in-flight result for deleted 'x' drops cleanly without touching 'y' or revision.
+        rev_before_drop = read_meta_state(writer).revision
+        late_x = commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="x",
+                    domain="security",
+                    fact_state="vulnerable",
+                    fact_json='{"advisory_ids":["CVE-2026-0001"]}',
+                    input_fingerprint="fp-x",
+                    stale_after_sec=900,
+                    next_due_at=1200,
+                    in_flight=True,
+                ),
+            ),
+            now=220,
+        )
+        assert late_x.dropped_stale_count == 1
+        assert late_x.inline_projected_count == 0
+        assert read_meta_state(writer).revision == rev_before_drop
+
+        y_proj = writer.execute(
+            "SELECT name, security_state FROM package_projection WHERE pkg_id = ?",
+            (y_id,),
+        ).fetchone()
+        assert y_proj["name"] == "y"
+        assert y_proj["security_state"] == "untracked"
+
+        # 3. Direct non-in_flight reference to missing 'x' raises StorageError (invalid reference).
+        with pytest.raises(StorageError, match="unknown package"):
+            commit_package_batch(
+                writer,
+                observations=(
+                    ObservationWrite.fresh(
+                        stream_id="creek",
+                        name="x",
+                        domain="security",
+                        fact_state="clean",
+                        fact_json="{}",
+                        input_fingerprint="fp-x",
+                        stale_after_sec=900,
+                        next_due_at=1200,
+                    ),
+                ),
+                now=225,
+            )
+        assert read_meta_state(writer).revision == rev_before_drop
+
+        # 4. 'y' upgrades SPEC commit cy-1 -> cy-2 and records 'clean'; late cy-1 task is dropped.
+        commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-2"),),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="y",
+                    domain="security",
+                    fact_state="clean",
+                    fact_json="{}",
+                    input_fingerprint="fp-cy-2",
+                    stale_after_sec=900,
+                    next_due_at=1300,
+                    expected_spec_commit="cy-2",
+                ),
+            ),
+            now=230,
+        )
+        rev_after_cy2 = read_meta_state(writer).revision
+
+        stale_cy1 = commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="y",
+                    domain="security",
+                    fact_state="vulnerable",
+                    fact_json='{"advisory_ids":["CVE-2026-9999"]}',
+                    input_fingerprint="fp-cy-1",
+                    stale_after_sec=900,
+                    next_due_at=1300,
+                    expected_spec_commit="cy-1",
+                ),
+            ),
+            now=240,
+        )
+        assert stale_cy1.dropped_stale_count == 1
+        assert read_meta_state(writer).revision == rev_after_cy2
+        assert (
+            writer.execute(
+                "SELECT security_state FROM package_projection WHERE name = 'y'"
+            ).fetchone()[0]
+            == "clean"
+        )
+
+        # 5. Re-creating 'y' at identical spec_commit='cy-2' still accepts matching cy-2 evidence.
+        commit_package_batch(
+            writer,
+            prune_stream_packages={"creek": frozenset()},
+            sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-2"),),
+            now=250,
+        )
+        recreated_hit = commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="y",
+                    domain="license",
+                    fact_state="ok",
+                    fact_json="{}",
+                    input_fingerprint="fp-lic",
+                    stale_after_sec=3600,
+                    next_due_at=3900,
+                    expected_spec_commit="cy-2",
+                ),
+            ),
+            now=260,
+        )
+        assert recreated_hit.dropped_stale_count == 0
+        assert recreated_hit.inline_projected_count == 1
+        assert (
+            writer.execute(
+                "SELECT license_state FROM package_projection WHERE name = 'y'"
+            ).fetchone()[0]
+            == "ok"
+        )
+    finally:
+        writer.close()

@@ -17,11 +17,27 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from lookout.config import ResolvedCatalog, StreamConfig
 
 SCHEMA_VERSION: Final[int] = 1
+SQL_CHUNK_SIZE: Final[int] = 500
+
+_REQUIRED_SCHEMA_TABLES: Final[frozenset[str]] = frozenset(
+    {
+        "meta_state",
+        "streams",
+        "packages",
+        "upstream_evidence",
+        "observations",
+        "package_capabilities",
+        "dirty_capabilities",
+        "package_projection",
+        "package_builds",
+        "package_fts",
+    }
+)
 
 # Keep fixed-width filter columns ahead of trailing variable-length JSON payloads
 # on standard ROWID tables to minimize B-tree overflow and metadata scan offsets.
@@ -124,13 +140,21 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     """,
     (
         "CREATE INDEX idx_capabilities_lookup "
-        "ON package_capabilities (stream_id, capability_name, relation, target_id)"
+        "ON package_capabilities (stream_id, capability_name, relation, target_id, pkg_id)"
     ),
-    "CREATE INDEX idx_capabilities_pkg ON package_capabilities (pkg_id)",
+    (
+        "CREATE INDEX idx_capabilities_pkg "
+        "ON package_capabilities (pkg_id, relation, stream_id, capability_name, target_id)"
+    ),
     """
-    CREATE TABLE dirty_projections (
-        pkg_id      INTEGER PRIMARY KEY REFERENCES packages(pkg_id) ON DELETE CASCADE,
-        queued_at   INTEGER NOT NULL
+    CREATE TABLE dirty_capabilities (
+        stream_id       TEXT NOT NULL REFERENCES streams(stream_id) ON DELETE CASCADE,
+        capability_name TEXT NOT NULL,
+        target_id       TEXT NOT NULL,
+        cursor_pkg_id   INTEGER NOT NULL DEFAULT 0 CHECK (cursor_pkg_id >= 0),
+        replay_required INTEGER NOT NULL DEFAULT 0 CHECK (replay_required IN (0, 1)),
+        queued_at       INTEGER NOT NULL,
+        PRIMARY KEY (stream_id, capability_name, target_id)
     )
     """,
     """
@@ -202,7 +226,7 @@ class StorageError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class MetaState:
-    """Singleton database clock, catalog digest, and dirty-queue watermark."""
+    """Singleton database clock, catalog digest, and pending capability-invalidation count."""
 
     schema_version: int
     revision: int
@@ -212,8 +236,42 @@ class MetaState:
     updated_at: int
 
 
-def _now_sec(now: int | None) -> int:
+def now_sec(now: int | None) -> int:
+    """Resolve an explicit Unix timestamp in seconds or sample the wall clock."""
     return int(time.time()) if now is None else now
+
+
+def require_token(value: str, field_name: str) -> str:
+    """Return trimmed non-empty text without embedded null bytes or raise StorageError."""
+    cleaned = value.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise StorageError(f"{field_name} must be a non-empty string without null characters")
+    return cleaned
+
+
+def clean_optional_text(value: str | None, field_name: str) -> str | None:
+    """Normalize optional text fields via require_token when non-None."""
+    if value is None:
+        return None
+    return require_token(value, field_name)
+
+
+def reject_nonfinite_json(constant: str) -> Any:
+    """Reject NaN and Infinity constants while validating JSON payloads."""
+    raise StorageError(f"JSON payload must not contain {constant}")
+
+
+def validate_json_text(raw: str, field_name: str, *, require_object: bool) -> str:
+    """Verify UTF-8 JSON syntax, finite numbers, and optional top-level object shape."""
+    if "\x00" in raw:
+        raise StorageError(f"{field_name} must not contain null characters")
+    try:
+        parsed = json.loads(raw, parse_constant=reject_nonfinite_json)
+    except json.JSONDecodeError as err:
+        raise StorageError(f"{field_name} must be valid JSON: {err}") from err
+    if require_object and not isinstance(parsed, dict):
+        raise StorageError(f"{field_name} must decode to a JSON object")
+    return raw
 
 
 def _validate_db_path(path: Path) -> Path:
@@ -255,6 +313,15 @@ def _inspect_database_state(conn: sqlite3.Connection, db_path: Path) -> bool:
     meta = read_meta_state(conn)
     if meta.schema_version != SCHEMA_VERSION:
         raise StorageError(f"{db_path}: missing or mismatched meta_state singleton row")
+    present = {
+        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    missing = _REQUIRED_SCHEMA_TABLES - present
+    if missing:
+        raise StorageError(
+            f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
+            f"(missing table {sorted(missing)[0]!r}); recreate database"
+        )
     return True
 
 
@@ -295,7 +362,7 @@ def _stat_or_none(path: Path, *, follow_symlinks: bool = True) -> os.stat_result
 def open_writer(db_path: Path, *, now: int | None = None) -> sqlite3.Connection:
     """Open or initialize the single-writer WAL SQLite connection."""
     clean_path = _validate_db_path(db_path)
-    ts = _now_sec(now)
+    ts = now_sec(now)
     try:
         clean_path.parent.mkdir(parents=True, exist_ok=True)
         existing_stat = _stat_or_none(clean_path)
@@ -360,7 +427,7 @@ def write_tx(
     """Run an explicit BEGIN IMMEDIATE write transaction and advance meta_state.revision."""
     if conn.in_transaction:
         raise StorageError("cannot nest write_tx inside an active SQLite transaction")
-    ts = _now_sec(now)
+    ts = now_sec(now)
     try:
         conn.execute("BEGIN IMMEDIATE")
     except sqlite3.Error as err:
@@ -475,7 +542,7 @@ def sync_catalog_streams(
     """Reconcile active catalog streams idempotently without dropping disabled stream history."""
     if _streams_already_synced(conn, catalog, prune_missing=prune_missing):
         return
-    ts = _now_sec(now)
+    ts = now_sec(now)
     with write_tx(conn, now=ts):
         for stream in catalog.streams.values():
             conn.execute(
@@ -529,24 +596,34 @@ def sync_catalog_streams(
             else:
                 cur = conn.execute("DELETE FROM streams")
             pruned_rows = cur.rowcount
+        conn.execute(
+            "UPDATE meta_state SET catalog_digest = ? WHERE id = 1",
+            (catalog.catalog_digest,),
+        )
         if pruned_rows > 0:
-            # Foreign-key cascades remove pruned streams' dirty_projections and package_projection
-            # rows directly; recompute both derived meta_state watermarks in the same transaction.
-            conn.execute(
-                """
-                UPDATE meta_state
-                SET catalog_digest = ?,
-                    dirty_count = (SELECT COUNT(*) FROM dirty_projections),
-                    next_stale_at = (SELECT MIN(min_stale_at) FROM package_projection)
-                WHERE id = 1
-                """,
-                (catalog.catalog_digest,),
+            reconcile_meta_watermarks(conn)
+
+
+def reconcile_meta_watermarks(conn: sqlite3.Connection) -> None:
+    """Recompute derived dirty_count (pending capability events) and next_stale_at watermarks."""
+    conn.execute(
+        """
+        UPDATE meta_state
+        SET dirty_count = (SELECT COUNT(*) FROM dirty_capabilities),
+            next_stale_at = (
+                SELECT MIN(stream_min)
+                FROM (
+                    SELECT (
+                        SELECT MIN(p.min_stale_at)
+                        FROM package_projection AS p
+                        WHERE p.stream_id = s.stream_id AND p.min_stale_at IS NOT NULL
+                    ) AS stream_min
+                    FROM streams AS s
+                )
             )
-        else:
-            conn.execute(
-                "UPDATE meta_state SET catalog_digest = ? WHERE id = 1",
-                (catalog.catalog_digest,),
-            )
+        WHERE id = 1
+        """
+    )
 
 
 def _fsync_dir(directory: Path) -> None:

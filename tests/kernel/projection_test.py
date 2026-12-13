@@ -1,0 +1,820 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Contract and invariant tests for projection, degree invariants, and capability cursor fan-out."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lookout.config import ResolvedCatalog
+from lookout.kernel import (
+    CapabilitySpec,
+    ObservationWrite,
+    PackageBuildWrite,
+    PackageSourceWrite,
+    StorageError,
+    UpstreamEvidenceWrite,
+    commit_package_batch,
+    drain_dirty_capabilities,
+    open_writer,
+    query_due_dependency_checks,
+    read_meta_state,
+    sync_catalog_streams,
+)
+
+
+def test_observation_lifecycle_materializes_projection_selective_fts_and_watermarks(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = open_writer(tmp_path / "proj.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+
+        res = commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    has_bundled_vendor=True,
+                    buildsystem="cmake",
+                    spec_commit="deadbeef",
+                    packaged_version="3.5.1",
+                    packaged_release="1.ruyi",
+                ),
+            ),
+            builds=(
+                PackageBuildWrite(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    target_builds={"rva23": "succeeded", "rva20": "failed"},
+                ),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="rpm_spec",
+                    fact_state="ok",
+                    fact_json='{"subpackages":["openssl-libs","openssl-devel"]}',
+                    input_fingerprint="spec-fp-1",
+                    stale_after_sec=7200,
+                    next_due_at=8200,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="obs_build",
+                    fact_state="failed",
+                    fact_json="{}",
+                    input_fingerprint="obs-fp-1",
+                    stale_after_sec=1800,
+                    next_due_at=2800,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="upstream_version",
+                    fact_state="outdated",
+                    fact_json='{"upstream_id":"openssl/openssl","latest_version":"3.5.2"}',
+                    input_fingerprint="ver-fp-1",
+                    stale_after_sec=3600,
+                    next_due_at=4600,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="security",
+                    fact_state="vulnerable",
+                    fact_json='{"advisory_ids":["CVE-2026-4242"]}',
+                    input_fingerprint="sec-fp-3.5.1",
+                    stale_after_sec=900,
+                    next_due_at=1900,
+                ),
+                ObservationWrite.inactive(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="eol",
+                    state="not_applicable",
+                    input_fingerprint="eol-disabled",
+                    next_due_at=99999,
+                ),
+            ),
+            now=1000,
+        )
+        pkg_id = res.package_ids[("creek", "OpenSSL")]
+        assert res.inline_projected_count == 1
+        assert res.queued_dirty_count == 0
+
+        proj = writer.execute(
+            "SELECT * FROM package_projection WHERE pkg_id = ?",
+            (pkg_id,),
+        ).fetchone()
+        assert proj["name"] == "OpenSSL"
+        assert proj["name_sort"] == "openssl"
+        assert proj["buildsystem"] == "cmake"
+        assert proj["source_state"] == "ok"
+        assert proj["build_state"] == "failed"
+        assert proj["version_state"] == "outdated"
+        assert proj["security_state"] == "vulnerable"
+        assert proj["eol_state"] == "not_applicable"
+        assert proj["license_state"] == "untracked"
+        assert int(proj["has_check_error"]) == 0
+        assert int(proj["min_stale_at"]) == 1900
+        assert read_meta_state(writer).next_stale_at == 1900
+
+        summary = json.loads(proj["summary_json"])
+        assert summary["packaged_version"] == "3.5.1"
+        assert summary["upstream_version"] == "3.5.2"
+        assert summary["has_bundled_vendor"] is True
+        assert summary["targets"] == {"rva20": "failed", "rva23": "succeeded"}
+        assert summary["domains"]["security"]["stale_at"] == 1900
+
+        for needle in ('"ssl"', '"devel"', '"4242"'):
+            hits = writer.execute(
+                "SELECT rowid FROM package_fts WHERE package_fts MATCH ?",
+                (needle,),
+            ).fetchall()
+            assert [int(r[0]) for r in hits] == [pkg_id]
+
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.failed(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="security",
+                    input_fingerprint="sec-fp-3.5.1",
+                    stale_after_sec=900,
+                    next_due_at=1300,
+                    error="osv_timeout",
+                ),
+            ),
+            now=1200,
+        )
+        proj_degraded = writer.execute(
+            "SELECT security_state, has_check_error, min_stale_at "
+            "FROM package_projection WHERE pkg_id = ?",
+            (pkg_id,),
+        ).fetchone()
+        assert proj_degraded["security_state"] == "vulnerable"
+        assert int(proj_degraded["has_check_error"]) == 1
+        assert int(proj_degraded["min_stale_at"]) == 1900
+
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.failed(
+                    stream_id="creek",
+                    name="OpenSSL",
+                    domain="security",
+                    input_fingerprint="sec-fp-3.5.2",
+                    stale_after_sec=900,
+                    next_due_at=1600,
+                    error="osv_timeout",
+                ),
+            ),
+            now=1400,
+        )
+        proj_error = writer.execute(
+            "SELECT security_state, has_check_error, min_stale_at "
+            "FROM package_projection WHERE pkg_id = ?",
+            (pkg_id,),
+        ).fetchone()
+        assert proj_error["security_state"] == "unknown"
+        assert int(proj_error["has_check_error"]) == 1
+        assert int(proj_error["min_stale_at"]) == 2800
+        assert read_meta_state(writer).next_stale_at == 2800
+        assert (
+            writer.execute(
+                "SELECT rowid FROM package_fts WHERE package_fts MATCH ?",
+                ('"4242"',),
+            ).fetchall()
+            == []
+        )
+    finally:
+        writer.close()
+
+
+def test_reverse_dep_count_stays_invariant_across_insert_order_mutual_cycles_and_fanout_modes(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    # 1. Mutual dependency cycle A <-> B where A drops its requirement on B must yield
+    #    identical reverse_dep_count (A=1, B=0) under both inline and queued fan-out strategies.
+    for fanout_limit in (64, 0):
+        db_file = tmp_path / f"cycle_{fanout_limit}.sqlite3"
+        conn = open_writer(db_file, now=100)
+        try:
+            sync_catalog_streams(conn, shipped_catalog, now=110)
+            commit_package_batch(
+                conn,
+                sources=(
+                    PackageSourceWrite(
+                        stream_id="creek",
+                        name="pkg-a",
+                        capabilities=(
+                            CapabilitySpec("cap-x", "provides"),
+                            CapabilitySpec("cap-y", "requires_run"),
+                        ),
+                    ),
+                    PackageSourceWrite(
+                        stream_id="creek",
+                        name="pkg-b",
+                        capabilities=(
+                            CapabilitySpec("cap-y", "provides"),
+                            CapabilitySpec("cap-x", "requires_run"),
+                        ),
+                    ),
+                ),
+                fanout_limit=fanout_limit,
+                now=120,
+            )
+            before = {
+                str(r["name"]): int(r["reverse_dep_count"])
+                for r in conn.execute("SELECT name, reverse_dep_count FROM package_projection")
+            }
+            assert before == {"pkg-a": 1, "pkg-b": 1}
+
+            commit_package_batch(
+                conn,
+                sources=(
+                    PackageSourceWrite(
+                        stream_id="creek",
+                        name="pkg-a",
+                        capabilities=(CapabilitySpec("cap-x", "provides"),),
+                    ),
+                ),
+                fanout_limit=fanout_limit,
+                now=130,
+            )
+            while drain_dirty_capabilities(conn, now=135) > 0:
+                pass
+
+            after = {
+                str(r["name"]): int(r["reverse_dep_count"])
+                for r in conn.execute("SELECT name, reverse_dep_count FROM package_projection")
+            }
+            assert after == {"pkg-a": 1, "pkg-b": 0}
+        finally:
+            conn.close()
+
+    # 2. Target scoping, self-dependency exclusion, and stream inventory pruning.
+    writer = open_writer(tmp_path / "revdeps.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+        first = commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="openssl",
+                    capabilities=(
+                        CapabilitySpec("libcrypto.so.3", "provides", target_id="all"),
+                        CapabilitySpec("libssl-riscv", "provides", target_id="rva23"),
+                        CapabilitySpec("libcrypto.so.3", "requires_run", target_id="all"),
+                    ),
+                ),
+            ),
+            now=200,
+        )
+        openssl_id = first.package_ids[("creek", "openssl")]
+
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="curl",
+                    capabilities=(
+                        CapabilitySpec("libcrypto.so.3", "requires_build"),
+                        CapabilitySpec("libcrypto.so.3", "requires_run"),
+                    ),
+                ),
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="rust-rv",
+                    capabilities=(
+                        CapabilitySpec("libssl-riscv", "requires_run", target_id="rva23"),
+                    ),
+                ),
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="x86-tool",
+                    capabilities=(
+                        CapabilitySpec("libssl-riscv", "requires_run", target_id="x86_64"),
+                    ),
+                ),
+            ),
+            now=210,
+        )
+        assert (
+            int(
+                writer.execute(
+                    "SELECT reverse_dep_count FROM package_projection WHERE pkg_id = ?",
+                    (openssl_id,),
+                ).fetchone()[0]
+            )
+            == 2
+        )
+
+        commit_package_batch(
+            writer,
+            prune_stream_packages={"creek": frozenset({"openssl", "x86-tool"})},
+            now=230,
+        )
+        assert (
+            int(
+                writer.execute(
+                    "SELECT reverse_dep_count FROM package_projection WHERE pkg_id = ?",
+                    (openssl_id,),
+                ).fetchone()[0]
+            )
+            == 0
+        )
+    finally:
+        writer.close()
+
+
+def test_provider_change_schedules_downstream_requires_inline_and_via_nonstarving_cursor(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = open_writer(tmp_path / "fanout.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+
+        seed_pkgs = [
+            PackageSourceWrite(
+                stream_id="creek",
+                name="glibc",
+                capabilities=(CapabilitySpec("libc.so.6", "provides"),),
+            ),
+            PackageSourceWrite(
+                stream_id="creek",
+                name="zlib",
+                capabilities=(CapabilitySpec("libz.so.1", "provides"),),
+            ),
+        ]
+        for idx in range(70):
+            caps = [CapabilitySpec("libc.so.6", "requires_run")]
+            if idx < 3:
+                caps.append(CapabilitySpec("libz.so.1", "requires_run"))
+            seed_pkgs.append(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name=f"app-{idx:03d}",
+                    capabilities=tuple(caps),
+                )
+            )
+
+        commit_package_batch(writer, sources=seed_pkgs, now=200)
+        assert read_meta_state(writer).dirty_count == 0
+
+        # Never-assessed consumer packages are immediately discoverable for initial requires check.
+        initial_due = query_due_dependency_checks(writer, stream_id="creek", now=205, limit=100)
+        assert len(initial_due) == 70
+
+        # Record satisfied 'requires' observations scheduled far in the future (next_due_at=999).
+        commit_package_batch(
+            writer,
+            observations=tuple(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=f"app-{idx:03d}",
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-1",
+                    stale_after_sec=800,
+                    next_due_at=999,
+                )
+                for idx in range(70)
+            ),
+            now=210,
+        )
+        assert query_due_dependency_checks(writer, stream_id="creek", now=250) == []
+
+        # 1. Small fan-out (|D| = 3 <= 64): dropping zlib's capability pulls next_due_at to 300
+        #    for app-000..002 without falsely bumping their package_projection.updated_at.
+        small = commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite(stream_id="creek", name="zlib", capabilities=()),),
+            now=300,
+        )
+        assert small.inline_projected_count == 1
+        assert small.invalidated_downstream_count == 3
+        assert small.queued_dirty_count == 0
+        assert query_due_dependency_checks(writer, stream_id="creek", now=300) == [
+            ("creek", "app-000"),
+            ("creek", "app-001"),
+            ("creek", "app-002"),
+        ]
+        # Projection updated_at on app-000 stays 210 until requires domain actually writes new fact.
+        app0_updated = writer.execute(
+            "SELECT updated_at FROM package_projection WHERE name = 'app-000'"
+        ).fetchone()[0]
+        assert int(app0_updated) == 210
+
+        # Reset app-000..002 requires next_due_at back to 999 before testing super-node fan-out.
+        commit_package_batch(
+            writer,
+            observations=tuple(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=f"app-{idx:03d}",
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-2",
+                    stale_after_sec=800,
+                    next_due_at=999,
+                )
+                for idx in range(3)
+            ),
+            now=310,
+        )
+
+        # 2. Super-node fan-out (|D| = 70 > 64): records 1 capability event in dirty_capabilities.
+        supernode = commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="glibc",
+                    domain="obs_build",
+                    fact_state="failed",
+                    fact_json="{}",
+                    input_fingerprint="g-obs-2",
+                    stale_after_sec=1800,
+                    next_due_at=2200,
+                ),
+            ),
+            now=400,
+        )
+        assert supernode.inline_projected_count == 1
+        assert supernode.queued_dirty_count == 1
+        assert read_meta_state(writer).dirty_count == 1
+
+        # Drain first slice of 30 (covers app-000..029 at ts=410).
+        assert drain_dirty_capabilities(writer, batch_size=30, now=410) == 30
+        assert read_meta_state(writer).dirty_count == 1
+
+        # Mid-drain upstream mutation sets replay_required=1 WITHOUT resetting cursor to 0,
+        # so the next two slices finish covering tail packages app-030..069 first!
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="glibc",
+                    domain="rpm_spec",
+                    fact_state="ok",
+                    fact_json="{}",
+                    input_fingerprint="g-spec-3",
+                    stale_after_sec=3600,
+                    next_due_at=4000,
+                ),
+            ),
+            now=415,
+        )
+        assert drain_dirty_capabilities(writer, batch_size=30, now=420) == 30
+        assert drain_dirty_capabilities(writer, batch_size=30, now=425) == 10
+        # All 70 downstream packages (including tail app-069!) are already due at <= 425!
+        assert len(query_due_dependency_checks(writer, now=425, limit=100)) == 70
+        # Replay pass still pending (dirty_count == 1) to re-notify app-000..029 at >= 430.
+        assert read_meta_state(writer).dirty_count == 1
+
+        assert drain_dirty_capabilities(writer, batch_size=30, now=430) == 30
+        assert drain_dirty_capabilities(writer, batch_size=30, now=435) == 30
+        assert drain_dirty_capabilities(writer, batch_size=30, now=440) == 10
+        assert read_meta_state(writer).dirty_count == 0
+
+        rev_after_drain = read_meta_state(writer).revision
+        assert drain_dirty_capabilities(writer, batch_size=30, now=450) == 0
+        assert read_meta_state(writer).revision == rev_after_drain
+    finally:
+        writer.close()
+
+
+def test_validation_and_failed_batch_leave_zero_persistent_side_effects(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    with pytest.raises(StorageError, match="JSON object"):
+        ObservationWrite.fresh(
+            stream_id="creek",
+            name="openssl",
+            domain="security",
+            fact_state="clean",
+            fact_json="[1, 2, 3]",
+            input_fingerprint="fp",
+            stale_after_sec=60,
+            next_due_at=120,
+        )
+    with pytest.raises(StorageError, match="NaN"):
+        UpstreamEvidenceWrite.fresh(
+            domain="upstream_version",
+            subject_key="k",
+            input_fingerprint="fp",
+            evidence_json='{"score": NaN}',
+            stale_after_sec=60,
+            next_due_at=120,
+        )
+
+    writer = open_writer(tmp_path / "atomic.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+        empty_res = commit_package_batch(writer, now=115)
+        assert empty_res.inline_projected_count == 0
+        assert read_meta_state(writer).revision == 1
+
+        with pytest.raises(StorageError, match="unknown package"):
+            commit_package_batch(
+                writer,
+                sources=(PackageSourceWrite(stream_id="creek", name="valid-pkg"),),
+                observations=(
+                    ObservationWrite.fresh(
+                        stream_id="creek",
+                        name="missing-pkg",
+                        domain="security",
+                        fact_state="clean",
+                        fact_json="{}",
+                        input_fingerprint="fp",
+                        stale_after_sec=60,
+                        next_due_at=200,
+                    ),
+                ),
+                now=120,
+            )
+
+        assert read_meta_state(writer).revision == 1
+        assert writer.execute("SELECT COUNT(*) FROM packages").fetchone()[0] == 0
+        assert writer.execute("SELECT COUNT(*) FROM package_projection").fetchone()[0] == 0
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("fanout_limit", [64, 0])
+def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+    fanout_limit: int,
+) -> None:
+    writer = open_writer(tmp_path / f"mixed_{fanout_limit}.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="hub",
+                    spec_commit="v1",
+                    capabilities=(CapabilitySpec("x", "provides"),),
+                ),
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="b",
+                    spec_commit="v1",
+                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                ),
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="c",
+                    spec_commit="v1",
+                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                ),
+            ),
+            now=140,
+            fanout_limit=fanout_limit,
+        )
+        assert read_meta_state(writer).dirty_count == 0
+
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="b",
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-b",
+                    stale_after_sec=1800,
+                    next_due_at=999,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="c",
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-c",
+                    stale_after_sec=1800,
+                    next_due_at=999,
+                ),
+            ),
+            now=150,
+            fanout_limit=fanout_limit,
+        )
+
+        # Resubmitting hub with new spec_commit and identical capabilities keeps reverse_dep_count
+        # accurate while invalidating downstream requires observations.
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="hub",
+                    spec_commit="v2",
+                    capabilities=(CapabilitySpec("x", "provides"),),
+                ),
+            ),
+            now=160,
+            fanout_limit=fanout_limit,
+        )
+        if fanout_limit == 0:
+            drain_dirty_capabilities(writer, now=160)
+
+        hub_rev = writer.execute(
+            "SELECT reverse_dep_count FROM package_projection WHERE name = 'hub'"
+        ).fetchone()[0]
+        assert hub_rev == 2
+        due_after_resubmit = dict(
+            writer.execute(
+                """
+                SELECT p.name, o.next_due_at
+                FROM observations AS o
+                JOIN packages AS p ON p.pkg_id = o.pkg_id
+                WHERE o.domain = 'requires'
+                """
+            ).fetchall()
+        )
+        assert due_after_resubmit == {"b": 160, "c": 160}
+
+        # Reset b and c requires observations back to due=999, then submit a mixed batch where
+        # hub drops capability x AND consumer b updates an unrelated security observation.
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="b",
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-b2",
+                    stale_after_sec=1800,
+                    next_due_at=999,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="c",
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-c2",
+                    stale_after_sec=1800,
+                    next_due_at=999,
+                ),
+            ),
+            now=170,
+            fanout_limit=fanout_limit,
+        )
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="hub",
+                    spec_commit="v3",
+                    capabilities=(),
+                ),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="b",
+                    domain="security",
+                    fact_state="clean",
+                    fact_json="{}",
+                    input_fingerprint="sec-b",
+                    stale_after_sec=1800,
+                    next_due_at=999,
+                ),
+            ),
+            now=200,
+            fanout_limit=fanout_limit,
+        )
+        if fanout_limit == 0:
+            drain_dirty_capabilities(writer, now=200)
+
+        due_mixed = dict(
+            writer.execute(
+                """
+                SELECT p.name, o.next_due_at
+                FROM observations AS o
+                JOIN packages AS p ON p.pkg_id = o.pkg_id
+                WHERE o.domain = 'requires'
+                """
+            ).fetchall()
+        )
+        assert due_mixed == {"b": 200, "c": 200}
+        hub_rev_dropped = writer.execute(
+            "SELECT reverse_dep_count FROM package_projection WHERE name = 'hub'"
+        ).fetchone()[0]
+        assert hub_rev_dropped == 0
+
+        # Restoring capability x returns reverse_dep_count to 2; renaming x to an unused capability
+        # y resets reverse_dep_count back to 0 instead of retaining the cached non-zero count.
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="hub",
+                    spec_commit="v4",
+                    capabilities=(CapabilitySpec("x", "provides"),),
+                ),
+            ),
+            now=205,
+            fanout_limit=fanout_limit,
+        )
+        assert (
+            writer.execute(
+                "SELECT reverse_dep_count FROM package_projection WHERE name = 'hub'"
+            ).fetchone()[0]
+            == 2
+        )
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="hub",
+                    spec_commit="v5",
+                    capabilities=(CapabilitySpec("unused-y", "provides"),),
+                ),
+            ),
+            now=210,
+            fanout_limit=fanout_limit,
+        )
+        assert (
+            writer.execute(
+                "SELECT reverse_dep_count FROM package_projection WHERE name = 'hub'"
+            ).fetchone()[0]
+            == 0
+        )
+
+        # Consumer modifying its own requires declaration or deleting its last dependency edge
+        # immediately schedules its own requires re-evaluation.
+        for next_caps, ts in (((CapabilitySpec("missing", "requires_run"),), 220), ((), 240)):
+            commit_package_batch(
+                writer,
+                observations=(
+                    ObservationWrite.fresh(
+                        stream_id="creek",
+                        name="b",
+                        domain="requires",
+                        fact_state="satisfied",
+                        fact_json="{}",
+                        input_fingerprint=f"req-{ts}",
+                        stale_after_sec=1800,
+                        next_due_at=999,
+                    ),
+                ),
+                now=ts - 5,
+                fanout_limit=fanout_limit,
+            )
+            commit_package_batch(
+                writer,
+                sources=(
+                    PackageSourceWrite(
+                        stream_id="creek",
+                        name="b",
+                        spec_commit=f"self-{ts}",
+                        capabilities=next_caps,
+                    ),
+                ),
+                now=ts,
+                fanout_limit=fanout_limit,
+            )
+            b_due = writer.execute(
+                """
+                SELECT o.next_due_at
+                FROM observations AS o
+                JOIN packages AS p ON p.pkg_id = o.pkg_id
+                WHERE p.name = 'b' AND o.domain = 'requires'
+                """
+            ).fetchone()[0]
+            assert b_due == ts
+    finally:
+        writer.close()

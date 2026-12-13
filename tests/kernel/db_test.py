@@ -154,6 +154,27 @@ def test_schema_guards_reject_corrupt_unversioned_or_future_databases_without_si
     _assert_rejected_db_untouched(corrupt_meta_db, corrupt_bytes)
     assert list(backup_dir.iterdir()) == []
 
+    # Pre-release v1 database with old dirty_projections table is rejected at open time
+    # without mutating journal_mode or file bytes.
+    prerelease_db = tmp_path / "prerelease_v1.sqlite3"
+    seed_pre = open_writer(prerelease_db, now=50)
+    seed_pre.close()
+    raw_pre = sqlite3.connect(prerelease_db, autocommit=True)
+    raw_pre.execute("PRAGMA journal_mode = DELETE")
+    raw_pre.execute("DROP TABLE dirty_capabilities")
+    raw_pre.execute("CREATE TABLE dirty_projections (pkg_id INTEGER PRIMARY KEY)")
+    raw_pre.close()
+    pre_bytes = prerelease_db.read_bytes()
+    for fn in (
+        lambda: open_writer(prerelease_db),
+        lambda: open_reader(prerelease_db),
+        lambda: backup_database(prerelease_db, backup_dir / "pre.sqlite3"),
+    ):
+        with pytest.raises(StorageError, match="missing table 'dirty_capabilities'"):
+            fn()
+    _assert_rejected_db_untouched(prerelease_db, pre_bytes)
+    assert list(backup_dir.iterdir()) == []
+
 
 def test_write_tx_advances_revision_atomically_and_read_tx_holds_wal_snapshot(
     tmp_path: Path,
@@ -241,7 +262,10 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
             writer.execute(
                 "INSERT INTO packages (pkg_id, stream_id, name) VALUES (9, 'creek', 'zlib')"
             )
-            writer.execute("INSERT INTO dirty_projections (pkg_id, queued_at) VALUES (9, 220)")
+            writer.execute(
+                "INSERT INTO dirty_capabilities (stream_id, capability_name, target_id, queued_at) "
+                "VALUES ('creek', 'libz.so.1', 'all', 220)"
+            )
             writer.execute(
                 """
                 INSERT INTO package_projection (
@@ -269,7 +293,10 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
                 "INSERT INTO package_builds (pkg_id, stream_id, target_id, build_state) "
                 "VALUES (10, '2027', 'rva23', 'succeeded')"
             )
-            writer.execute("INSERT INTO dirty_projections (pkg_id, queued_at) VALUES (10, 220)")
+            writer.execute(
+                "INSERT INTO dirty_capabilities (stream_id, capability_name, target_id, queued_at) "
+                "VALUES ('2027', 'libcrypto.so.3', 'all', 220)"
+            )
             writer.execute(
                 """
                 INSERT INTO package_projection (
@@ -351,11 +378,15 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
         for table in ("observations", "package_builds", "package_fts"):
             remaining = writer.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             assert remaining == 0, f"expected {table} to be empty after cascade"
-        for table in ("packages", "dirty_projections", "package_projection"):
+        for table in ("packages", "package_projection"):
             surviving = [
                 int(r[0]) for r in writer.execute(f"SELECT pkg_id FROM {table}").fetchall()
             ]
             assert surviving == [9], f"expected only creek pkg_id=9 in {table}"
+        surviving_dirty = [
+            str(r[0]) for r in writer.execute("SELECT stream_id FROM dirty_capabilities").fetchall()
+        ]
+        assert surviving_dirty == ["creek"]
         after_prune = read_meta_state(writer)
         assert after_prune.dirty_count == 1
         assert after_prune.next_stale_at == 5000

@@ -15,19 +15,57 @@ from lookout.kernel.db import (
     open_writer,
     read_meta_state,
     read_tx,
+    reconcile_meta_watermarks,
     sync_catalog_streams,
     write_tx,
 )
+from lookout.kernel.dependency import (
+    DIRTY_DRAIN_BATCH_SIZE,
+    FANOUT_INLINE_LIMIT,
+    drain_dirty_capabilities,
+    query_due_dependency_checks,
+)
+from lookout.kernel.evidence import (
+    FTS_BEARING_DOMAINS,
+    ObservationWrite,
+    UpstreamEvidenceWrite,
+    commit_upstream_evidence,
+)
+from lookout.kernel.inventory import (
+    CapabilitySpec,
+    PackageBuildWrite,
+    PackageSourceWrite,
+)
+from lookout.kernel.projection import (
+    PROJECTION_DOMAIN_COLUMNS,
+    ProjectionCommitResult,
+    commit_package_batch,
+)
 
 __all__ = [
+    "CapabilitySpec",
+    "DIRTY_DRAIN_BATCH_SIZE",
+    "FANOUT_INLINE_LIMIT",
+    "FTS_BEARING_DOMAINS",
     "MetaState",
+    "ObservationWrite",
+    "PROJECTION_DOMAIN_COLUMNS",
+    "PackageBuildWrite",
+    "PackageSourceWrite",
+    "ProjectionCommitResult",
     "SCHEMA_VERSION",
     "StorageError",
+    "UpstreamEvidenceWrite",
     "backup_database",
+    "commit_package_batch",
+    "commit_upstream_evidence",
+    "drain_dirty_capabilities",
     "open_reader",
     "open_writer",
+    "query_due_dependency_checks",
     "read_meta_state",
     "read_tx",
+    "reconcile_meta_watermarks",
     "sync_catalog_streams",
     "write_tx",
 ]
