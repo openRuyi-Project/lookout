@@ -15,20 +15,18 @@ from pathlib import Path
 from typing import Any, cast
 
 from lookout.config import (
+    CatalogManager,
     ConfigError,
     SecretToken,
-    load_catalog_dir,
-    load_catalog_with_overlay,
 )
 
 HELP = "Inspect resolved catalog configuration"
+_USAGE_ERROR_EXIT_CODE = 2
 
 
 def _json_default(value: object) -> object:
     # Redact SecretToken first; only public catalog and runtime fields may reach fields().
-    if isinstance(value, SecretToken):
-        return str(value)
-    if isinstance(value, Path):
+    if isinstance(value, (SecretToken, Path)):
         return str(value)
     if is_dataclass(value) and not isinstance(value, type):
         return {field.name: getattr(value, field.name) for field in fields(value)}
@@ -40,24 +38,21 @@ def _json_default(value: object) -> object:
 def run(args: argparse.Namespace) -> int:
     """Load the requested catalog (and optional overlay) and print its JSON summary."""
     try:
-        if args.overlay is None:
-            catalog = load_catalog_dir(args.catalog_dir)
-            settings = None
-        else:
-            catalog, settings = load_catalog_with_overlay(args.catalog_dir, args.overlay)
+        manager = CatalogManager(args.catalog_dir, args.overlay)
     except ConfigError as err:
         # Match argparse exit code 2 for config errors and keep stdout clean for jq.
         print(f"error: {err}", file=sys.stderr)
-        return 2
+        return _USAGE_ERROR_EXIT_CODE
 
+    catalog = manager.current
     summary: dict[str, Any] = {
         "catalog_digest": catalog.catalog_digest,
         "package_policy_count": len(catalog.packages),
         "track_count": len(catalog.tracks),
         "streams": catalog.streams,
     }
-    if settings is not None:
-        summary["runtime"] = settings
+    if args.overlay is not None:
+        summary["runtime"] = manager.settings
     # Keep insertion order (no sort_keys) so targets preserve TOML column order.
     print(json.dumps(summary, indent=2, ensure_ascii=False, default=_json_default))
     return 0

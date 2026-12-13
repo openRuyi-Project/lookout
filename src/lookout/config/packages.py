@@ -15,15 +15,16 @@ from typing import Any
 from lookout.config._common import (
     ConfigError,
     ScalarValue,
-    canonical_digest,
+    entity_fingerprint,
     optional_field,
+    parse_tuple,
     reject_unknown_keys,
     require_scalar,
-    require_str_tuple,
     require_table,
     require_trimmed_str,
-    validate_catalog_key,
     validate_identifier,
+    validate_package_name,
+    validate_track_id,
 )
 
 _POLICY_KEYS = frozenset(
@@ -67,10 +68,9 @@ def _require_str(value: object, context: str) -> str:
 
 
 def _parse_monitors(
-    raw_value: object,
+    raw_monitors: Mapping[str, Any],
     context: str,
 ) -> dict[str, dict[str, ScalarValue]]:
-    raw_monitors = require_table(raw_value, context)
     parsed: dict[str, dict[str, ScalarValue]] = {}
     for monitor_name, raw_params in raw_monitors.items():
         monitor_ctx = f"{context}.{monitor_name}"
@@ -85,7 +85,11 @@ def _parse_monitors(
     return parsed
 
 
-def parse_package_policy(
+def _parse_watch(value: object, context: str) -> tuple[str, ...]:
+    return parse_tuple(value, context, validate_track_id)
+
+
+def _parse_package_policy(
     package_name: str,
     raw: Mapping[str, Any],
     context: str,
@@ -95,16 +99,19 @@ def parse_package_policy(
 
     comparable = optional_field(raw, "comparable", context, _require_bool, True)
     disabled = optional_field(raw, "disabled", context, _require_bool, False)
-    compare = optional_field(raw, "compare", context, require_trimmed_str, None)
-    watch = optional_field(raw, "watch", context, require_str_tuple, ())
+    compare = optional_field(raw, "compare", context, validate_track_id, None)
+    watch = optional_field(raw, "watch", context, _parse_watch, ())
     track_label = optional_field(raw, "track_label", context, require_trimmed_str, None)
-    monitors = optional_field(raw, "monitors", context, _parse_monitors, None) or {}
+    monitors: dict[str, dict[str, ScalarValue]] = {}
+    if "monitors" in raw:
+        monitors_ctx = f"{context}.monitors"
+        monitors = _parse_monitors(require_table(raw["monitors"], monitors_ctx), monitors_ctx)
     notes = optional_field(raw, "notes", context, _require_str, None)
 
     # Exclude human notes from the package fingerprint, then wrap both
     # monitor mapping layers in MappingProxyType after JSON digesting finishes.
 
-    fingerprint = canonical_digest(
+    fingerprint = entity_fingerprint(
         {
             "comparable": comparable,
             "compare": compare,
@@ -113,7 +120,7 @@ def parse_package_policy(
             "track_label": track_label,
             "watch": watch,
         }
-    )[:32]
+    )
 
     frozen_monitors = MappingProxyType(
         {name: MappingProxyType(params) for name, params in monitors.items()}
@@ -132,12 +139,15 @@ def parse_package_policy(
     )
 
 
-def parse_packages(raw_packages: Mapping[str, Any], source_path: Path) -> dict[str, PackagePolicy]:
+def parse_packages(
+    raw_packages: Mapping[str, Any],
+    source_path: Path | str,
+) -> dict[str, PackagePolicy]:
     """Parse all package policies from a decoded packages.toml mapping."""
     packages: dict[str, PackagePolicy] = {}
     for pkg_name, policy_val in raw_packages.items():
         context = f"{source_path}: packages.{pkg_name}"
         raw = require_table(policy_val, context)
-        validate_catalog_key(pkg_name, context)
-        packages[pkg_name] = parse_package_policy(pkg_name, raw, context)
+        validate_package_name(pkg_name, context)
+        packages[pkg_name] = _parse_package_policy(pkg_name, raw, context)
     return packages

@@ -299,8 +299,26 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
         pytest.param(
             "packages.toml",
             '"bad\\u007fkey" = { comparable = false }\n',
-            "invalid entry key",
-            id="control-char-entry-key",
+            "invalid package name",
+            id="control-char-package-name",
+        ),
+        pytest.param(
+            "packages.toml",
+            '"glibc@commits" = { comparable = false }\n',
+            "invalid package name",
+            id="at-sign-in-package-name",
+        ),
+        pytest.param(
+            "versions.toml",
+            '"@commits" = { source = "github", github = "a/b" }\n',
+            "invalid track ID",
+            id="empty-track-base-before-at",
+        ),
+        pytest.param(
+            "versions.toml",
+            '"glibc@@commits" = { source = "github", github = "a/b" }\n',
+            "invalid track ID",
+            id="double-at-in-track-id",
         ),
         pytest.param(
             "versions.toml",
@@ -331,6 +349,21 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
             'openssl = { watch = ["missing_watch"] }\n',
             "missing_watch",
             id="dangling-watch-track",
+        ),
+        pytest.param(
+            "packages.toml",
+            'openssl = { watch = ["glibc@@bad"] }\n',
+            "invalid track ID",
+            id="malformed-watch-track-id",
+        ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace(
+                'obs_project = "openruyi"',
+                'obs_project = "openruyi"\nspec_macro_packages = ["bad@macro"]',
+            ),
+            "invalid package name",
+            id="at-sign-in-spec-macro-package",
         ),
         pytest.param(
             "streams.toml",

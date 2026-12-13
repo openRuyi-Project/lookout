@@ -128,3 +128,41 @@ def test_config_dump_applies_overlay_and_redacts_secrets(
     payload = json.loads(captured.out)
     assert list(payload["streams"]) == ["creek"]
     assert payload["runtime"]["github_token"] == "***REDACTED***"
+
+
+def test_config_dump_overlay_honors_provisioned_hot_catalog_dir(
+    repo_catalog_dir: Path,
+    shipped_catalog: ResolvedCatalog,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    hot_dir = tmp_path / "hot_catalog"
+    hot_dir.mkdir()
+    for name in ("streams.toml", "packages.toml"):
+        (hot_dir / name).write_bytes((repo_catalog_dir / name).read_bytes())
+    (hot_dir / "versions.toml").write_text(
+        (repo_catalog_dir / "versions.toml").read_text(encoding="utf-8")
+        + 'extra_hot_pkg = { source = "pypi", pypi = "extra-hot-pkg" }\n',
+        encoding="utf-8",
+    )
+
+    overlay_path = tmp_path / "lookout.toml"
+    overlay_path.write_text(
+        f'[runtime]\nhot_catalog_dir = "{hot_dir}"\n',
+        encoding="utf-8",
+    )
+
+    exit_code = main(
+        [
+            "config-dump",
+            "--catalog-dir",
+            str(repo_catalog_dir),
+            "--overlay",
+            str(overlay_path),
+        ]
+    )
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    payload = json.loads(captured.out)
+    assert payload["track_count"] == len(shipped_catalog.tracks) + 1

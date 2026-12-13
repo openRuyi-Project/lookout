@@ -4,11 +4,9 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Security redaction, overlay merge, and Hypothesis isolation tests."""
+"""Raw-table overlay assembly, independent base validation, and Hypothesis isolation tests."""
 
-import os
-import traceback
-from dataclasses import is_dataclass
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,155 +14,88 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from lookout.config import (
-    ConfigError,
-    ResolvedCatalog,
-    RuntimeSettings,
-    SecretToken,
-    load_catalog_with_overlay,
-    merge_catalog_with_overlay,
-)
-from lookout.config.catalog import assemble_resolved_catalog
-from lookout.config.packages import parse_packages
-from lookout.config.streams import parse_streams
-from lookout.config.versions import parse_versions
-
-_FAKE_SECRET = "ghp_CANARY_SECRET_DO_NOT_LEAK_987654"
+from lookout.config import CatalogManager, ConfigError, ResolvedCatalog, RuntimeSettings
+from lookout.config.catalog import BaseCatalog, apply_overlay, decode_base_catalog
+from lookout.config.overlay import validate_overlay_sections
+from lookout.config.runtime import parse_runtime_section
 
 
-def _build_base_catalog(packages_raw: dict[str, dict[str, Any]]) -> ResolvedCatalog:
-    streams = parse_streams(
-        {
-            "creek": {
-                "display_name": "Creek",
-                "version_policy": "latest",
-                "git_repo_url": "https://example.invalid/openruyi.git",
-                "git_branch": "main",
-                "obs_api_url": "https://build.example.invalid/public",
-                "obs_project": "openruyi",
-                "targets": {
-                    "rva23": {
-                        "label": "RVA23",
-                        "repository": "riscv64",
-                        "architecture": "riscv64",
-                    }
-                },
-            },
-            "2027": {
-                "display_name": "2027 LTS",
-                "version_policy": "same_minor",
-                "git_repo_url": "https://example.invalid/openruyi.git",
-                "git_branch": "2027-lts",
-                "obs_api_url": "https://build.example.invalid/public",
-                "obs_project": "openruyi:2027",
-                "targets": {
-                    "x86_64": {
-                        "label": "x86_64",
-                        "repository": "x86_64",
-                        "architecture": "x86_64",
-                    }
-                },
+def _build_base_bundle(
+    packages_raw: Mapping[str, Mapping[str, Any]],
+    *,
+    extra_tracks: Mapping[str, Mapping[str, Any]] | None = None,
+) -> BaseCatalog:
+    raw_streams: dict[str, Any] = {
+        "creek": {
+            "display_name": "Creek",
+            "version_policy": "latest",
+            "git_repo_url": "https://example.invalid/openruyi.git",
+            "git_branch": "main",
+            "obs_api_url": "https://build.example.invalid/public",
+            "obs_project": "openruyi",
+            "targets": {
+                "rva23": {
+                    "label": "RVA23",
+                    "repository": "riscv64",
+                    "architecture": "riscv64",
+                }
             },
         },
-        Path("streams.toml"),
+        "2027": {
+            "display_name": "2027 LTS",
+            "version_policy": "same_minor",
+            "git_repo_url": "https://example.invalid/openruyi.git",
+            "git_branch": "2027-lts",
+            "obs_api_url": "https://build.example.invalid/public",
+            "obs_project": "openruyi:2027",
+            "targets": {
+                "x86_64": {
+                    "label": "x86_64",
+                    "repository": "x86_64",
+                    "architecture": "x86_64",
+                }
+            },
+        },
+    }
+    raw_tracks: dict[str, Any] = {
+        "openssl": {"source": "github", "github": "openssl/openssl", "prefix": "v"},
+    }
+    if extra_tracks is not None:
+        raw_tracks.update(extra_tracks)
+    return decode_base_catalog(raw_streams, raw_tracks, packages_raw)
+
+
+def _apply_host_overlay(
+    base: BaseCatalog,
+    overlay_raw: Mapping[str, Any],
+) -> tuple[ResolvedCatalog, RuntimeSettings]:
+    validate_overlay_sections(overlay_raw, "<overlay>")
+    runtime = parse_runtime_section(overlay_raw, "<overlay>")
+    catalog = apply_overlay(
+        base,
+        overlay_raw,
+        enabled_streams=runtime.enabled_streams,
+        source="<overlay>",
     )
-    tracks = parse_versions(
-        {"openssl": {"source": "github", "github": "openssl/openssl", "prefix": "v"}},
-        Path("versions.toml"),
-    )
-    packages = parse_packages(packages_raw, Path("packages.toml"))
-    return assemble_resolved_catalog(streams, packages, tracks)
+    return catalog, runtime
 
 
-def _assert_no_secret_leak(exc: BaseException, canary: str) -> None:
-    assert canary not in str(exc)
-    assert canary not in repr(exc)
-    assert canary not in "".join(traceback.format_exception(exc))
-    if exc.__cause__ is not None:
-        _assert_no_secret_leak(exc.__cause__, canary)
-    if exc.__context__ is not None:
-        _assert_no_secret_leak(exc.__context__, canary)
-
-
-def test_secret_token_redacts_representations_and_blocks_mutation() -> None:
-    token = SecretToken(f"  {_FAKE_SECRET}\n")
-
-    assert token.reveal() == _FAKE_SECRET
-    assert str(token) == "***REDACTED***"
-    assert repr(token) == "SecretToken('***REDACTED***')"
-    assert _FAKE_SECRET not in str(token)
-    assert _FAKE_SECRET not in repr(token)
-    assert not is_dataclass(token)
-    assert token == SecretToken(_FAKE_SECRET)
-    assert hash(token) == hash(SecretToken(_FAKE_SECRET))
-    assert SecretToken("示例密钥") == SecretToken("示例密钥")
-    assert SecretToken("示例密钥") != SecretToken("其他密钥")
-
-    with pytest.raises(AttributeError):
-        token._value = "tampered"  # type: ignore[misc]
-
-    with pytest.raises(ConfigError):
-        SecretToken("   \n")
-
-
-def test_secret_file_permissions_and_exception_chains_never_leak_secrets(
-    repo_catalog_dir: Path,
-    shipped_catalog: ResolvedCatalog,
-    tmp_path: Path,
-) -> None:
-    good_secret = tmp_path / "gh.token"
-    good_secret.write_text(f"{_FAKE_SECRET}\n", encoding="utf-8")
-    os.chmod(good_secret, 0o600)
-
-    overlay_file = tmp_path / "lookout.toml"
-    overlay_file.write_text(
-        f'[runtime]\ngithub_token_file = "{good_secret}"\n',
-        encoding="utf-8",
-    )
-    _, settings_ok = load_catalog_with_overlay(repo_catalog_dir, overlay_file)
-    assert settings_ok.github_token is not None
-    assert settings_ok.github_token.reveal() == _FAKE_SECRET
-    assert _FAKE_SECRET not in repr(settings_ok)
-
-    if os.name == "posix":
-        os.chmod(good_secret, 0o644)
-        # Passing a nonexistent base catalog dir also proves overlay validation fails fast
-        # before load_catalog_dir() is ever invoked.
-        with pytest.raises(ConfigError, match="0o644") as perm_exc:
-            load_catalog_with_overlay(tmp_path / "unopened_base_dir", overlay_file)
-        _assert_no_secret_leak(perm_exc.value, _FAKE_SECRET)
-
-    corrupt_secret = tmp_path / "corrupt.token"
-    corrupt_secret.write_bytes(_FAKE_SECRET.encode("utf-8") + b"\xff")
-    os.chmod(corrupt_secret, 0o600)
-    with pytest.raises(ConfigError, match="not valid UTF-8") as utf8_exc:
-        merge_catalog_with_overlay(
-            shipped_catalog,
-            {"runtime": {"github_token_file": str(corrupt_secret)}},
-        )
-    assert utf8_exc.value.__cause__ is None
-    assert utf8_exc.value.__context__ is None
-    _assert_no_secret_leak(utf8_exc.value, _FAKE_SECRET)
-
-    with pytest.raises(ConfigError, match="github_token_file") as inline_exc:
-        merge_catalog_with_overlay(
-            shipped_catalog,
-            {"runtime": {"github_token": _FAKE_SECRET}},
-        )
-    _assert_no_secret_leak(inline_exc.value, _FAKE_SECRET)
-
-
-def test_overlay_merges_partial_streams_and_policies_without_mutating_base() -> None:
-    base = _build_base_catalog(
+def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomically() -> None:
+    base = _build_base_bundle(
         {
             "openssl": {
                 "comparable": True,
                 "track_label": "3.x",
-                "monitors": {"security": {"vendor": "openssl", "product": "openssl"}},
-            }
-        }
+                "monitors": {
+                    "security": {"vendor": "openssl", "product": "openssl"},
+                    "eol": {"product": "openssl", "cycle_parts": 2},
+                },
+            },
+            "glibc": {"comparable": True},
+        },
+        extra_tracks={"glibc": {"source": "anitya_stable", "anitya_id": 5401}},
     )
-    merged, runtime = merge_catalog_with_overlay(
+    merged, runtime = _apply_host_overlay(
         base,
         {
             "runtime": {
@@ -182,14 +113,27 @@ def test_overlay_merges_partial_streams_and_policies_without_mutating_base() -> 
             "packages": {
                 "openssl": {
                     "comparable": False,
-                    "monitors": {"security": {"product": "quictls"}},
-                }
+                    "monitors": {
+                        "security": {
+                            "ecosystem": "GIT",
+                            "name": "https://mirror.example.invalid/openssl",
+                        }
+                    },
+                },
+                "glibc": {
+                    "monitors": {"eol": {"product": "glibc"}},
+                },
             },
         },
     )
 
-    assert set(base.streams) == {"creek", "2027"}
-    assert base.packages["openssl"].comparable is True
+    assert set(base.catalog.streams) == {"creek", "2027"}
+    assert base.catalog.packages["openssl"].comparable is True
+    assert dict(base.raw_packages["openssl"]["monitors"]["security"]) == {
+        "vendor": "openssl",
+        "product": "openssl",
+    }
+    assert "monitors" not in base.raw_packages["glibc"]
 
     assert runtime.listen_port == 9090
     assert list(merged.streams) == ["creek"]
@@ -201,15 +145,41 @@ def test_overlay_merges_partial_streams_and_policies_without_mutating_base() -> 
     assert merged_openssl.comparable is False
     assert merged_openssl.track_label == "3.x"
     assert dict(merged_openssl.monitors["security"]) == {
-        "vendor": "openssl",
-        "product": "quictls",
+        "ecosystem": "GIT",
+        "name": "https://mirror.example.invalid/openssl",
     }
+    assert dict(merged_openssl.monitors["eol"]) == {
+        "product": "openssl",
+        "cycle_parts": 2,
+    }
+    assert dict(merged.packages["glibc"].monitors["eol"]) == {"product": "glibc"}
+    assert merged.tracks is base.catalog.tracks
     with pytest.raises(TypeError):
-        merged_openssl.monitors["security"]["vendor"] = "tampered"  # type: ignore[index]
+        merged_openssl.monitors["security"]["name"] = "tampered"  # type: ignore[index]
+
+    # Overriding one field inside a monitor replaces that monitor table rather than
+    # synthesizing a hybrid identity with inherited fields from the base catalog.
+    vendor_only, _ = _apply_host_overlay(
+        base,
+        {"packages": {"openssl": {"monitors": {"security": {"vendor": "new"}}}}},
+    )
+    assert dict(vendor_only.packages["openssl"].monitors["security"]) == {"vendor": "new"}
+    assert dict(vendor_only.packages["openssl"].monitors["eol"]) == {
+        "product": "openssl",
+        "cycle_parts": 2,
+    }
+
+    packages_only, _ = _apply_host_overlay(base, {"packages": {"glibc": {"comparable": False}}})
+    assert packages_only.streams is base.catalog.streams
+    assert packages_only.tracks is base.catalog.tracks
+
+    streams_only, _ = _apply_host_overlay(base, {"runtime": {"enabled_streams": ["creek"]}})
+    assert streams_only.packages is base.catalog.packages
+    assert streams_only.tracks is base.catalog.tracks
 
 
 def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
-    streams = parse_streams(
+    base = decode_base_catalog(
         {
             "creek": {
                 "display_name": "Creek",
@@ -229,16 +199,10 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
                 },
             }
         },
-        Path("streams.toml"),
-    )
-    tracks = parse_versions(
         {
             "openssl": {"source": "github", "github": "openssl/openssl"},
             "openssl_watch": {"source": "github", "github": "openssl/openssl"},
         },
-        Path("versions.toml"),
-    )
-    packages = parse_packages(
         {
             "openssl": {
                 "comparable": False,
@@ -250,32 +214,50 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
                 "notes": "operator remark",
             }
         },
-        Path("packages.toml"),
     )
-    base = assemble_resolved_catalog(streams, packages, tracks)
-    merged, settings_absent = merge_catalog_with_overlay(
+    merged, settings_absent = _apply_host_overlay(
         base,
         {"streams": {"creek": {}}, "packages": {"openssl": {}}},
     )
-    _, settings_empty = merge_catalog_with_overlay(base, {"runtime": {}})
+    runtime_only_cat, settings_empty = _apply_host_overlay(base, {"runtime": {}})
+    empty_sections_cat, _ = _apply_host_overlay(base, {"streams": {}, "packages": {}})
 
+    assert runtime_only_cat is base.catalog
+    assert empty_sections_cat is base.catalog
     assert settings_absent == settings_empty == RuntimeSettings()
-    assert merged.streams["creek"] == base.streams["creek"]
-    assert merged.packages["openssl"] == base.packages["openssl"]
-    assert merged.catalog_digest == base.catalog_digest
+    assert merged.streams["creek"] == base.catalog.streams["creek"]
+    assert merged.packages["openssl"] == base.catalog.packages["openssl"]
+    assert merged.catalog_digest == base.catalog.catalog_digest
+
+
+def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    (base_dir / "streams.toml").write_text(
+        '[creek]\ndisplay_name = "Creek"\nversion_policy = "broken"\n'
+        'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "main"\n'
+        'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi"\n'
+        '[creek.targets.rva23]\nlabel = "RVA23"\nrepository = "riscv64"\n'
+        'architecture = "riscv64"\n',
+        encoding="utf-8",
+    )
+    (base_dir / "versions.toml").write_text("", encoding="utf-8")
+    (base_dir / "packages.toml").write_text("openssl = { comparable = 123 }\n", encoding="utf-8")
+
+    overlay_path = tmp_path / "lookout.toml"
+    overlay_path.write_text(
+        '[streams.creek]\nversion_policy = "latest"\n\n[packages.openssl]\ncomparable = true\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        CatalogManager(base_dir, overlay_path)
+    assert str(base_dir / "streams.toml") in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
     ("overlay_raw", "match"),
     [
         pytest.param({"bogus": {}}, "unknown configuration keys", id="unknown-top-section"),
-        pytest.param({"runtime": {"listen_port": True}}, "integer port", id="bool-as-port"),
-        pytest.param({"runtime": {"listen_port": 70000}}, "1..65535", id="port-out-of-range"),
-        pytest.param(
-            {"runtime": {"enabled_streams": []}},
-            "at least one stream",
-            id="empty-enabled-streams",
-        ),
         pytest.param(
             {"runtime": {"enabled_streams": ["missing"]}},
             "unknown enabled stream",
@@ -287,14 +269,9 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
             id="overlay-dangling-track",
         ),
         pytest.param(
-            {"runtime": {"db_path": "/tmp/bad\x00db"}},
-            "null characters",
-            id="null-byte-in-db-path",
-        ),
-        pytest.param(
-            {"runtime": {"github_token_file": "/tmp/bad\x00token"}},
-            "null characters",
-            id="null-byte-in-secret-path",
+            {"streams": {"creek": "not-a-table"}},
+            "expected a TOML table",
+            id="non-table-stream-patch",
         ),
         pytest.param(
             {"streams": {"creek": {"unknown_stream_key": "x"}}},
@@ -302,16 +279,46 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
             id="unknown-stream-override-key",
         ),
         pytest.param(
+            {
+                "runtime": {"enabled_streams": ["creek"]},
+                "streams": {"2027": {"version_policy": "broken"}},
+            },
+            "expected version policy",
+            id="disabled-stream-still-validated",
+        ),
+        pytest.param(
+            {
+                "streams": {
+                    "creek": {
+                        "targets": {
+                            "rva20": {
+                                "label": "Duplicate Coord",
+                                "repository": "riscv64",
+                                "architecture": "riscv64",
+                            }
+                        }
+                    }
+                }
+            },
+            "duplicate OBS coordinate",
+            id="overlay-duplicate-obs-coordinate",
+        ),
+        pytest.param(
             {"packages": {"openssl": {"unknown_policy_key": "x"}}},
             "unknown configuration keys",
             id="unknown-package-override-key",
         ),
+        pytest.param(
+            {"packages": {"glibc@commits": {"comparable": False}}},
+            "invalid package name",
+            id="at-sign-in-overlay-package-name",
+        ),
     ],
 )
 def test_invalid_overlays_are_rejected(overlay_raw: dict[str, Any], match: str) -> None:
-    base = _build_base_catalog({"openssl": {"comparable": True}})
+    base = _build_base_bundle({"openssl": {"comparable": True}})
     with pytest.raises(ConfigError, match=match):
-        merge_catalog_with_overlay(base, overlay_raw)
+        _apply_host_overlay(base, overlay_raw)
 
 
 _PKG_ID_STRATEGY = st.from_regex(r"^[a-z][a-z0-9_-]{1,12}$", fullmatch=True)
@@ -335,24 +342,24 @@ def test_single_package_overlay_never_perturbs_sibling_packages(
     new_notes: str,
     flip_comparable: bool,
 ) -> None:
-    base = _build_base_catalog(base_policies)
+    base = _build_base_bundle(base_policies)
     target_pkg = next(iter(base_policies))
-    base_target = base.packages[target_pkg]
+    base_target = base.catalog.packages[target_pkg]
 
     next_comparable = (not base_target.comparable) if flip_comparable else base_target.comparable
-    merged, _ = merge_catalog_with_overlay(
+    merged, _ = _apply_host_overlay(
         base,
         {"packages": {target_pkg: {"comparable": next_comparable, "notes": new_notes}}},
     )
 
-    for pkg_name, base_policy in base.packages.items():
+    for pkg_name, base_policy in base.catalog.packages.items():
         if pkg_name != target_pkg:
             assert merged.packages[pkg_name] == base_policy
             assert merged.packages[pkg_name].fingerprint == base_policy.fingerprint
 
     if flip_comparable:
         assert merged.packages[target_pkg].fingerprint != base_target.fingerprint
-        assert merged.catalog_digest != base.catalog_digest
+        assert merged.catalog_digest != base.catalog.catalog_digest
     else:
         assert merged.packages[target_pkg].fingerprint == base_target.fingerprint
-        assert merged.catalog_digest == base.catalog_digest
+        assert merged.catalog_digest == base.catalog.catalog_digest

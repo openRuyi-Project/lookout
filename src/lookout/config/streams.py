@@ -10,21 +10,25 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, TypeIs
 
 from lookout.config._common import (
     ConfigError,
-    canonical_digest,
+    entity_fingerprint,
     optional_field,
+    parse_tuple,
     reject_unknown_keys,
-    require_str_tuple,
     require_table,
     require_trimmed_str,
     required_field,
     validate_identifier,
+    validate_package_name,
 )
 
 type VersionPolicy = Literal["latest", "same_minor"]
+
+_VERSION_POLICIES: tuple[VersionPolicy, ...] = ("latest", "same_minor")
+_EXPECTED_VERSION_POLICIES = " or ".join(repr(policy) for policy in _VERSION_POLICIES)
 
 _STREAM_KEYS = frozenset(
     {
@@ -69,12 +73,16 @@ class StreamConfig:
     fingerprint: str
 
 
+def _is_version_policy(value: object) -> TypeIs[VersionPolicy]:
+    return value in _VERSION_POLICIES
+
+
 def _parse_version_policy(value: object, context: str) -> VersionPolicy:
-    if value == "latest":
-        return "latest"
-    if value == "same_minor":
-        return "same_minor"
-    raise ConfigError(f"{context}: expected 'latest' or 'same_minor', got {value!r}")
+    if not _is_version_policy(value):
+        raise ConfigError(
+            f"{context}: expected version policy {_EXPECTED_VERSION_POLICIES}, got {value!r}"
+        )
+    return value
 
 
 def _parse_target(target_id: str, raw: Mapping[str, Any], context: str) -> BuildTarget:
@@ -110,7 +118,11 @@ def _parse_targets(raw_value: object, context: str) -> dict[str, BuildTarget]:
     return targets
 
 
-def parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> StreamConfig:
+def _parse_package_tuple(value: object, context: str) -> tuple[str, ...]:
+    return parse_tuple(value, context, validate_package_name)
+
+
+def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> StreamConfig:
     """Validate and construct one immutable StreamConfig from a decoded TOML table."""
     reject_unknown_keys(raw, _STREAM_KEYS, context)
 
@@ -122,12 +134,14 @@ def parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Stream
     obs_web_url = optional_field(raw, "obs_web_url", context, require_trimmed_str, None)
     obs_project = required_field(raw, "obs_project", context, require_trimmed_str)
     targets = required_field(raw, "targets", context, _parse_targets)
-    spec_macro_packages = optional_field(raw, "spec_macro_packages", context, require_str_tuple, ())
+    spec_macro_packages = optional_field(
+        raw, "spec_macro_packages", context, _parse_package_tuple, ()
+    )
 
     # Hash targets as an ordered list so reordering UI target columns changes
     # the stream fingerprint, while field order inside each target remains irrelevant.
 
-    fingerprint = canonical_digest(
+    fingerprint = entity_fingerprint(
         {
             "display_name": display_name,
             "git_branch": git_branch,
@@ -139,7 +153,7 @@ def parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Stream
             "targets": [asdict(target) for target in targets.values()],
             "version_policy": version_policy,
         }
-    )[:32]
+    )
     return StreamConfig(
         stream_id=stream_id,
         display_name=display_name,
@@ -155,12 +169,15 @@ def parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Stream
     )
 
 
-def parse_streams(raw_streams: Mapping[str, Any], source_path: Path) -> dict[str, StreamConfig]:
+def parse_streams(
+    raw_streams: Mapping[str, Any],
+    source_path: Path | str,
+) -> dict[str, StreamConfig]:
     """Parse all stream definitions from a decoded streams.toml mapping."""
     streams: dict[str, StreamConfig] = {}
     for stream_id, stream_val in raw_streams.items():
         context = f"{source_path}: streams.{stream_id}"
         raw = require_table(stream_val, context)
         validate_identifier(stream_id, context)
-        streams[stream_id] = parse_stream(stream_id, raw, context)
+        streams[stream_id] = _parse_stream(stream_id, raw, context)
     return streams

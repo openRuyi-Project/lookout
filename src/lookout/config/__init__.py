@@ -4,28 +4,25 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Immutable configuration models, TOML catalog loader, and host overlay merger.
+"""Immutable configuration models, TOML catalog loader, and hot-reload manager.
 
 Validation, fingerprint consistency, and read-only MappingProxyType views are
-established by load_catalog_dir(), load_catalog_with_overlay(),
-merge_catalog_with_overlay(), and the parse_*() entrypoints. Direct dataclass
-construction is a low-level assembly path where the caller owns input invariants.
+established by CatalogManager, load_catalog_dir(), and the parse_*()
+entrypoints. Direct dataclass construction is a low-level assembly path where
+the caller owns input invariants.
 """
 
 from lookout.config._common import ConfigError, ScalarValue, canonical_digest
 from lookout.config.catalog import ResolvedCatalog, load_catalog_dir
-from lookout.config.overlay import (
-    RuntimeSettings,
-    SecretToken,
-    load_catalog_with_overlay,
-    merge_catalog_with_overlay,
-)
+from lookout.config.manager import CatalogManager, atomic_write_bytes
 from lookout.config.packages import PackagePolicy
+from lookout.config.runtime import RuntimeSettings, SecretToken
 from lookout.config.streams import BuildTarget, StreamConfig, VersionPolicy
 from lookout.config.versions import VersionTrack
 
 __all__ = [
     "BuildTarget",
+    "CatalogManager",
     "ConfigError",
     "PackagePolicy",
     "ResolvedCatalog",
@@ -35,8 +32,7 @@ __all__ = [
     "StreamConfig",
     "VersionPolicy",
     "VersionTrack",
+    "atomic_write_bytes",
     "canonical_digest",
     "load_catalog_dir",
-    "load_catalog_with_overlay",
-    "merge_catalog_with_overlay",
 ]

@@ -19,6 +19,9 @@ type ScalarValue = str | int | bool
 _IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
+_FINGERPRINT_HEX_LEN = 32
+
+
 class ConfigError(ValueError):
     """Raised when a catalog file has invalid syntax, unknown keys, or broken references."""
 
@@ -35,7 +38,13 @@ def canonical_digest(payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _is_table(value: object) -> TypeIs[Mapping[str, Any]]:
+def entity_fingerprint(payload: Any) -> str:
+    """Return the canonical 32-character short fingerprint for a single catalog entity."""
+    return canonical_digest(payload)[:_FINGERPRINT_HEX_LEN]
+
+
+def is_table(value: object) -> TypeIs[Mapping[str, Any]]:
+    """Return whether value is a mapping representing a decoded TOML table."""
     return isinstance(value, Mapping)
 
 
@@ -45,7 +54,7 @@ def _is_list(value: object) -> TypeIs[list[Any]]:
 
 def require_table(value: object, context: str) -> Mapping[str, Any]:
     """Assert that value is a TOML table and narrow its static type."""
-    if not _is_table(value):
+    if not is_table(value):
         raise ConfigError(f"{context}: expected a TOML table")
     return value
 
@@ -77,11 +86,25 @@ def validate_identifier(value: object, context: str) -> str:
     return value
 
 
-def validate_catalog_key(name: str, context: str) -> None:
-    """Validate a top-level package name or track ID."""
-    # RPM package names allow uppercase and '+', and track IDs allow '@'.
-    if not name or name.strip() != name or not name.isprintable():
-        raise ConfigError(f"{context}: invalid entry key {name!r}")
+def _is_clean_token(token: str) -> bool:
+    return bool(token) and token.strip() == token and token.isprintable() and "@" not in token
+
+
+def validate_package_name(value: object, context: str) -> str:
+    """Validate an RPM source package name (printable, trimmed, and free of '@')."""
+    if not isinstance(value, str) or not _is_clean_token(value):
+        raise ConfigError(f"{context}: invalid package name {value!r}")
+    return value
+
+
+def validate_track_id(value: object, context: str) -> str:
+    """Validate a default package track ID or '<package>@<channel>' auxiliary track ID."""
+    if not isinstance(value, str):
+        raise ConfigError(f"{context}: invalid track ID {value!r}")
+    base, sep, channel = value.partition("@")
+    if not _is_clean_token(base) or (sep and not _is_clean_token(channel)):
+        raise ConfigError(f"{context}: invalid track ID {value!r}")
+    return value
 
 
 def require_trimmed_str(value: object, context: str) -> str:
@@ -99,10 +122,14 @@ def require_scalar(value: object, context: str) -> ScalarValue:
     return value
 
 
-def require_str_tuple(value: object, context: str) -> tuple[str, ...]:
-    """Require a TOML array of non-empty trimmed strings and return an immutable tuple."""
+def parse_tuple[T](
+    value: object,
+    context: str,
+    item_validator: Callable[[object, str], T],
+) -> tuple[T, ...]:
+    """Validate a TOML array element-by-element and return an immutable tuple."""
     items = require_list(value, context)
-    return tuple(require_trimmed_str(item, f"{context}[{idx}]") for idx, item in enumerate(items))
+    return tuple(item_validator(item, f"{context}[{idx}]") for idx, item in enumerate(items))
 
 
 def required_field[T](
