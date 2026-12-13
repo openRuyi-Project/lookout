@@ -10,16 +10,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from lookout.config._common import (
     ConfigError,
-    ScalarValue,
+    ConfigValue,
     entity_fingerprint,
+    freeze_config_table,
+    is_table,
     optional_field,
     parse_tuple,
     reject_unknown_keys,
-    require_scalar,
     require_table,
     require_trimmed_str,
     validate_identifier,
@@ -29,8 +30,6 @@ from lookout.config._common import (
 
 _POLICY_KEYS = frozenset(
     {
-        "comparable",
-        "disabled",
         "compare",
         "watch",
         "track_label",
@@ -42,23 +41,16 @@ _POLICY_KEYS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class PackagePolicy:
-    """Human-curated comparison policy and monitor bindings for one source package."""
+    """Effective version observation targets and monitor bindings for one source package."""
 
     package_name: str
-    comparable: bool
-    disabled: bool
-    compare: str | None
+    comparison_track: str | None
     watch: tuple[str, ...]
     track_label: str | None
-    monitors: Mapping[str, Mapping[str, ScalarValue]]
+    monitors: Mapping[str, Mapping[str, ConfigValue]]
+    disabled_monitors: frozenset[str]
     notes: str | None
     fingerprint: str
-
-
-def _require_bool(value: object, context: str) -> bool:
-    if not isinstance(value, bool):
-        raise ConfigError(f"{context}: expected a boolean")
-    return value
 
 
 def _require_str(value: object, context: str) -> str:
@@ -67,22 +59,32 @@ def _require_str(value: object, context: str) -> str:
     return value
 
 
+def _parse_compare_target(value: object, context: str) -> str | Literal[False]:
+    if value is False:
+        return False
+    if isinstance(value, bool):
+        raise ConfigError(f"{context}: expected a track ID string or false")
+    return validate_track_id(value, context)
+
+
 def _parse_monitors(
     raw_monitors: Mapping[str, Any],
     context: str,
-) -> dict[str, dict[str, ScalarValue]]:
-    parsed: dict[str, dict[str, ScalarValue]] = {}
-    for monitor_name, raw_params in raw_monitors.items():
+) -> tuple[Mapping[str, Mapping[str, ConfigValue]], frozenset[str]]:
+    # Split '<monitor> = false' from non-empty tables at the config boundary so
+    # downstream consumers never have to branch on bool | empty dict | Mapping.
+    active: dict[str, Mapping[str, ConfigValue]] = {}
+    disabled: set[str] = set()
+    for monitor_name, raw_cfg in raw_monitors.items():
         monitor_ctx = f"{context}.{monitor_name}"
         validate_identifier(monitor_name, monitor_ctx)
-        params_table = require_table(raw_params, monitor_ctx)
-        params: dict[str, ScalarValue] = {}
-        for param_key, param_val in params_table.items():
-            param_ctx = f"{monitor_ctx}.{param_key}"
-            validate_identifier(param_key, param_ctx)
-            params[param_key] = require_scalar(param_val, param_ctx)
-        parsed[monitor_name] = params
-    return parsed
+        if raw_cfg is False:
+            disabled.add(monitor_name)
+        elif is_table(raw_cfg) and raw_cfg:
+            active[monitor_name] = freeze_config_table(raw_cfg, monitor_ctx)
+        else:
+            raise ConfigError(f"{monitor_ctx}: expected a non-empty TOML table or false")
+    return MappingProxyType(active), frozenset(disabled)
 
 
 def _parse_watch(value: object, context: str) -> tuple[str, ...]:
@@ -94,46 +96,39 @@ def _parse_package_policy(
     raw: Mapping[str, Any],
     context: str,
 ) -> PackagePolicy:
-    """Validate and construct one immutable PackagePolicy from a decoded TOML table."""
     reject_unknown_keys(raw, _POLICY_KEYS, context)
 
-    comparable = optional_field(raw, "comparable", context, _require_bool, True)
-    disabled = optional_field(raw, "disabled", context, _require_bool, False)
-    compare = optional_field(raw, "compare", context, validate_track_id, None)
+    compare = optional_field(raw, "compare", context, _parse_compare_target, package_name)
+    comparison_track = None if compare is False else compare
     watch = optional_field(raw, "watch", context, _parse_watch, ())
     track_label = optional_field(raw, "track_label", context, require_trimmed_str, None)
-    monitors: dict[str, dict[str, ScalarValue]] = {}
+    monitors: Mapping[str, Mapping[str, ConfigValue]] = MappingProxyType({})
+    disabled_monitors: frozenset[str] = frozenset()
     if "monitors" in raw:
         monitors_ctx = f"{context}.monitors"
-        monitors = _parse_monitors(require_table(raw["monitors"], monitors_ctx), monitors_ctx)
+        monitors, disabled_monitors = _parse_monitors(
+            require_table(raw["monitors"], monitors_ctx), monitors_ctx
+        )
     notes = optional_field(raw, "notes", context, _require_str, None)
 
-    # Exclude human notes from the package fingerprint, then wrap both
-    # monitor mapping layers in MappingProxyType after JSON digesting finishes.
-
+    # Human notes are excluded from the fingerprint so commentary edits do not reschedule checks.
     fingerprint = entity_fingerprint(
         {
-            "comparable": comparable,
-            "compare": compare,
-            "disabled": disabled,
+            "comparison_track": comparison_track,
+            "disabled_monitors": sorted(disabled_monitors),
             "monitors": monitors,
             "track_label": track_label,
             "watch": watch,
         }
     )
 
-    frozen_monitors = MappingProxyType(
-        {name: MappingProxyType(params) for name, params in monitors.items()}
-    )
-
     return PackagePolicy(
         package_name=package_name,
-        comparable=comparable,
-        disabled=disabled,
-        compare=compare,
+        comparison_track=comparison_track,
         watch=watch,
         track_label=track_label,
-        monitors=frozen_monitors,
+        monitors=monitors,
+        disabled_monitors=disabled_monitors,
         notes=notes,
         fingerprint=fingerprint,
     )
@@ -142,7 +137,7 @@ def _parse_package_policy(
 def parse_packages(
     raw_packages: Mapping[str, Any],
     source_path: Path | str,
-) -> dict[str, PackagePolicy]:
+) -> Mapping[str, PackagePolicy]:
     """Parse all package policies from a decoded packages.toml mapping."""
     packages: dict[str, PackagePolicy] = {}
     for pkg_name, policy_val in raw_packages.items():
@@ -150,4 +145,4 @@ def parse_packages(
         raw = require_table(policy_val, context)
         validate_package_name(pkg_name, context)
         packages[pkg_name] = _parse_package_policy(pkg_name, raw, context)
-    return packages
+    return MappingProxyType(packages)

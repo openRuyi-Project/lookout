@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Upstream version track model and nvchecker-compatible versions.toml parsing."""
+"""Upstream version track model, __config__ options, and versions.toml parsing."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -34,18 +34,24 @@ class VersionTrack:
     fingerprint: str
 
 
-def _parse_track(track_id: str, raw: Mapping[str, Any], context: str) -> VersionTrack:
-    source = required_field(raw, "source", context, require_trimmed_str)
+def _parse_scalar_options(
+    raw: Mapping[str, Any],
+    context: str,
+    *,
+    skip_key: str | None = None,
+) -> dict[str, ScalarValue]:
     options: dict[str, ScalarValue] = {}
     for key, val in raw.items():
-        if key != "source":
+        if key != skip_key:
             opt_ctx = f"{context}.{key}"
             validate_identifier(key, opt_ctx)
             options[key] = require_scalar(val, opt_ctx)
+    return options
 
-    # Hash the flat nvchecker track table so migration and audit tools match,
-    # and wrap the fresh options dict in MappingProxyType before returning.
 
+def _parse_track(track_id: str, raw: Mapping[str, Any], context: str) -> VersionTrack:
+    source = required_field(raw, "source", context, require_trimmed_str)
+    options = _parse_scalar_options(raw, context, skip_key="source")
     return VersionTrack(
         track_id=track_id,
         source=source,
@@ -54,16 +60,46 @@ def _parse_track(track_id: str, raw: Mapping[str, Any], context: str) -> Version
     )
 
 
+def _apply_version_entries(
+    raw_entries: Mapping[str, Any],
+    tracks: dict[str, VersionTrack],
+    options: dict[str, ScalarValue],
+    source_path: Path | str,
+    *,
+    allow_removal: bool,
+) -> None:
+    for key, val in raw_entries.items():
+        if key == "__config__":
+            cfg_ctx = f"{source_path}: __config__"
+            options.update(_parse_scalar_options(require_table(val, cfg_ctx), cfg_ctx))
+            continue
+        context = f"{source_path}: tracks.{key}"
+        validate_track_id(key, context)
+        if allow_removal and val is False:
+            tracks.pop(key, None)
+        else:
+            tracks[key] = _parse_track(key, require_table(val, context), context)
+
+
 def parse_versions(
     raw_versions: Mapping[str, Any],
     source_path: Path | str,
-) -> dict[str, VersionTrack]:
-    """Parse all version tracks from a decoded versions.toml mapping, skipping __config__."""
+) -> tuple[Mapping[str, VersionTrack], Mapping[str, ScalarValue]]:
+    """Parse all version tracks and reserved __config__ options from versions.toml."""
     tracks: dict[str, VersionTrack] = {}
-    for track_id, track_val in raw_versions.items():
-        raw = require_table(track_val, f"{source_path}: {track_id}")
-        if track_id != "__config__":
-            context = f"{source_path}: tracks.{track_id}"
-            validate_track_id(track_id, context)
-            tracks[track_id] = _parse_track(track_id, raw, context)
-    return tracks
+    options: dict[str, ScalarValue] = {}
+    _apply_version_entries(raw_versions, tracks, options, source_path, allow_removal=False)
+    return MappingProxyType(tracks), MappingProxyType(options)
+
+
+def apply_version_overrides(
+    base_tracks: Mapping[str, VersionTrack],
+    base_options: Mapping[str, ScalarValue],
+    patch_versions: Mapping[str, Any],
+    source_path: Path | str,
+) -> tuple[Mapping[str, VersionTrack], Mapping[str, ScalarValue]]:
+    """Apply host [versions] track replacements, exclusions (false), and __config__ patches."""
+    tracks = dict(base_tracks)
+    options = dict(base_options)
+    _apply_version_entries(patch_versions, tracks, options, source_path, allow_removal=True)
+    return MappingProxyType(tracks), MappingProxyType(options)

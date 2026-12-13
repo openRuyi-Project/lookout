@@ -4,26 +4,31 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Shared configuration error type, digest helper, and scalar validation guards."""
+"""Shared configuration error type, digest helper, and TOML validation guards."""
 
 import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
-from typing import Any, TypeIs
+from types import MappingProxyType
+from typing import Any, TypeIs, cast
 
 type ScalarValue = str | int | bool
+type ConfigValue = ScalarValue | tuple[ConfigValue, ...] | Mapping[str, ConfigValue]
 
 # Lookout IDs: 1-64 lowercase ASCII letters, digits, dots, underscores, or hyphens;
 # the first character must be a letter or digit.
 _IDENTIFIER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
-_FINGERPRINT_HEX_LEN = 32
-
-
 class ConfigError(ValueError):
     """Raised when a catalog file has invalid syntax, unknown keys, or broken references."""
+
+
+def _digest_default(value: object) -> object:
+    if isinstance(value, Mapping):
+        return dict(cast(Mapping[str, Any], value))
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def canonical_digest(payload: Any) -> str:
@@ -34,13 +39,14 @@ def canonical_digest(payload: Any) -> str:
         ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
+        default=_digest_default,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
 def entity_fingerprint(payload: Any) -> str:
     """Return the canonical 32-character short fingerprint for a single catalog entity."""
-    return canonical_digest(payload)[:_FINGERPRINT_HEX_LEN]
+    return canonical_digest(payload)[:32]
 
 
 def is_table(value: object) -> TypeIs[Mapping[str, Any]]:
@@ -56,13 +62,6 @@ def require_table(value: object, context: str) -> Mapping[str, Any]:
     """Assert that value is a TOML table and narrow its static type."""
     if not is_table(value):
         raise ConfigError(f"{context}: expected a TOML table")
-    return value
-
-
-def require_list(value: object, context: str) -> list[Any]:
-    """Assert that value is a TOML array and narrow its static type."""
-    if not _is_list(value):
-        raise ConfigError(f"{context}: expected a list")
     return value
 
 
@@ -122,14 +121,37 @@ def require_scalar(value: object, context: str) -> ScalarValue:
     return value
 
 
+def freeze_config_table(raw: Mapping[str, Any], context: str) -> Mapping[str, ConfigValue]:
+    """Validate a JSON-compatible TOML table recursively and freeze nested containers."""
+    frozen: dict[str, ConfigValue] = {}
+    for key, item in raw.items():
+        item_ctx = f"{context}.{key}"
+        validate_identifier(key, item_ctx)
+        frozen[key] = _freeze_config_value(item, item_ctx)
+    return MappingProxyType(frozen)
+
+
+def _freeze_config_value(value: object, context: str) -> ConfigValue:
+    if isinstance(value, (str, int, bool)):
+        return value
+    if _is_list(value):
+        return tuple(
+            _freeze_config_value(item, f"{context}[{idx}]") for idx, item in enumerate(value)
+        )
+    if is_table(value):
+        return freeze_config_table(value, context)
+    raise ConfigError(f"{context}: expected a string, integer, boolean, list, or table")
+
+
 def parse_tuple[T](
     value: object,
     context: str,
     item_validator: Callable[[object, str], T],
 ) -> tuple[T, ...]:
     """Validate a TOML array element-by-element and return an immutable tuple."""
-    items = require_list(value, context)
-    return tuple(item_validator(item, f"{context}[{idx}]") for idx, item in enumerate(items))
+    if not _is_list(value):
+        raise ConfigError(f"{context}: expected a TOML array")
+    return tuple(item_validator(item, f"{context}[{idx}]") for idx, item in enumerate(value))
 
 
 def required_field[T](

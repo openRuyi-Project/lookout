@@ -58,6 +58,7 @@ def _build_base_bundle(
         },
     }
     raw_tracks: dict[str, Any] = {
+        "__config__": {"max_concurrency": 16, "http_timeout": 300},
         "openssl": {"source": "github", "github": "openssl/openssl", "prefix": "v"},
     }
     if extra_tracks is not None:
@@ -83,17 +84,20 @@ def _apply_host_overlay(
 def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomically() -> None:
     base = _build_base_bundle(
         {
+            "avahi": {"compare": False},
             "openssl": {
-                "comparable": True,
                 "track_label": "3.x",
                 "monitors": {
                     "security": {"vendor": "openssl", "product": "openssl"},
                     "eol": {"product": "openssl", "cycle_parts": 2},
                 },
             },
-            "glibc": {"comparable": True},
+            "glibc": {},
         },
-        extra_tracks={"glibc": {"source": "anitya_stable", "anitya_id": 5401}},
+        extra_tracks={
+            "avahi": {"source": "github", "github": "avahi/avahi", "prefix": "v"},
+            "glibc": {"source": "anitya_stable", "anitya_id": 5401},
+        },
     )
     merged, runtime = _apply_host_overlay(
         base,
@@ -111,8 +115,9 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
                 }
             },
             "packages": {
+                "avahi": {"compare": "avahi"},
                 "openssl": {
-                    "comparable": False,
+                    "compare": False,
                     "monitors": {
                         "security": {
                             "ecosystem": "GIT",
@@ -128,7 +133,8 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
     )
 
     assert set(base.catalog.streams) == {"creek", "2027"}
-    assert base.catalog.packages["openssl"].comparable is True
+    assert base.catalog.packages["avahi"].comparison_track is None
+    assert base.catalog.packages["openssl"].comparison_track == "openssl"
     assert dict(base.raw_packages["openssl"]["monitors"]["security"]) == {
         "vendor": "openssl",
         "product": "openssl",
@@ -140,9 +146,10 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
     assert merged.streams["creek"].git_repo_url == "https://mirror.example.invalid/openruyi.git"
     assert merged.streams["creek"].targets["rva23"].label == "RVA23 Mirror"
     assert merged.streams["creek"].targets["rva23"].repository == "riscv64"
+    assert merged.packages["avahi"].comparison_track == "avahi"
 
     merged_openssl = merged.packages["openssl"]
-    assert merged_openssl.comparable is False
+    assert merged_openssl.comparison_track is None
     assert merged_openssl.track_label == "3.x"
     assert dict(merged_openssl.monitors["security"]) == {
         "ecosystem": "GIT",
@@ -161,21 +168,52 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
     # synthesizing a hybrid identity with inherited fields from the base catalog.
     vendor_only, _ = _apply_host_overlay(
         base,
-        {"packages": {"openssl": {"monitors": {"security": {"vendor": "new"}}}}},
+        {
+            "packages": {
+                "openssl": {"monitors": {"security": {"vendor": "new"}, "eol": False}},
+            },
+            "versions": {
+                "__config__": {"http_timeout": 600},
+                "glibc": False,
+                "openssl": {"source": "github", "github": "quictls/openssl", "prefix": "q-"},
+            },
+        },
     )
     assert dict(vendor_only.packages["openssl"].monitors["security"]) == {"vendor": "new"}
-    assert dict(vendor_only.packages["openssl"].monitors["eol"]) == {
-        "product": "openssl",
-        "cycle_parts": 2,
-    }
+    assert "eol" not in vendor_only.packages["openssl"].monitors
+    assert vendor_only.packages["openssl"].disabled_monitors == frozenset({"eol"})
+    assert dict(vendor_only.track_options) == {"max_concurrency": 16, "http_timeout": 600}
+    assert "glibc" not in vendor_only.tracks
+    assert vendor_only.tracks["openssl"].options["github"] == "quictls/openssl"
 
-    packages_only, _ = _apply_host_overlay(base, {"packages": {"glibc": {"comparable": False}}})
+    packages_only, _ = _apply_host_overlay(base, {"packages": {"glibc": {"compare": False}}})
     assert packages_only.streams is base.catalog.streams
     assert packages_only.tracks is base.catalog.tracks
 
     streams_only, _ = _apply_host_overlay(base, {"runtime": {"enabled_streams": ["creek"]}})
     assert streams_only.packages is base.catalog.packages
     assert streams_only.tracks is base.catalog.tracks
+
+
+def test_explicit_track_removal_allows_inherited_package_binding_to_go_untracked() -> None:
+    base = _build_base_bundle(
+        {
+            "openssl": {"compare": "openssl", "watch": ["openssl@fips"]},
+        },
+        extra_tracks={
+            "openssl@fips": {"source": "github", "github": "openssl/openssl", "prefix": "fips-"}
+        },
+    )
+    removed_cat, _ = _apply_host_overlay(
+        base,
+        {
+            "packages": {"openssl": {"notes": "temporarily pausing upstream track"}},
+            "versions": {"openssl": False},
+        },
+    )
+    assert "openssl" not in removed_cat.tracks
+    assert removed_cat.packages["openssl"].comparison_track == "openssl"
+    assert removed_cat.packages["openssl"].watch == ("openssl@fips",)
 
 
 def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
@@ -200,17 +238,19 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
             }
         },
         {
+            "__config__": {"max_concurrency": 16},
             "openssl": {"source": "github", "github": "openssl/openssl"},
             "openssl_watch": {"source": "github", "github": "openssl/openssl"},
         },
         {
             "openssl": {
-                "comparable": False,
-                "disabled": True,
-                "compare": "openssl",
+                "compare": False,
                 "watch": ["openssl_watch"],
                 "track_label": "3.x-lts",
-                "monitors": {"security": {"vendor": "openssl", "strict": True}},
+                "monitors": {
+                    "security": {"vendor": "openssl", "strict": True},
+                    "eol": False,
+                },
                 "notes": "operator remark",
             }
         },
@@ -220,7 +260,9 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
         {"streams": {"creek": {}}, "packages": {"openssl": {}}},
     )
     runtime_only_cat, settings_empty = _apply_host_overlay(base, {"runtime": {}})
-    empty_sections_cat, _ = _apply_host_overlay(base, {"streams": {}, "packages": {}})
+    empty_sections_cat, _ = _apply_host_overlay(
+        base, {"streams": {}, "packages": {}, "versions": {}}
+    )
 
     assert runtime_only_cat is base.catalog
     assert empty_sections_cat is base.catalog
@@ -242,11 +284,11 @@ def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (base_dir / "versions.toml").write_text("", encoding="utf-8")
-    (base_dir / "packages.toml").write_text("openssl = { comparable = 123 }\n", encoding="utf-8")
+    (base_dir / "packages.toml").write_text("openssl = { compare = 123 }\n", encoding="utf-8")
 
     overlay_path = tmp_path / "lookout.toml"
     overlay_path.write_text(
-        '[streams.creek]\nversion_policy = "latest"\n\n[packages.openssl]\ncomparable = true\n',
+        '[streams.creek]\nversion_policy = "latest"\n\n[packages.openssl]\ncompare = false\n',
         encoding="utf-8",
     )
     with pytest.raises(ConfigError) as exc_info:
@@ -309,47 +351,71 @@ def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
             id="unknown-package-override-key",
         ),
         pytest.param(
-            {"packages": {"glibc@commits": {"comparable": False}}},
+            {"packages": {"glibc@commits": {"compare": False}}},
             "invalid package name",
             id="at-sign-in-overlay-package-name",
+        ),
+        pytest.param(
+            {
+                "packages": {"openssl": {"compare": "openssl"}},
+                "versions": {"openssl": False},
+            },
+            "unknown track 'openssl'",
+            id="newly-declared-compare-cannot-target-removed-track",
+        ),
+        pytest.param(
+            {
+                "packages": {"openssl": {"compare": "opennssl"}},
+                "versions": {"opennssl": False},
+            },
+            "unknown track 'opennssl'",
+            id="removing-nonexistent-typo-cannot-launder-bad-compare",
         ),
     ],
 )
 def test_invalid_overlays_are_rejected(overlay_raw: dict[str, Any], match: str) -> None:
-    base = _build_base_bundle({"openssl": {"comparable": True}})
+    base = _build_base_bundle({"openssl": {}})
     with pytest.raises(ConfigError, match=match):
         _apply_host_overlay(base, overlay_raw)
 
 
 _PKG_ID_STRATEGY = st.from_regex(r"^[a-z][a-z0-9_-]{1,12}$", fullmatch=True)
-_POLICY_STRATEGY = st.fixed_dictionaries(
-    {
-        "comparable": st.booleans(),
-        "disabled": st.booleans(),
-        "notes": st.text(alphabet="abcdef012345 ", max_size=20),
-    }
-)
 
 
 @settings(max_examples=50)
 @given(
-    base_policies=st.dictionaries(_PKG_ID_STRATEGY, _POLICY_STRATEGY, min_size=2, max_size=8),
+    pkg_names=st.lists(_PKG_ID_STRATEGY, min_size=2, max_size=8, unique=True),
+    disabled_flags=st.lists(st.booleans(), min_size=8, max_size=8),
+    notes_list=st.lists(st.text(alphabet="abcdef012345 ", max_size=20), min_size=8, max_size=8),
     new_notes=st.text(alphabet="xyz987 ", max_size=20),
-    flip_comparable=st.booleans(),
+    flip_compare=st.booleans(),
 )
 def test_single_package_overlay_never_perturbs_sibling_packages(
-    base_policies: dict[str, dict[str, Any]],
+    pkg_names: list[str],
+    disabled_flags: list[bool],
+    notes_list: list[str],
     new_notes: str,
-    flip_comparable: bool,
+    flip_compare: bool,
 ) -> None:
-    base = _build_base_bundle(base_policies)
-    target_pkg = next(iter(base_policies))
+    base_policies: dict[str, dict[str, Any]] = {}
+    extra_tracks: dict[str, dict[str, Any]] = {}
+    for idx, pkg in enumerate(pkg_names):
+        extra_tracks[pkg] = {"source": "pypi", "pypi": pkg}
+        entry: dict[str, Any] = {"notes": notes_list[idx]}
+        if disabled_flags[idx]:
+            entry["compare"] = False
+        base_policies[pkg] = entry
+
+    base = _build_base_bundle(base_policies, extra_tracks=extra_tracks)
+    target_pkg = pkg_names[0]
     base_target = base.catalog.packages[target_pkg]
 
-    next_comparable = (not base_target.comparable) if flip_comparable else base_target.comparable
+    was_comparing = base_target.comparison_track is not None
+    should_compare = (not was_comparing) if flip_compare else was_comparing
+    next_compare: str | bool = target_pkg if should_compare else False
     merged, _ = _apply_host_overlay(
         base,
-        {"packages": {target_pkg: {"comparable": next_comparable, "notes": new_notes}}},
+        {"packages": {target_pkg: {"compare": next_compare, "notes": new_notes}}},
     )
 
     for pkg_name, base_policy in base.catalog.packages.items():
@@ -357,7 +423,7 @@ def test_single_package_overlay_never_perturbs_sibling_packages(
             assert merged.packages[pkg_name] == base_policy
             assert merged.packages[pkg_name].fingerprint == base_policy.fingerprint
 
-    if flip_comparable:
+    if flip_compare:
         assert merged.packages[target_pkg].fingerprint != base_target.fingerprint
         assert merged.catalog_digest != base.catalog.catalog_digest
     else:

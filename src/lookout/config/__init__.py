@@ -12,7 +12,7 @@ entrypoints. Direct dataclass construction is a low-level assembly path where
 the caller owns input invariants.
 """
 
-from lookout.config._common import ConfigError, ScalarValue, canonical_digest
+from lookout.config._common import ConfigError, ConfigValue, ScalarValue, canonical_digest
 from lookout.config.catalog import ResolvedCatalog, load_catalog_dir
 from lookout.config.manager import CatalogManager, atomic_write_bytes
 from lookout.config.packages import PackagePolicy
@@ -24,6 +24,7 @@ __all__ = [
     "BuildTarget",
     "CatalogManager",
     "ConfigError",
+    "ConfigValue",
     "PackagePolicy",
     "ResolvedCatalog",
     "RuntimeSettings",

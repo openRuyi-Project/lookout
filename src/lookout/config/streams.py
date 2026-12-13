@@ -10,7 +10,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, TypeIs
+from typing import Any, Literal
+from urllib.parse import SplitResult, urlsplit
 
 from lookout.config._common import (
     ConfigError,
@@ -26,9 +27,6 @@ from lookout.config._common import (
 )
 
 type VersionPolicy = Literal["latest", "same_minor"]
-
-_VERSION_POLICIES: tuple[VersionPolicy, ...] = ("latest", "same_minor")
-_EXPECTED_VERSION_POLICIES = " or ".join(repr(policy) for policy in _VERSION_POLICIES)
 
 _STREAM_KEYS = frozenset(
     {
@@ -73,16 +71,49 @@ class StreamConfig:
     fingerprint: str
 
 
-def _is_version_policy(value: object) -> TypeIs[VersionPolicy]:
-    return value in _VERSION_POLICIES
-
-
 def _parse_version_policy(value: object, context: str) -> VersionPolicy:
-    if not _is_version_policy(value):
+    if isinstance(value, str) and value in ("latest", "same_minor"):
+        return value
+    raise ConfigError(f"{context}: expected version policy 'latest' or 'same_minor', got {value!r}")
+
+
+def _split_url_safely(raw: str, context: str) -> SplitResult:
+    # Read .port eagerly because urlsplit validates port digits lazily, and drop the
+    # underlying ValueError chain so malformed URLs carrying credentials never leak text.
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        raise ConfigError(f"{context}: invalid URL")
+    if parsed.username or parsed.password:
+        raise ConfigError(f"{context}: URL must not embed credentials")
+    return parsed
+
+
+def _parse_git_ref_or_repo(value: object, context: str) -> str:
+    # Leading '-' turns a branch or repo string into a git CLI option flag.
+    raw = require_trimmed_str(value, context)
+    if raw.startswith("-") or not raw.isprintable():
+        raise ConfigError(f"{context}: value must be printable and must not start with '-'")
+    _split_url_safely(raw, context)
+    return raw
+
+
+def _parse_obs_base_url(value: object, context: str) -> str:
+    raw = require_trimmed_str(value, context)
+    parsed = _split_url_safely(raw, context)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.query
+        or parsed.fragment
+    ):
         raise ConfigError(
-            f"{context}: expected version policy {_EXPECTED_VERSION_POLICIES}, got {value!r}"
+            f"{context}: expected an HTTP(S) base URL without credentials, query, or fragment"
         )
-    return value
+    return raw
 
 
 def _parse_target(target_id: str, raw: Mapping[str, Any], context: str) -> BuildTarget:
@@ -123,15 +154,14 @@ def _parse_package_tuple(value: object, context: str) -> tuple[str, ...]:
 
 
 def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> StreamConfig:
-    """Validate and construct one immutable StreamConfig from a decoded TOML table."""
     reject_unknown_keys(raw, _STREAM_KEYS, context)
 
     display_name = required_field(raw, "display_name", context, require_trimmed_str)
     version_policy = required_field(raw, "version_policy", context, _parse_version_policy)
-    git_repo_url = required_field(raw, "git_repo_url", context, require_trimmed_str)
-    git_branch = required_field(raw, "git_branch", context, require_trimmed_str)
-    obs_api_url = required_field(raw, "obs_api_url", context, require_trimmed_str)
-    obs_web_url = optional_field(raw, "obs_web_url", context, require_trimmed_str, None)
+    git_repo_url = required_field(raw, "git_repo_url", context, _parse_git_ref_or_repo)
+    git_branch = required_field(raw, "git_branch", context, _parse_git_ref_or_repo)
+    obs_api_url = required_field(raw, "obs_api_url", context, _parse_obs_base_url)
+    obs_web_url = optional_field(raw, "obs_web_url", context, _parse_obs_base_url, None)
     obs_project = required_field(raw, "obs_project", context, require_trimmed_str)
     targets = required_field(raw, "targets", context, _parse_targets)
     spec_macro_packages = optional_field(
@@ -140,7 +170,6 @@ def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Strea
 
     # Hash targets as an ordered list so reordering UI target columns changes
     # the stream fingerprint, while field order inside each target remains irrelevant.
-
     fingerprint = entity_fingerprint(
         {
             "display_name": display_name,
@@ -172,7 +201,7 @@ def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Strea
 def parse_streams(
     raw_streams: Mapping[str, Any],
     source_path: Path | str,
-) -> dict[str, StreamConfig]:
+) -> Mapping[str, StreamConfig]:
     """Parse all stream definitions from a decoded streams.toml mapping."""
     streams: dict[str, StreamConfig] = {}
     for stream_id, stream_val in raw_streams.items():
@@ -180,4 +209,4 @@ def parse_streams(
         raw = require_table(stream_val, context)
         validate_identifier(stream_id, context)
         streams[stream_id] = _parse_stream(stream_id, raw, context)
-    return streams
+    return MappingProxyType(streams)

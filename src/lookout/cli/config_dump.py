@@ -21,7 +21,6 @@ from lookout.config import (
 )
 
 HELP = "Inspect resolved catalog configuration"
-_USAGE_ERROR_EXIT_CODE = 2
 
 
 def _json_default(value: object) -> object:
@@ -42,7 +41,7 @@ def run(args: argparse.Namespace) -> int:
     except ConfigError as err:
         # Match argparse exit code 2 for config errors and keep stdout clean for jq.
         print(f"error: {err}", file=sys.stderr)
-        return _USAGE_ERROR_EXIT_CODE
+        return 2
 
     catalog = manager.current
     summary: dict[str, Any] = {

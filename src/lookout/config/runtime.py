@@ -27,8 +27,6 @@ from lookout.config._common import (
 _FORBIDDEN_INLINE_SECRET_KEYS = frozenset({"github_token", "nvd_api_key"})
 _ALLOWED_SECRET_MODES = frozenset({stat.S_IRUSR, stat.S_IRUSR | stat.S_IWUSR})
 _EXPECTED_SECRET_MODES = " or ".join(f"{mode:#05o}" for mode in sorted(_ALLOWED_SECRET_MODES))
-_MIN_PORT = 1
-_MAX_PORT = 65535
 _RUNTIME_KEYS = frozenset(
     {
         "db_path",
@@ -142,14 +140,8 @@ def _load_secret_file(raw_value: object, context: str) -> SecretToken:
 
 
 def _parse_port(value: object, context: str) -> int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not (_MIN_PORT <= value <= _MAX_PORT)
-    ):
-        raise ConfigError(
-            f"{context}: expected an integer port in {_MIN_PORT}..{_MAX_PORT}, got {value!r}"
-        )
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 65535):
+        raise ConfigError(f"{context}: expected an integer port in 1..65535, got {value!r}")
     return value
 
 
@@ -160,8 +152,13 @@ def _parse_enabled_streams(value: object, context: str) -> tuple[str, ...]:
     return streams
 
 
-def parse_runtime_settings(raw: Mapping[str, Any], context: str) -> RuntimeSettings:
-    """Validate and construct RuntimeSettings from a decoded [runtime] table."""
+def parse_runtime_section(overlay_raw: Mapping[str, Any], source_ctx: str) -> RuntimeSettings:
+    """Parse the optional [runtime] table from a decoded host overlay mapping."""
+    if "runtime" not in overlay_raw:
+        return DEFAULT_RUNTIME
+    context = f"{source_ctx}.runtime"
+    raw = require_table(overlay_raw["runtime"], context)
+
     inline_secrets = sorted(raw.keys() & _FORBIDDEN_INLINE_SECRET_KEYS)
     if inline_secrets:
         bad_key = inline_secrets[0]
@@ -197,11 +194,3 @@ def parse_runtime_settings(raw: Mapping[str, Any], context: str) -> RuntimeSetti
             raw, "nvd_api_key_file", context, _load_secret_file, DEFAULT_RUNTIME.nvd_api_key
         ),
     )
-
-
-def parse_runtime_section(overlay_raw: Mapping[str, Any], source_ctx: str) -> RuntimeSettings:
-    """Parse the optional [runtime] table from a decoded host overlay mapping."""
-    if "runtime" not in overlay_raw:
-        return DEFAULT_RUNTIME
-    runtime_ctx = f"{source_ctx}.runtime"
-    return parse_runtime_settings(require_table(overlay_raw["runtime"], runtime_ctx), runtime_ctx)

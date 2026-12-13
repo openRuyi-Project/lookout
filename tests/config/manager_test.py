@@ -38,8 +38,7 @@ _VERSIONS_V1 = (
 )
 
 _PACKAGES_V1 = (
-    'glibc = { compare = "glibc@commits", watch = ["glibc"] }\n'
-    'openssl = { comparable = true, notes = "v1 note" }\n'
+    'glibc = { compare = "glibc@commits", watch = ["glibc"] }\nopenssl = { notes = "v1 note" }\n'
 )
 
 
@@ -124,9 +123,7 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
 
     # Dropping glibc's compare binding leaves glibc@commits unreferenced; editing an
     # unreferenced '@'-qualified auxiliary track updates the digest without inventing a package.
-    packages_unlinked = (
-        'glibc = { watch = ["glibc"] }\nopenssl = { comparable = true, notes = "v1 note" }\n'
-    )
+    packages_unlinked = 'glibc = { watch = ["glibc"] }\nopenssl = { notes = "v1 note" }\n'
     atomic_write_bytes(hot_dir / "packages.toml", packages_unlinked.encode("utf-8"))
     assert manager.reload_if_changed() == (True, {"glibc"})
 
@@ -145,17 +142,22 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
         overlay_path,
         (
             f'[runtime]\nhot_catalog_dir = "{hot_dir}"\ngithub_token_file = "{token_file}"\n\n'
-            "[packages.openssl]\ncomparable = false\ndisabled = true\n"
+            '[packages.openssl]\ncompare = false\nwatch = ["glibc@commits"]\n'
         ).encode(),
     )
     assert manager.reload_if_changed() == (True, {"openssl"})
-    assert manager.current.packages["openssl"].comparable is False
-    assert manager.current.packages["openssl"].disabled is True
+    assert manager.current.packages["openssl"].comparison_track is None
+    assert manager.current.packages["openssl"].watch == ("glibc@commits",)
 
-    # Editing a track in versions.toml for a disabled package must not wake that package.
-    versions_v6 = versions_v5.replace('prefix = "openssl-"', 'prefix = "openssl-disabled-"')
+    # Editing the primary track when comparison is disabled does not wake comparison,
+    # whereas editing its explicit watch track still wakes {"openssl"}.
+    versions_v6 = versions_v5.replace('prefix = "openssl-"', 'prefix = "openssl-exempt-"')
     atomic_write_bytes(hot_dir / "versions.toml", versions_v6.encode("utf-8"))
     assert manager.reload_if_changed() == (True, set())
+
+    versions_v7 = versions_v6.replace('branch = "release/2.42"', 'branch = "release/2.43"')
+    atomic_write_bytes(hot_dir / "versions.toml", versions_v7.encode("utf-8"))
+    assert manager.reload_if_changed() == (True, {"openssl"})
 
     # Rotating the 0600 secret file refreshes settings even when lookout.toml bytes do not change.
     catalog_before_rotation = manager.current
@@ -165,19 +167,43 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
     assert manager.settings.github_token is not None
     assert manager.settings.github_token.reveal() == canary_v2
 
-    # Corrupting hot_catalog_dir logs a warning and retains the last known-good hot snapshot
-    # (never reverting back to builtin_dir's prefix = "v").
-    good_catalog = manager.current
-    good_settings = manager.settings
+    # Corrupting hot_catalog_dir logs a warning and falls back to builtin_dir (prefix = "v"),
+    # while preserving active host overlay settings and policies.
+    caplog.clear()
     atomic_write_bytes(hot_dir / "versions.toml", b"[[bad\n")
     with caplog.at_level(logging.WARNING):
-        assert manager.reload_if_changed() == (False, set())
-    assert manager.current is good_catalog
-    assert manager.current.tracks["openssl"].options["prefix"] == "openssl-disabled-"
-    assert manager.settings is good_settings
+        changed, affected = manager.reload_if_changed()
+    assert changed is True
+    assert {"glibc", "msgspec", "openssl"} <= affected
+    assert "falling back to built-in catalog" in caplog.text
+    assert manager.current.tracks["openssl"].options["prefix"] == "v"
+    assert manager.current.packages["openssl"].comparison_track is None
+    assert manager.settings.github_token.reveal() == canary_v2
 
-    # Repair versions.toml, then weaken secret permissions: reload must reject without leaking.
-    atomic_write_bytes(hot_dir / "versions.toml", versions_v6.encode("utf-8"))
+    # Malformed IPv6 URL with embedded secret in hot streams.toml also falls back without leaking.
+    url_canary = "ghp_URL_CANARY_SECRET_999"
+    caplog.clear()
+    atomic_write_bytes(hot_dir / "versions.toml", versions_v7.encode("utf-8"))
+    atomic_write_bytes(
+        hot_dir / "streams.toml",
+        _STREAMS_TOML.replace(
+            "https://build.example.invalid/public",
+            f"https://user:{url_canary}@[",
+        ).encode("utf-8"),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert manager.reload_if_changed() == (False, set())
+    assert "falling back to built-in catalog" in caplog.text
+    assert url_canary not in caplog.text
+    atomic_write_bytes(hot_dir / "streams.toml", _STREAMS_TOML.encode("utf-8"))
+
+    # Repairing hot_catalog_dir switches back to hot rules; weakening secret permissions
+    # (a host runtime fault, not a hot catalog fault) still retains last known-good snapshot.
+    atomic_write_bytes(hot_dir / "versions.toml", versions_v7.encode("utf-8"))
+    changed_back, _ = manager.reload_if_changed()
+    assert changed_back is True
+    assert manager.current.tracks["openssl"].options["prefix"] == "openssl-exempt-"
+    good_settings = manager.settings
     if os.name == "posix":
         caplog.clear()
         os.chmod(token_file, 0o644)
@@ -187,7 +213,10 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
         assert manager.settings is good_settings
 
 
-def test_catalog_manager_fails_fast_on_broken_startup_or_partial_hot_dir(tmp_path: Path) -> None:
+def test_catalog_manager_fails_fast_on_broken_builtin_or_overlay_while_partial_hot_falls_back(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     corrupt_builtin = tmp_path / "corrupt_builtin"
     corrupt_builtin.mkdir()
     atomic_write_bytes(corrupt_builtin / "streams.toml", b"[[broken")
@@ -202,12 +231,19 @@ def test_catalog_manager_fails_fast_on_broken_startup_or_partial_hot_dir(tmp_pat
         overlay_path,
         f'[runtime]\nhot_catalog_dir = "{partial_hot}"\n'.encode(),
     )
+    with caplog.at_level(logging.WARNING):
+        manager = CatalogManager(valid_builtin, overlay_path)
+    assert "falling back to built-in catalog" in caplog.text
+    assert manager.current.tracks["openssl"].options["prefix"] == "v"
+
+    bad_overlay = tmp_path / "bad_overlay.toml"
+    atomic_write_bytes(bad_overlay, b"[runtime]\nlisten_port = 99999\n")
     with pytest.raises(ConfigError):
-        CatalogManager(valid_builtin, overlay_path)
+        CatalogManager(valid_builtin, bad_overlay)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics required")
-def test_hot_dir_symlink_errors_retain_snapshot_while_removal_falls_back(
+def test_hot_dir_symlink_errors_fall_back_to_builtin_and_traverse_only_loads(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -224,26 +260,41 @@ def test_hot_dir_symlink_errors_retain_snapshot_while_removal_falls_back(
 
     manager = CatalogManager(builtin_dir, overlay_path)
     assert manager.current.tracks["openssl"].options["prefix"] == "hot-"
-    good_hot_snapshot = manager.current
 
-    # Replace hot_catalog_dir with a self-referential symlink loop (ELOOP): must retain hot-.
+    # Replace hot_catalog_dir with a self-referential symlink loop (ELOOP): warns and uses builtin.
+    caplog.clear()
     hot_link.unlink()
     hot_link.symlink_to(hot_link)
     with caplog.at_level(logging.WARNING):
-        assert manager.reload_if_changed() == (False, set())
-    assert manager.current is good_hot_snapshot
-    assert manager.current.tracks["openssl"].options["prefix"] == "hot-"
+        assert manager.reload_if_changed() == (True, {"openssl"})
+    assert "falling back to built-in catalog" in caplog.text
+    assert manager.current.tracks["openssl"].options["prefix"] == "v"
 
-    # Replace with a dangling symlink: still an error, must retain hot-.
+    # A traverse-only (0o111) hot directory without read/list permission still loads known files.
+    hot_link.unlink()
+    os.chmod(hot_real, 0o111)
+    try:
+        hot_link.symlink_to(hot_real)
+        assert manager.reload_if_changed() == (True, {"openssl"})
+        assert manager.current.tracks["openssl"].options["prefix"] == "hot-"
+    finally:
+        os.chmod(hot_real, 0o700)
+
+    # Replace with a dangling symlink: warns and falls back to builtin_dir.
+    caplog.clear()
     hot_link.unlink()
     hot_link.symlink_to(tmp_path / "nonexistent_release")
     with caplog.at_level(logging.WARNING):
-        assert manager.reload_if_changed() == (False, set())
-    assert manager.current is good_hot_snapshot
+        assert manager.reload_if_changed() == (True, {"openssl"})
+    assert "falling back to built-in catalog" in caplog.text
+    assert manager.current.tracks["openssl"].options["prefix"] == "v"
 
-    # Removing hot_catalog_dir altogether legitimately falls back to builtin_dir.
+    # Removing hot_catalog_dir altogether silently stays on builtin_dir without warnings.
+    caplog.clear()
     hot_link.unlink()
-    assert manager.reload_if_changed() == (True, {"openssl"})
+    with caplog.at_level(logging.WARNING):
+        assert manager.reload_if_changed() == (False, set())
+    assert caplog.text == ""
     assert manager.current.tracks["openssl"].options["prefix"] == "v"
 
 
@@ -252,7 +303,7 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     packages_base = (
-        "openssl = { comparable = true, monitors = { "
+        "openssl = { monitors = { "
         'security = { vendor = "openssl", product = "openssl" }, '
         'eol = { product = "openssl", cycle_parts = 2 } } }\n'
     )
@@ -263,13 +314,13 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
     atomic_write_bytes(
         overlay_path,
         b'[streams.creek.targets.rva23]\nlabel = "RVA23 Mirror"\n\n'
-        b"[packages.openssl]\ncomparable = false\n\n"
+        b"[packages.openssl]\ncompare = false\n\n"
         b'[packages.openssl.monitors.security]\nvendor = "quictls"\nproduct = "quictls"\n',
     )
 
     manager = CatalogManager(base_dir, overlay_path)
     assert manager.current.streams["creek"].targets["rva23"].label == "RVA23 Mirror"
-    assert manager.current.packages["openssl"].comparable is False
+    assert manager.current.packages["openssl"].comparison_track is None
     assert dict(manager.current.packages["openssl"].monitors["security"]) == {
         "vendor": "quictls",
         "product": "quictls",
@@ -281,7 +332,7 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
     overlaid_snapshot = manager.current
 
     # Corrupting a base field overridden by lookout.toml must still fail reload and keep snapshot.
-    atomic_write_bytes(base_dir / "packages.toml", b'openssl = { comparable = "broken" }\n')
+    atomic_write_bytes(base_dir / "packages.toml", b"openssl = { compare = 123 }\n")
     with caplog.at_level(logging.WARNING):
         assert manager.reload_if_changed() == (False, set())
     assert manager.current is overlaid_snapshot
@@ -298,7 +349,7 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
     )
     assert manager.reload_if_changed() == (True, {"openssl"})
     assert manager.current.streams["creek"].targets["rva23"].label == "RVA23"
-    assert manager.current.packages["openssl"].comparable is True
+    assert manager.current.packages["openssl"].comparison_track == "openssl"
     assert manager.current.packages["openssl"].monitors["security"]["product"] == "openssl"
 
     atomic_write_bytes(overlay_path, b"[runtime]\nlisten_port = 9000\n")

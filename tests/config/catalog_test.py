@@ -36,7 +36,7 @@ def _write_catalog(
     *,
     streams: str = _MINIMAL_STREAMS,
     versions: str = 'openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n',
-    packages: str = 'openssl = { comparable = true, notes = "initial note" }\n',
+    packages: str = 'openssl = { notes = "initial note" }\n',
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     (root / "streams.toml").write_text(streams, encoding="utf-8")
@@ -51,6 +51,8 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
     assert {"creek", "2027"} <= set(shipped_catalog.streams.keys())
     assert all(stream.targets for stream in shipped_catalog.streams.values())
     assert "__config__" not in shipped_catalog.tracks
+    assert shipped_catalog.track_options["max_concurrency"] == 16
+    assert shipped_catalog.packages["avahi"].comparison_track is None
     assert len(shipped_catalog.catalog_digest) == 64
 
 
@@ -100,7 +102,10 @@ architecture = "x86_64"
         'use_max_tag = true, prefix = "openssl-" }\n'
     )
     packages = (
-        'avahi = { comparable = false }\nglibc = { compare = "glibc@commits", watch = ["glibc"] }\n'
+        'avahi = { compare = false, watch = ["openssl"] }\n'
+        "openruyi-release = { compare = false, monitors = { eol = false } }\n"
+        'glibc = { compare = "glibc@commits", watch = ["glibc"] }\n'
+        'openssl = { notes = "implicit same-name comparison track" }\n'
     )
     catalog = load_catalog_dir(
         _write_catalog(tmp_path / "fixture", streams=streams, versions=versions, packages=packages)
@@ -116,23 +121,35 @@ architecture = "x86_64"
     assert catalog.streams["2027"].version_policy == "same_minor"
 
     assert "__config__" not in catalog.tracks
+    assert dict(catalog.track_options) == {"max_concurrency": 16}
     assert catalog.tracks["openssl"].source == "github"
     assert catalog.tracks["openssl"].options["prefix"] == "openssl-"
     assert catalog.tracks["openssl"].fingerprint == "9d337ecdbaf8da6423853c441262d9bd"
 
-    assert catalog.packages["avahi"].comparable is False
-    assert catalog.packages["glibc"].compare == "glibc@commits"
+    assert catalog.packages["avahi"].comparison_track is None
+    assert catalog.packages["avahi"].watch == ("openssl",)
+    assert catalog.packages["openruyi-release"].comparison_track is None
+    assert catalog.packages["openruyi-release"].watch == ()
+    assert catalog.packages["openruyi-release"].disabled_monitors == frozenset({"eol"})
+    assert "eol" not in catalog.packages["openruyi-release"].monitors
+    assert catalog.packages["glibc"].comparison_track == "glibc@commits"
     assert catalog.packages["glibc"].watch == ("glibc",)
+    assert catalog.packages["openssl"].comparison_track == "openssl"
+    assert catalog.packages["openssl"].watch == ()
 
 
 def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
     catalog = load_catalog_dir(
         _write_catalog(
             tmp_path / "immutable",
-            versions='openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n',
+            versions=(
+                "__config__ = { max_concurrency = 8 }\n"
+                'openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n'
+            ),
             packages=(
                 'openssl = { monitors = { security = { vendor = "openssl", '
-                'product = "openssl" } } }\n'
+                'product = "openssl" }, requires = { go = { include = [ '
+                '{ module = "example.com/a", path = "sub" } ] } } } }\n'
             ),
         )
     )
@@ -153,8 +170,18 @@ def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
     assert openssl_track.options["prefix"] == "v"
 
     with pytest.raises(TypeError):
+        catalog.track_options["max_concurrency"] = 32  # type: ignore[index]
+
+    with pytest.raises(TypeError):
         openssl_policy.monitors["security"]["vendor"] = "tampered"  # type: ignore[index]
     assert openssl_policy.monitors["security"]["vendor"] == "openssl"
+
+    nested_go = openssl_policy.monitors["requires"]["go"]
+    assert isinstance(nested_go, dict) is False
+    include_items = nested_go["include"]  # type: ignore[index]
+    assert isinstance(include_items, tuple)
+    with pytest.raises(TypeError):
+        include_items[0]["path"] = "tampered"  # type: ignore[index]
 
 
 def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> None:
@@ -162,7 +189,7 @@ def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> Non
         _write_catalog(
             tmp_path / "a",
             versions='openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n',
-            packages='openssl = { comparable = true, track_label = "3.x", notes = "first note" }\n',
+            packages='openssl = { track_label = "3.x", notes = "first note" }\n',
         )
     )
     cat_b = load_catalog_dir(
@@ -186,7 +213,7 @@ def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> Non
     cat_changed_policy = load_catalog_dir(
         _write_catalog(
             tmp_path / "c",
-            packages='openssl = { comparable = false, track_label = "3.x" }\n',
+            packages='openssl = { compare = false, track_label = "3.x" }\n',
         )
     )
     assert (
@@ -200,7 +227,7 @@ def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> Non
             versions=(
                 'openssl = { source = "github", github = "openssl/openssl", prefix = "openssl-" }\n'
             ),
-            packages='openssl = { comparable = true, track_label = "3.x" }\n',
+            packages='openssl = { track_label = "3.x" }\n',
         )
     )
     assert cat_changed_track.tracks["openssl"].fingerprint != cat_a.tracks["openssl"].fingerprint
@@ -286,9 +313,15 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
     [
         pytest.param(
             "packages.toml",
-            "openssl = { comparble = false }\n",
-            "comparble",
+            "openssl = { comparable = false }\n",
+            "comparable",
             id="unknown-policy-key",
+        ),
+        pytest.param(
+            "packages.toml",
+            "openssl = { compare = true }\n",
+            "expected a track ID string or false",
+            id="compare-true-forbidden",
         ),
         pytest.param(
             "versions.toml",
@@ -298,13 +331,13 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
         ),
         pytest.param(
             "packages.toml",
-            '"bad\\u007fkey" = { comparable = false }\n',
+            '"bad\\u007fkey" = { compare = false }\n',
             "invalid package name",
             id="control-char-package-name",
         ),
         pytest.param(
             "packages.toml",
-            '"glibc@commits" = { comparable = false }\n',
+            '"glibc@commits" = { compare = false }\n',
             "invalid package name",
             id="at-sign-in-package-name",
         ),
@@ -374,6 +407,48 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
             ),
             "duplicate OBS coordinate",
             id="duplicate-obs-coordinate",
+        ),
+        pytest.param(
+            "packages.toml",
+            "openssl = { monitors = { security = {} } }\n",
+            "non-empty TOML table or false",
+            id="empty-monitor-table",
+        ),
+        pytest.param(
+            "packages.toml",
+            "openssl = { monitors = { security = true } }\n",
+            "non-empty TOML table or false",
+            id="monitor-true-forbidden",
+        ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace('git_branch = "main"', 'git_branch = "--upload-pack=evil"'),
+            "must not start with '-'",
+            id="git-branch-leading-dash",
+        ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace(
+                "https://build.example.invalid/public",
+                "https://user:secret@build.example.invalid/public",
+            ),
+            "must not embed credentials",
+            id="obs-url-with-credentials",
+        ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace("https://build.example.invalid/public", "https://["),
+            "invalid URL",
+            id="obs-malformed-ipv6-url",
+        ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace(
+                "https://build.example.invalid/public",
+                "https://example.org:bad",
+            ),
+            "invalid URL",
+            id="obs-malformed-port-url",
         ),
         pytest.param(
             "streams.toml",

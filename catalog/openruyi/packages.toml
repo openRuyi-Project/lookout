@@ -4,6 +4,6 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-avahi = { comparable = false, notes = "Distro snapshot diverges from upstream tags." }
+avahi = { compare = false, notes = "Distro snapshot diverges from upstream tags." }
 glibc = { compare = "glibc@commits", watch = ["glibc"] }
 openssl = { track_label = "3.x", monitors = { security = { vendor = "openssl", product = "openssl" }, eol = { product = "openssl", cycle_parts = 2 } } }

@@ -15,7 +15,13 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from lookout.config._common import ConfigError, canonical_digest, require_table
+from lookout.config._common import (
+    ConfigError,
+    ScalarValue,
+    canonical_digest,
+    is_table,
+    require_table,
+)
 from lookout.config.overlay import (
     filter_enabled_streams,
     merge_package_tables,
@@ -24,23 +30,12 @@ from lookout.config.overlay import (
 )
 from lookout.config.packages import PackagePolicy, parse_packages
 from lookout.config.streams import StreamConfig, parse_streams
-from lookout.config.versions import VersionTrack, parse_versions
+from lookout.config.versions import VersionTrack, apply_version_overrides, parse_versions
 
 _STREAMS_FILE = "streams.toml"
 _VERSIONS_FILE = "versions.toml"
 _PACKAGES_FILE = "packages.toml"
 CATALOG_FILENAMES = (_STREAMS_FILE, _VERSIONS_FILE, _PACKAGES_FILE)
-
-
-@dataclass(frozen=True, slots=True)
-class CatalogBuffers:
-    """In-memory raw bytes and combined SHA-256 digest of the three base TOML files."""
-
-    catalog_dir: Path
-    streams: bytes
-    versions: bytes
-    packages: bytes
-    digest: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,23 +45,28 @@ class ResolvedCatalog:
     streams: Mapping[str, StreamConfig]
     packages: Mapping[str, PackagePolicy]
     tracks: Mapping[str, VersionTrack]
+    track_options: Mapping[str, ScalarValue]
     catalog_digest: str
 
 
 @dataclass(frozen=True, slots=True)
 class BaseCatalog:
-    """Independently validated base catalog paired with raw stream and package tables."""
+    """Independently validated base catalog paired with source identity and raw tables.
+
+    Callers must treat raw_streams and raw_packages as deeply immutable snapshots.
+    """
 
     catalog: ResolvedCatalog
     raw_streams: Mapping[str, Any]
     raw_packages: Mapping[str, Any]
+    source_dir: Path | None = None
+    raw_digest: bytes = b""
 
 
 def read_regular_bytes(path: Path) -> bytes:
     """Read raw bytes from a regular file while rejecting null paths and special files."""
     # Check S_ISREG via stat() before reading to reject directories or pipes
     # while still chaining FileNotFoundError (PEP 3134).
-
     if "\x00" in str(path):
         raise ConfigError(f"{path!r}: path must not contain null characters")
     try:
@@ -87,23 +87,30 @@ def parse_toml_bytes(raw_bytes: bytes, path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: invalid TOML syntax: {err}") from err
 
 
-def validate_track_references(
+def validate_declared_tracks(
     packages: Mapping[str, PackagePolicy],
+    declared_raw: Mapping[str, Any],
     tracks: Mapping[str, VersionTrack],
     source_context: Path | str,
 ) -> None:
-    """Ensure every package compare and watch binding points to a defined track."""
-    # Validate cross-table bindings during catalog assembly so packages.py
-    # never depends on versions.py, while dangling track names still fail at load time.
-
-    for policy in packages.values():
-        referenced = (policy.compare, *policy.watch) if policy.compare else policy.watch
-        for track_id in referenced:
-            if track_id not in tracks:
-                raise ConfigError(
-                    f"{source_context}: package '{policy.package_name}' references "
-                    f"unknown track '{track_id}'"
-                )
+    """Ensure every compare and watch track explicitly declared in declared_raw exists."""
+    # Checking only newly declared bindings rejects typos in base and overlay while
+    # allowing explicit [versions] '<track> = false' removals to leave base bindings untracked.
+    for pkg_name, raw_entry in declared_raw.items():
+        if not is_table(raw_entry):
+            continue
+        raw_compare = raw_entry.get("compare")
+        if isinstance(raw_compare, str) and raw_compare not in tracks:
+            raise ConfigError(
+                f"{source_context}: package '{pkg_name}' references unknown track '{raw_compare}'"
+            )
+        if "watch" in raw_entry:
+            for track_id in packages[pkg_name].watch:
+                if track_id not in tracks:
+                    raise ConfigError(
+                        f"{source_context}: package '{pkg_name}' references "
+                        f"unknown track '{track_id}'"
+                    )
 
 
 def _read_only_view[V](mapping: Mapping[str, V]) -> Mapping[str, V]:
@@ -114,6 +121,7 @@ def assemble_resolved_catalog(
     streams: Mapping[str, StreamConfig],
     packages: Mapping[str, PackagePolicy],
     tracks: Mapping[str, VersionTrack],
+    track_options: Mapping[str, ScalarValue],
 ) -> ResolvedCatalog:
     """Compute the top-level catalog digest and wrap entity mappings in read-only views.
 
@@ -123,6 +131,7 @@ def assemble_resolved_catalog(
         {
             "packages": {pkg: policy.fingerprint for pkg, policy in packages.items()},
             "streams": {sid: stream.fingerprint for sid, stream in streams.items()},
+            "track_options": track_options,
             "tracks": {tid: track.fingerprint for tid, track in tracks.items()},
         }
     )
@@ -130,6 +139,7 @@ def assemble_resolved_catalog(
         streams=_read_only_view(streams),
         packages=_read_only_view(packages),
         tracks=_read_only_view(tracks),
+        track_options=_read_only_view(track_options),
         catalog_digest=catalog_digest,
     )
 
@@ -142,16 +152,20 @@ def decode_base_catalog(
     streams_source: Path | str = _STREAMS_FILE,
     versions_source: Path | str = _VERSIONS_FILE,
     packages_source: Path | str = _PACKAGES_FILE,
+    source_dir: Path | None = None,
+    raw_digest: bytes = b"",
 ) -> BaseCatalog:
     """Validate base tables independently and bundle raw stream/package tables for overlays."""
     streams = parse_streams(raw_streams, streams_source)
-    tracks = parse_versions(raw_versions, versions_source)
+    tracks, track_options = parse_versions(raw_versions, versions_source)
     packages = parse_packages(raw_packages, packages_source)
-    validate_track_references(packages, tracks, packages_source)
+    validate_declared_tracks(packages, raw_packages, tracks, packages_source)
     return BaseCatalog(
-        catalog=assemble_resolved_catalog(streams, packages, tracks),
+        catalog=assemble_resolved_catalog(streams, packages, tracks, track_options),
         raw_streams=_read_only_view(raw_streams),
         raw_packages=_read_only_view(raw_packages),
+        source_dir=source_dir,
+        raw_digest=raw_digest,
     )
 
 
@@ -166,64 +180,67 @@ def apply_overlay(
     source_ctx = str(source)
     validate_overlay_sections(overlay_raw, source_ctx)
 
-    streams: Mapping[str, StreamConfig] = base.catalog.streams
-    if "streams" in overlay_raw:
-        patch_streams = require_table(overlay_raw["streams"], f"{source_ctx}: streams")
-        if patch_streams:
-            merged_raw_streams = merge_stream_tables(base.raw_streams, patch_streams)
-            streams = parse_streams(merged_raw_streams, source_ctx)
+    def section(key: str) -> Mapping[str, Any]:
+        return require_table(overlay_raw.get(key, {}), f"{source_ctx}: {key}")
+
+    patch_streams = section("streams")
+    patch_versions = section("versions")
+    patch_packages = section("packages")
+    if not any((patch_streams, patch_versions, patch_packages, enabled_streams is not None)):
+        return base.catalog
+
+    cat = base.catalog
+    streams, packages = cat.streams, cat.packages
+    tracks, track_options = cat.tracks, cat.track_options
+
+    if patch_streams:
+        streams = parse_streams(merge_stream_tables(base.raw_streams, patch_streams), source_ctx)
     if enabled_streams is not None:
         streams = filter_enabled_streams(
             streams, enabled_streams, f"{source_ctx}: runtime.enabled_streams"
         )
+    if patch_versions:
+        tracks, track_options = apply_version_overrides(
+            tracks, track_options, patch_versions, source_ctx
+        )
+    if patch_packages:
+        packages = parse_packages(
+            merge_package_tables(base.raw_packages, patch_packages), source_ctx
+        )
+        validate_declared_tracks(packages, patch_packages, tracks, source_ctx)
 
-    packages: Mapping[str, PackagePolicy] = base.catalog.packages
-    if "packages" in overlay_raw:
-        packages_ctx = f"{source_ctx}: packages"
-        patch_packages = require_table(overlay_raw["packages"], packages_ctx)
-        if patch_packages:
-            merged_raw_packages = merge_package_tables(base.raw_packages, patch_packages)
-            packages = parse_packages(merged_raw_packages, source_ctx)
-            validate_track_references(packages, base.catalog.tracks, packages_ctx)
-
-    if streams is base.catalog.streams and packages is base.catalog.packages:
-        return base.catalog
-    return assemble_resolved_catalog(streams, packages, base.catalog.tracks)
+    return assemble_resolved_catalog(streams, packages, tracks, track_options)
 
 
-def read_catalog_buffers(catalog_dir: Path) -> CatalogBuffers:
-    """Read streams.toml, versions.toml, and packages.toml once and digest their raw bytes."""
-    streams = read_regular_bytes(catalog_dir / _STREAMS_FILE)
-    versions = read_regular_bytes(catalog_dir / _VERSIONS_FILE)
-    packages = read_regular_bytes(catalog_dir / _PACKAGES_FILE)
+def load_base_catalog(
+    catalog_dir: Path,
+    *,
+    cached: BaseCatalog | None = None,
+) -> BaseCatalog:
+    """Read, hash, and validate a base catalog directory, reusing cached when bytes match."""
+    buffers = {name: read_regular_bytes(catalog_dir / name) for name in CATALOG_FILENAMES}
     hasher = hashlib.sha256()
-    for buf in (streams, versions, packages):
+    for buf in buffers.values():
         hasher.update(len(buf).to_bytes(8, "big"))
         hasher.update(buf)
-    return CatalogBuffers(
-        catalog_dir=catalog_dir,
-        streams=streams,
-        versions=versions,
-        packages=packages,
-        digest=hasher.digest(),
-    )
+    raw_digest = hasher.digest()
 
+    if cached is not None and cached.source_dir == catalog_dir and cached.raw_digest == raw_digest:
+        return cached
 
-def parse_catalog_buffers(buffers: CatalogBuffers) -> BaseCatalog:
-    """Parse and cross-validate a pre-read CatalogBuffers bundle."""
-    streams_path = buffers.catalog_dir / _STREAMS_FILE
-    versions_path = buffers.catalog_dir / _VERSIONS_FILE
-    packages_path = buffers.catalog_dir / _PACKAGES_FILE
+    tables = {name: parse_toml_bytes(buf, catalog_dir / name) for name, buf in buffers.items()}
     return decode_base_catalog(
-        parse_toml_bytes(buffers.streams, streams_path),
-        parse_toml_bytes(buffers.versions, versions_path),
-        parse_toml_bytes(buffers.packages, packages_path),
-        streams_source=streams_path,
-        versions_source=versions_path,
-        packages_source=packages_path,
+        tables[_STREAMS_FILE],
+        tables[_VERSIONS_FILE],
+        tables[_PACKAGES_FILE],
+        streams_source=catalog_dir / _STREAMS_FILE,
+        versions_source=catalog_dir / _VERSIONS_FILE,
+        packages_source=catalog_dir / _PACKAGES_FILE,
+        source_dir=catalog_dir,
+        raw_digest=raw_digest,
     )
 
 
 def load_catalog_dir(catalog_dir: Path) -> ResolvedCatalog:
     """Load and cross-validate streams.toml, versions.toml, and packages.toml."""
-    return parse_catalog_buffers(read_catalog_buffers(catalog_dir)).catalog
+    return load_base_catalog(catalog_dir).catalog

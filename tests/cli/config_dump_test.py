@@ -53,7 +53,7 @@ def test_config_dump_preserves_non_alphabetical_target_order(
         encoding="utf-8",
     )
     (tmp_path / "packages.toml").write_text(
-        "openssl = { comparable = true }\n",
+        'openssl = { notes = "tracked" }\n',
         encoding="utf-8",
     )
 
@@ -106,7 +106,7 @@ def test_config_dump_applies_overlay_and_redacts_secrets(
         'enabled_streams = ["creek"]\n'
         f'github_token_file = "{token_path}"\n\n'
         "[packages.openssl]\n"
-        "comparable = false\n",
+        "compare = false\n",
         encoding="utf-8",
     )
 
