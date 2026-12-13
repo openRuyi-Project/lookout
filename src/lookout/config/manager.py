@@ -10,7 +10,7 @@ import logging
 import os
 import stat
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,7 +26,7 @@ from lookout.config.catalog import (
     read_regular_bytes,
 )
 from lookout.config.overlay import validate_overlay_sections
-from lookout.config.packages import PackageRules
+from lookout.config.packages import PackagePolicy, PackageRules
 from lookout.config.runtime import RuntimeSettings, parse_runtime_section
 from lookout.config.versions import VersionTrack
 
@@ -115,7 +115,9 @@ def _rules_use_tracks(
     streams: Mapping[str, Any],
     changed_tracks: set[str],
 ) -> bool:
-    candidates = (rules.resolve(sid) for sid in streams) if streams else (rules.shared,)
+    candidates: Iterable[PackagePolicy] = (rules.shared,)
+    if streams and rules.branches:
+        candidates = (rules.resolve(sid) for sid in streams)
     for policy in candidates:
         track = policy.comparison_track
         if (track is not None and track in changed_tracks) or not changed_tracks.isdisjoint(
@@ -134,6 +136,8 @@ def _diff_affected_packages(old: ResolvedCatalog, new: ResolvedCatalog) -> set[s
     # Added, deleted, or modified policies are already in affected; remaining policies
     # have identical bindings, and '@'-qualified auxiliary tracks never bind implicitly.
     for pkg_name, rules in new.packages.items():
+        if pkg_name in affected:
+            continue
         if _rules_use_tracks(rules, new.streams, changed_tracks):
             affected.add(pkg_name)
 

@@ -368,10 +368,12 @@ def test_reload_tracks_branch_specific_bindings_only_on_active_streams(tmp_path:
         + 'repository = "x86_64"\narchitecture = "x86_64"\n'
     )
     versions_v1 = (
+        'glibc = { source = "anitya_stable", anitya_id = 5401 }\n'
         'openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n'
         '"openssl@3.0" = { source = "github", github = "openssl/openssl", prefix = "3.0-" }\n'
     )
     packages = (
+        '[glibc]\ntrack_label = "2.41"\n\n'
         '[openssl]\ntrack_label = "3.x"\n\n[openssl.branches."2027"]\ncompare = "openssl@3.0"\n'
     )
     base_dir = _write_catalog_dir(
@@ -388,11 +390,22 @@ def test_reload_tracks_branch_specific_bindings_only_on_active_streams(tmp_path:
     atomic_write_bytes(base_dir / "versions.toml", versions_v2.encode("utf-8"))
     assert manager.reload_if_changed() == (True, {"openssl"})
 
+    # Simultaneous policy + track edit on openssl and track edit on branchless glibc wakes both.
+    atomic_write_bytes(
+        base_dir / "packages.toml",
+        packages.replace('"3.x"', '"3.5"').encode("utf-8"),
+    )
+    versions_v2b = versions_v2.replace("anitya_id = 5401", "anitya_id = 5402").replace(
+        'prefix = "v"', 'prefix = "openssl-main-"'
+    )
+    atomic_write_bytes(base_dir / "versions.toml", versions_v2b.encode("utf-8"))
+    assert manager.reload_if_changed() == (True, {"glibc", "openssl"})
+
     # Once runtime.enabled_streams disables 2027, changes to 2027-only track openssl@3.0
     # update the track catalog digest without waking openssl on creek.
     atomic_write_bytes(overlay_path, b'[runtime]\nenabled_streams = ["creek"]\n')
     assert manager.reload_if_changed() == (True, set())
 
-    versions_v3 = versions_v2.replace('prefix = "openssl-3.0-"', 'prefix = "openssl-3.0-r2-"')
+    versions_v3 = versions_v2b.replace('prefix = "openssl-3.0-"', 'prefix = "openssl-3.0-r2-"')
     atomic_write_bytes(base_dir / "versions.toml", versions_v3.encode("utf-8"))
     assert manager.reload_if_changed() == (True, set())

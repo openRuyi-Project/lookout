@@ -42,7 +42,7 @@ _RUNTIME_KEYS = frozenset(
 
 
 class SecretToken:
-    """Opaque credential wrapper that hides plaintext across str, repr, and reflection."""
+    """Default-redacted credential token that exposes plaintext only via reveal()."""
 
     # Keep as a non-dataclass slotted type so dataclass field reflection never dumps _value.
     __slots__ = ("_value",)
