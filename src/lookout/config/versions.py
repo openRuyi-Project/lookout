@@ -7,7 +7,7 @@
 """Upstream version track model, __config__ options, and versions.toml parsing."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -30,8 +30,12 @@ class VersionTrack:
 
     track_id: str
     source: str
-    options: Mapping[str, ScalarValue]
-    fingerprint: str
+    options: Mapping[str, ScalarValue] = field(default_factory=lambda: MappingProxyType({}))
+    fingerprint: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        fp = entity_fingerprint({"source": self.source, **self.options})
+        object.__setattr__(self, "fingerprint", fp)
 
 
 def _parse_scalar_options(
@@ -56,7 +60,6 @@ def _parse_track(track_id: str, raw: Mapping[str, Any], context: str) -> Version
         track_id=track_id,
         source=source,
         options=MappingProxyType(options),
-        fingerprint=entity_fingerprint({"source": source, **options}),
     )
 
 

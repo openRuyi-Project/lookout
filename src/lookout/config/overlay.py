@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from lookout.config._common import ConfigError, is_table, reject_unknown_keys
+from lookout.config.packages import merge_policy_fields
 
 _OVERLAY_KEYS = frozenset({"runtime", "streams", "packages", "versions"})
 
@@ -56,13 +57,11 @@ def _merge_package_entry(
     base_entry: Mapping[str, Any],
     patch_entry: Mapping[str, Any],
 ) -> dict[str, Any]:
-    # Merge at the monitors map level so untouched sibling monitors survive, while
-    # each overridden monitor identity replaces its base table as an indivisible unit.
-    combined = {**base_entry, **patch_entry}
-    base_monitors = base_entry.get("monitors")
-    patch_monitors = patch_entry.get("monitors")
-    if is_table(base_monitors) and is_table(patch_monitors):
-        combined["monitors"] = {**base_monitors, **patch_monitors}
+    combined = merge_policy_fields(base_entry, patch_entry)
+    base_branches = base_entry.get("branches")
+    patch_branches = patch_entry.get("branches")
+    if is_table(base_branches) and is_table(patch_branches):
+        combined["branches"] = _merge_table_map(base_branches, patch_branches, merge_policy_fields)
     return combined
 
 

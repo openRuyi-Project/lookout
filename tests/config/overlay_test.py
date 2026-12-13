@@ -133,8 +133,8 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
     )
 
     assert set(base.catalog.streams) == {"creek", "2027"}
-    assert base.catalog.packages["avahi"].comparison_track is None
-    assert base.catalog.packages["openssl"].comparison_track == "openssl"
+    assert base.catalog.policy_for("avahi").comparison_track is None
+    assert base.catalog.policy_for("openssl").comparison_track == "openssl"
     assert dict(base.raw_packages["openssl"]["monitors"]["security"]) == {
         "vendor": "openssl",
         "product": "openssl",
@@ -146,9 +146,9 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
     assert merged.streams["creek"].git_repo_url == "https://mirror.example.invalid/openruyi.git"
     assert merged.streams["creek"].targets["rva23"].label == "RVA23 Mirror"
     assert merged.streams["creek"].targets["rva23"].repository == "riscv64"
-    assert merged.packages["avahi"].comparison_track == "avahi"
+    assert merged.policy_for("avahi").comparison_track == "avahi"
 
-    merged_openssl = merged.packages["openssl"]
+    merged_openssl = merged.policy_for("openssl")
     assert merged_openssl.comparison_track is None
     assert merged_openssl.track_label == "3.x"
     assert dict(merged_openssl.monitors["security"]) == {
@@ -159,7 +159,7 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
         "product": "openssl",
         "cycle_parts": 2,
     }
-    assert dict(merged.packages["glibc"].monitors["eol"]) == {"product": "glibc"}
+    assert dict(merged.policy_for("glibc").monitors["eol"]) == {"product": "glibc"}
     assert merged.tracks is base.catalog.tracks
     with pytest.raises(TypeError):
         merged_openssl.monitors["security"]["name"] = "tampered"  # type: ignore[index]
@@ -179,9 +179,9 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
             },
         },
     )
-    assert dict(vendor_only.packages["openssl"].monitors["security"]) == {"vendor": "new"}
-    assert "eol" not in vendor_only.packages["openssl"].monitors
-    assert vendor_only.packages["openssl"].disabled_monitors == frozenset({"eol"})
+    assert dict(vendor_only.policy_for("openssl").monitors["security"]) == {"vendor": "new"}
+    assert "eol" not in vendor_only.policy_for("openssl").monitors
+    assert vendor_only.policy_for("openssl").disabled_monitors == frozenset({"eol"})
     assert dict(vendor_only.track_options) == {"max_concurrency": 16, "http_timeout": 600}
     assert "glibc" not in vendor_only.tracks
     assert vendor_only.tracks["openssl"].options["github"] == "quictls/openssl"
@@ -193,6 +193,62 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
     streams_only, _ = _apply_host_overlay(base, {"runtime": {"enabled_streams": ["creek"]}})
     assert streams_only.packages is base.catalog.packages
     assert streams_only.tracks is base.catalog.tracks
+
+
+def test_overlay_merges_branch_exceptions_and_tolerates_disabled_streams() -> None:
+    base = _build_base_bundle(
+        {
+            "openssl": {
+                "track_label": "3.x",
+                "monitors": {
+                    "security": {"vendor": "openssl", "product": "openssl"},
+                    "eol": {"product": "openssl", "cycle_parts": 2},
+                },
+                "branches": {
+                    "2027": {
+                        "compare": "openssl@3.0",
+                        "monitors": {"eol": False},
+                    }
+                },
+            }
+        },
+        extra_tracks={
+            "openssl@3.0": {"source": "github", "github": "openssl/openssl", "prefix": "3.0-"}
+        },
+    )
+    merged, _ = _apply_host_overlay(
+        base,
+        {
+            "packages": {
+                "openssl": {
+                    "branches": {
+                        "2027": {
+                            "notes": "host 2027 override",
+                            "monitors": {"security": {"vendor": "openruyi", "product": "openssl"}},
+                        }
+                    }
+                }
+            }
+        },
+    )
+
+    lts = merged.policy_for("openssl", "2027")
+    assert lts.comparison_track == "openssl@3.0"
+    assert lts.track_label == "3.x"
+    assert lts.notes == "host 2027 override"
+    assert lts.disabled_monitors == frozenset({"eol"})
+    assert dict(lts.monitors["security"]) == {"vendor": "openruyi", "product": "openssl"}
+    assert dict(merged.policy_for("openssl", "creek").monitors["security"]) == {
+        "vendor": "openssl",
+        "product": "openssl",
+    }
+
+    # Enabling only creek keeps packages zero-copy while rejecting policy_for on disabled 2027.
+    creek_only, _ = _apply_host_overlay(base, {"runtime": {"enabled_streams": ["creek"]}})
+    assert creek_only.packages is base.catalog.packages
+    assert creek_only.policy_for("openssl", "creek").comparison_track == "openssl"
+    with pytest.raises(ConfigError, match="unknown active stream '2027'"):
+        creek_only.policy_for("openssl", "2027")
 
 
 def test_explicit_track_removal_allows_inherited_package_binding_to_go_untracked() -> None:
@@ -212,8 +268,8 @@ def test_explicit_track_removal_allows_inherited_package_binding_to_go_untracked
         },
     )
     assert "openssl" not in removed_cat.tracks
-    assert removed_cat.packages["openssl"].comparison_track == "openssl"
-    assert removed_cat.packages["openssl"].watch == ("openssl@fips",)
+    assert removed_cat.policy_for("openssl").comparison_track == "openssl"
+    assert removed_cat.policy_for("openssl").watch == ("openssl@fips",)
 
 
 def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
@@ -371,6 +427,21 @@ def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
             "unknown track 'opennssl'",
             id="removing-nonexistent-typo-cannot-launder-bad-compare",
         ),
+        pytest.param(
+            {
+                "runtime": {"enabled_streams": ["creek"]},
+                "packages": {"openssl": {"branches": {"2077": {"compare": False}}}},
+            },
+            "unknown branch stream '2077'",
+            id="unknown-branch-stream-rejected-even-with-enabled-streams-filter",
+        ),
+        pytest.param(
+            {
+                "packages": {"openssl": {"branches": {"2027": {"compare": "nonexistent_track"}}}},
+            },
+            "unknown track 'nonexistent_track'",
+            id="overlay-branch-dangling-track",
+        ),
     ],
 )
 def test_invalid_overlays_are_rejected(overlay_raw: dict[str, Any], match: str) -> None:
@@ -410,7 +481,7 @@ def test_single_package_overlay_never_perturbs_sibling_packages(
     target_pkg = pkg_names[0]
     base_target = base.catalog.packages[target_pkg]
 
-    was_comparing = base_target.comparison_track is not None
+    was_comparing = base_target.shared.comparison_track is not None
     should_compare = (not was_comparing) if flip_compare else was_comparing
     next_compare: str | bool = target_pkg if should_compare else False
     merged, _ = _apply_host_overlay(

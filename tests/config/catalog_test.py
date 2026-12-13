@@ -8,7 +8,7 @@
 
 import os
 import tomllib
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
@@ -52,7 +52,13 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
     assert all(stream.targets for stream in shipped_catalog.streams.values())
     assert "__config__" not in shipped_catalog.tracks
     assert shipped_catalog.track_options["max_concurrency"] == 16
-    assert shipped_catalog.packages["avahi"].comparison_track is None
+    assert shipped_catalog.policy_for("avahi", "creek").comparison_track is None
+    assert shipped_catalog.policy_for("avahi", "creek").watch == ("avahi",)
+    assert shipped_catalog.policy_for("openssl", "creek").comparison_track == "openssl"
+    assert shipped_catalog.policy_for("openssl", "2027").comparison_track == "openssl@3.0"
+    assert shipped_catalog.policy_for("python-msgspec", "creek").comparison_track == (
+        "python-msgspec"
+    )
     assert len(shipped_catalog.catalog_digest) == 64
 
 
@@ -126,16 +132,16 @@ architecture = "x86_64"
     assert catalog.tracks["openssl"].options["prefix"] == "openssl-"
     assert catalog.tracks["openssl"].fingerprint == "9d337ecdbaf8da6423853c441262d9bd"
 
-    assert catalog.packages["avahi"].comparison_track is None
-    assert catalog.packages["avahi"].watch == ("openssl",)
-    assert catalog.packages["openruyi-release"].comparison_track is None
-    assert catalog.packages["openruyi-release"].watch == ()
-    assert catalog.packages["openruyi-release"].disabled_monitors == frozenset({"eol"})
-    assert "eol" not in catalog.packages["openruyi-release"].monitors
-    assert catalog.packages["glibc"].comparison_track == "glibc@commits"
-    assert catalog.packages["glibc"].watch == ("glibc",)
-    assert catalog.packages["openssl"].comparison_track == "openssl"
-    assert catalog.packages["openssl"].watch == ()
+    assert catalog.policy_for("avahi").comparison_track is None
+    assert catalog.policy_for("avahi").watch == ("openssl",)
+    assert catalog.policy_for("openruyi-release").comparison_track is None
+    assert catalog.policy_for("openruyi-release").watch == ()
+    assert catalog.policy_for("openruyi-release").disabled_monitors == frozenset({"eol"})
+    assert "eol" not in catalog.policy_for("openruyi-release").monitors
+    assert catalog.policy_for("glibc").comparison_track == "glibc@commits"
+    assert catalog.policy_for("glibc").watch == ("glibc",)
+    assert catalog.policy_for("openssl").comparison_track == "openssl"
+    assert catalog.policy_for("openssl").watch == ()
 
 
 def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
@@ -153,7 +159,8 @@ def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
             ),
         )
     )
-    openssl_policy = catalog.packages["openssl"]
+    openssl_rules = catalog.packages["openssl"]
+    openssl_policy = catalog.policy_for("openssl")
     openssl_track = catalog.tracks["openssl"]
 
     with pytest.raises(FrozenInstanceError):
@@ -163,7 +170,10 @@ def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
         catalog.streams["creek"].targets["injected"] = catalog.streams["creek"].targets["rva23"]  # type: ignore[index]
 
     with pytest.raises(TypeError):
-        catalog.packages["injected"] = openssl_policy  # type: ignore[index]
+        catalog.packages["injected"] = openssl_rules  # type: ignore[index]
+
+    with pytest.raises(TypeError):
+        openssl_rules.branches["injected"] = openssl_policy  # type: ignore[index]
 
     with pytest.raises(TypeError):
         openssl_track.options["prefix"] = "tampered-"  # type: ignore[index]
@@ -257,6 +267,26 @@ def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> Non
     )
     assert cat_cols_a.streams["creek"].fingerprint == cat_fields_b.streams["creek"].fingerprint
     assert cat_cols_a.streams["creek"].fingerprint != cat_cols_b.streams["creek"].fingerprint
+
+
+def test_dataclass_replace_recomputes_self_derived_fingerprints(
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    stream = shipped_catalog.streams["creek"]
+    assert replace(stream, git_branch="next").fingerprint != stream.fingerprint
+    assert replace(stream, stream_id="creek_alias").fingerprint == stream.fingerprint
+
+    track = shipped_catalog.tracks["openssl"]
+    assert replace(track, source="gitlab").fingerprint != track.fingerprint
+    assert replace(track, track_id="openssl_alias").fingerprint == track.fingerprint
+
+    policy = shipped_catalog.policy_for("openssl", "creek")
+    updated_policy = replace(policy, comparison_track=None)
+    assert updated_policy.fingerprint != policy.fingerprint
+    assert replace(policy, notes="commentary only").fingerprint == policy.fingerprint
+
+    rules = shipped_catalog.packages["openssl"]
+    assert replace(rules, shared=updated_policy).fingerprint != rules.fingerprint
 
 
 def test_toml_errors_and_missing_files_chain_underlying_causes(tmp_path: Path) -> None:
@@ -460,6 +490,30 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
             "at least one target",
             id="empty-stream-targets",
         ),
+        pytest.param(
+            "packages.toml",
+            '[openssl]\ntrack_label = "3.x"\n\n[openssl.branches."2077"]\ncompare = false\n',
+            "unknown branch stream '2077'",
+            id="unknown-branch-stream",
+        ),
+        pytest.param(
+            "packages.toml",
+            "[openssl.branches.creek.branches.creek]\ncompare = false\n",
+            "unknown configuration keys: branches",
+            id="nested-branches-forbidden",
+        ),
+        pytest.param(
+            "packages.toml",
+            '[openssl]\nbranches = "not-a-table"\n',
+            "expected a TOML table",
+            id="non-table-branches",
+        ),
+        pytest.param(
+            "packages.toml",
+            '[openssl.branches.creek]\ncompare = "missing_track"\n',
+            "unknown track 'missing_track'",
+            id="branch-dangling-compare-track",
+        ),
     ],
 )
 def test_invalid_catalog_entries_are_rejected(
@@ -472,3 +526,109 @@ def test_invalid_catalog_entries_are_rejected(
     (catalog_dir / filename).write_text(content, encoding="utf-8")
     with pytest.raises(ConfigError, match=match):
         load_catalog_dir(catalog_dir)
+
+
+def test_branch_exceptions_and_centralized_policy_resolution_cover_four_states(
+    tmp_path: Path,
+) -> None:
+    streams = (
+        _MINIMAL_STREAMS
+        + '\n["2027"]\ndisplay_name = "2027 LTS"\nversion_policy = "same_minor"\n'
+        + 'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "2027-lts"\n'
+        + 'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi:2027"\n\n'
+        + '["2027".targets.x86_64]\nlabel = "x86_64"\n'
+        + 'repository = "x86_64"\narchitecture = "x86_64"\n'
+    )
+    versions = (
+        'avahi = { source = "github", github = "avahi/avahi", prefix = "v" }\n'
+        'openssl = { source = "github", github = "openssl/openssl", prefix = "openssl-" }\n'
+        '"openssl@3.0" = { source = "github", github = "openssl/openssl", '
+        'include_regex = "^openssl-3\\\\.0\\\\." }\n'
+    )
+    packages = (
+        "[avahi]\n"
+        "compare = false\n"
+        'watch = ["avahi"]\n\n'
+        "[openssl]\n"
+        'track_label = "3.x"\n'
+        'monitors = { security = { vendor = "openssl", product = "openssl" }, '
+        'eol = { product = "openssl", cycle_parts = 2 } }\n\n'
+        '[openssl.branches."2027"]\n'
+        'compare = "openssl@3.0"\n'
+        'track_label = "3.0-lts"\n'
+        "monitors = { eol = false }\n"
+    )
+    cat = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "two_branches", streams=streams, versions=versions, packages=packages
+        )
+    )
+
+    creek_openssl = cat.policy_for("openssl", "creek")
+    lts_openssl = cat.policy_for("openssl", "2027")
+    creek_avahi = cat.policy_for("avahi", "creek")
+    implicit_pkg = cat.policy_for("msgspec", "creek")
+
+    # Shared policy applies to creek directly (same instance, zero rebuild, no branches field).
+    assert creek_openssl is cat.policy_for("openssl", "creek")
+    assert creek_openssl is cat.packages["openssl"].shared
+    assert not hasattr(creek_openssl, "branches")
+    assert creek_openssl.comparison_track == "openssl"
+    assert creek_openssl.track_label == "3.x"
+    assert dict(creek_openssl.monitors["security"]) == {"vendor": "openssl", "product": "openssl"}
+    assert dict(creek_openssl.monitors["eol"]) == {"product": "openssl", "cycle_parts": 2}
+    assert creek_openssl.disabled_monitors == frozenset()
+    assert "license" not in creek_openssl.monitors
+    assert "license" not in creek_openssl.disabled_monitors
+
+    # 2027 inherits security, switches compare track, and disables eol explicitly.
+    assert lts_openssl is cat.policy_for("openssl", "2027")
+    assert lts_openssl.comparison_track == "openssl@3.0"
+    assert lts_openssl.track_label == "3.0-lts"
+    assert dict(lts_openssl.monitors["security"]) == {"vendor": "openssl", "product": "openssl"}
+    assert "eol" not in lts_openssl.monitors
+    assert lts_openssl.disabled_monitors == frozenset({"eol"})
+
+    # Comparison-exempt avahi keeps watch, and unconfigured msgspec gets default same-name track.
+    assert creek_avahi.comparison_track is None
+    assert creek_avahi.watch == ("avahi",)
+    assert implicit_pkg.comparison_track == "msgspec"
+    assert implicit_pkg.watch == ()
+
+    # Changing 2027's eol config to an active parameter table does not alter creek's fingerprint,
+    # and a notes-only branch block does not alter package or catalog digests.
+    packages_custom_eol = packages.replace(
+        "monitors = { eol = false }",
+        'monitors = { eol = { product = "openssl", cycle_parts = 3 } }',
+    )
+    cat_eol = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "custom_eol",
+            streams=streams,
+            versions=versions,
+            packages=packages_custom_eol,
+        )
+    )
+    assert cat_eol.policy_for("openssl", "creek").fingerprint == creek_openssl.fingerprint
+    assert cat_eol.policy_for("openssl", "2027").fingerprint != lts_openssl.fingerprint
+    assert dict(cat_eol.policy_for("openssl", "2027").monitors["eol"]) == {
+        "product": "openssl",
+        "cycle_parts": 3,
+    }
+
+    cat_notes_branch = load_catalog_dir(
+        _write_catalog(
+            tmp_path / "notes_branch",
+            streams=streams,
+            versions=versions,
+            packages=(packages + '\n[avahi.branches."2027"]\nnotes = "LTS commentary only"\n'),
+        )
+    )
+    assert cat_notes_branch.policy_for("avahi", "2027").notes == "LTS commentary only"
+    assert cat_notes_branch.packages["avahi"].fingerprint == cat.packages["avahi"].fingerprint
+    assert cat_notes_branch.catalog_digest == cat.catalog_digest
+
+    with pytest.raises(ConfigError, match="invalid package name"):
+        cat.policy_for("openssl@3.0", "creek")
+    with pytest.raises(ConfigError, match="unknown active stream"):
+        cat.policy_for("creek", "openssl")

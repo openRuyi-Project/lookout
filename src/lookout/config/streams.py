@@ -7,7 +7,7 @@
 """Distribution stream models and streams.toml parsing."""
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -67,8 +67,26 @@ class StreamConfig:
     obs_web_url: str | None
     obs_project: str
     targets: Mapping[str, BuildTarget]
-    spec_macro_packages: tuple[str, ...]
-    fingerprint: str
+    spec_macro_packages: tuple[str, ...] = ()
+    fingerprint: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        # Hash targets as an ordered list so reordering UI target columns changes
+        # the stream fingerprint, while field order inside each target remains irrelevant.
+        fp = entity_fingerprint(
+            {
+                "display_name": self.display_name,
+                "git_branch": self.git_branch,
+                "git_repo_url": self.git_repo_url,
+                "obs_api_url": self.obs_api_url,
+                "obs_project": self.obs_project,
+                "obs_web_url": self.obs_web_url,
+                "spec_macro_packages": self.spec_macro_packages,
+                "targets": [asdict(target) for target in self.targets.values()],
+                "version_policy": self.version_policy,
+            }
+        )
+        object.__setattr__(self, "fingerprint", fp)
 
 
 def _parse_version_policy(value: object, context: str) -> VersionPolicy:
@@ -126,7 +144,7 @@ def _parse_target(target_id: str, raw: Mapping[str, Any], context: str) -> Build
     )
 
 
-def _parse_targets(raw_value: object, context: str) -> dict[str, BuildTarget]:
+def _parse_targets(raw_value: object, context: str) -> Mapping[str, BuildTarget]:
     raw_targets = require_table(raw_value, context)
     if not raw_targets:
         raise ConfigError(f"{context}: must declare at least one target")
@@ -146,7 +164,7 @@ def _parse_targets(raw_value: object, context: str) -> dict[str, BuildTarget]:
             )
         seen_coords.add(coord)
         targets[target_id] = target
-    return targets
+    return MappingProxyType(targets)
 
 
 def _parse_package_tuple(value: object, context: str) -> tuple[str, ...]:
@@ -155,46 +173,19 @@ def _parse_package_tuple(value: object, context: str) -> tuple[str, ...]:
 
 def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> StreamConfig:
     reject_unknown_keys(raw, _STREAM_KEYS, context)
-
-    display_name = required_field(raw, "display_name", context, require_trimmed_str)
-    version_policy = required_field(raw, "version_policy", context, _parse_version_policy)
-    git_repo_url = required_field(raw, "git_repo_url", context, _parse_git_ref_or_repo)
-    git_branch = required_field(raw, "git_branch", context, _parse_git_ref_or_repo)
-    obs_api_url = required_field(raw, "obs_api_url", context, _parse_obs_base_url)
-    obs_web_url = optional_field(raw, "obs_web_url", context, _parse_obs_base_url, None)
-    obs_project = required_field(raw, "obs_project", context, require_trimmed_str)
-    targets = required_field(raw, "targets", context, _parse_targets)
-    spec_macro_packages = optional_field(
-        raw, "spec_macro_packages", context, _parse_package_tuple, ()
-    )
-
-    # Hash targets as an ordered list so reordering UI target columns changes
-    # the stream fingerprint, while field order inside each target remains irrelevant.
-    fingerprint = entity_fingerprint(
-        {
-            "display_name": display_name,
-            "git_branch": git_branch,
-            "git_repo_url": git_repo_url,
-            "obs_api_url": obs_api_url,
-            "obs_project": obs_project,
-            "obs_web_url": obs_web_url,
-            "spec_macro_packages": spec_macro_packages,
-            "targets": [asdict(target) for target in targets.values()],
-            "version_policy": version_policy,
-        }
-    )
     return StreamConfig(
         stream_id=stream_id,
-        display_name=display_name,
-        version_policy=version_policy,
-        git_repo_url=git_repo_url,
-        git_branch=git_branch,
-        obs_api_url=obs_api_url,
-        obs_web_url=obs_web_url,
-        obs_project=obs_project,
-        targets=MappingProxyType(targets),
-        spec_macro_packages=spec_macro_packages,
-        fingerprint=fingerprint,
+        display_name=required_field(raw, "display_name", context, require_trimmed_str),
+        version_policy=required_field(raw, "version_policy", context, _parse_version_policy),
+        git_repo_url=required_field(raw, "git_repo_url", context, _parse_git_ref_or_repo),
+        git_branch=required_field(raw, "git_branch", context, _parse_git_ref_or_repo),
+        obs_api_url=required_field(raw, "obs_api_url", context, _parse_obs_base_url),
+        obs_web_url=optional_field(raw, "obs_web_url", context, _parse_obs_base_url, None),
+        obs_project=required_field(raw, "obs_project", context, require_trimmed_str),
+        targets=required_field(raw, "targets", context, _parse_targets),
+        spec_macro_packages=optional_field(
+            raw, "spec_macro_packages", context, _parse_package_tuple, ()
+        ),
     )
 
 

@@ -21,6 +21,7 @@ from lookout.config._common import (
     canonical_digest,
     is_table,
     require_table,
+    validate_package_name,
 )
 from lookout.config.overlay import (
     filter_enabled_streams,
@@ -28,7 +29,7 @@ from lookout.config.overlay import (
     merge_stream_tables,
     validate_overlay_sections,
 )
-from lookout.config.packages import PackagePolicy, parse_packages
+from lookout.config.packages import PackagePolicy, PackageRules, parse_packages
 from lookout.config.streams import StreamConfig, parse_streams
 from lookout.config.versions import VersionTrack, apply_version_overrides, parse_versions
 
@@ -43,10 +44,25 @@ class ResolvedCatalog:
     """Validated, deeply immutable snapshot of streams, package policies, and version tracks."""
 
     streams: Mapping[str, StreamConfig]
-    packages: Mapping[str, PackagePolicy]
+    packages: Mapping[str, PackageRules]
     tracks: Mapping[str, VersionTrack]
     track_options: Mapping[str, ScalarValue]
     catalog_digest: str
+
+    def policy_for(
+        self,
+        package_name: str,
+        stream_id: str | None = None,
+    ) -> PackagePolicy:
+        """Return the effective single-stream or shared PackagePolicy for package_name."""
+        validate_package_name(package_name, "policy_for.package_name")
+        if stream_id is not None and stream_id not in self.streams:
+            raise ConfigError(f"policy_for.stream_id: unknown active stream '{stream_id}'")
+
+        rules = self.packages.get(package_name)
+        if rules is None:
+            return PackagePolicy(package_name=package_name, comparison_track=package_name)
+        return rules.resolve(stream_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,29 +103,57 @@ def parse_toml_bytes(raw_bytes: bytes, path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: invalid TOML syntax: {err}") from err
 
 
-def validate_declared_tracks(
-    packages: Mapping[str, PackagePolicy],
+def _check_declared_tracks(
+    pkg_name: str,
+    policy: PackagePolicy,
+    raw_entry: Mapping[str, Any],
+    tracks: Mapping[str, VersionTrack],
+    context: str,
+) -> None:
+    raw_compare = raw_entry.get("compare")
+    if isinstance(raw_compare, str) and raw_compare not in tracks:
+        raise ConfigError(
+            f"{context}: package '{pkg_name}' references unknown track '{raw_compare}'"
+        )
+    if "watch" in raw_entry:
+        for track_id in policy.watch:
+            if track_id not in tracks:
+                raise ConfigError(
+                    f"{context}: package '{pkg_name}' references unknown track '{track_id}'"
+                )
+
+
+def validate_declared_policies(
+    packages: Mapping[str, PackageRules],
     declared_raw: Mapping[str, Any],
+    streams: Mapping[str, StreamConfig],
     tracks: Mapping[str, VersionTrack],
     source_context: Path | str,
 ) -> None:
-    """Ensure every compare and watch track explicitly declared in declared_raw exists."""
+    """Ensure declared branch IDs and compare/watch tracks exist in streams and tracks."""
     # Checking only newly declared bindings rejects typos in base and overlay while
     # allowing explicit [versions] '<track> = false' removals to leave base bindings untracked.
+    ctx = str(source_context)
     for pkg_name, raw_entry in declared_raw.items():
         if not is_table(raw_entry):
             continue
-        raw_compare = raw_entry.get("compare")
-        if isinstance(raw_compare, str) and raw_compare not in tracks:
-            raise ConfigError(
-                f"{source_context}: package '{pkg_name}' references unknown track '{raw_compare}'"
-            )
-        if "watch" in raw_entry:
-            for track_id in packages[pkg_name].watch:
-                if track_id not in tracks:
+        rules = packages[pkg_name]
+        _check_declared_tracks(pkg_name, rules.shared, raw_entry, tracks, ctx)
+        raw_branches = raw_entry.get("branches")
+        if is_table(raw_branches):
+            for stream_id, raw_branch in raw_branches.items():
+                if stream_id not in streams:
                     raise ConfigError(
-                        f"{source_context}: package '{pkg_name}' references "
-                        f"unknown track '{track_id}'"
+                        f"{ctx}: package '{pkg_name}' references "
+                        f"unknown branch stream '{stream_id}'"
+                    )
+                if is_table(raw_branch):
+                    _check_declared_tracks(
+                        pkg_name,
+                        rules.branches[stream_id],
+                        raw_branch,
+                        tracks,
+                        f"{ctx} (branch '{stream_id}')",
                     )
 
 
@@ -119,7 +163,7 @@ def _read_only_view[V](mapping: Mapping[str, V]) -> Mapping[str, V]:
 
 def assemble_resolved_catalog(
     streams: Mapping[str, StreamConfig],
-    packages: Mapping[str, PackagePolicy],
+    packages: Mapping[str, PackageRules],
     tracks: Mapping[str, VersionTrack],
     track_options: Mapping[str, ScalarValue],
 ) -> ResolvedCatalog:
@@ -159,7 +203,7 @@ def decode_base_catalog(
     streams = parse_streams(raw_streams, streams_source)
     tracks, track_options = parse_versions(raw_versions, versions_source)
     packages = parse_packages(raw_packages, packages_source)
-    validate_declared_tracks(packages, raw_packages, tracks, packages_source)
+    validate_declared_policies(packages, raw_packages, streams, tracks, packages_source)
     return BaseCatalog(
         catalog=assemble_resolved_catalog(streams, packages, tracks, track_options),
         raw_streams=_read_only_view(raw_streams),
@@ -190,14 +234,18 @@ def apply_overlay(
         return base.catalog
 
     cat = base.catalog
-    streams, packages = cat.streams, cat.packages
+    all_streams = cat.streams
+    packages = cat.packages
     tracks, track_options = cat.tracks, cat.track_options
 
     if patch_streams:
-        streams = parse_streams(merge_stream_tables(base.raw_streams, patch_streams), source_ctx)
+        all_streams = parse_streams(
+            merge_stream_tables(base.raw_streams, patch_streams), source_ctx
+        )
+    streams = all_streams
     if enabled_streams is not None:
         streams = filter_enabled_streams(
-            streams, enabled_streams, f"{source_ctx}: runtime.enabled_streams"
+            all_streams, enabled_streams, f"{source_ctx}: runtime.enabled_streams"
         )
     if patch_versions:
         tracks, track_options = apply_version_overrides(
@@ -207,7 +255,7 @@ def apply_overlay(
         packages = parse_packages(
             merge_package_tables(base.raw_packages, patch_packages), source_ctx
         )
-        validate_declared_tracks(packages, patch_packages, tracks, source_ctx)
+        validate_declared_policies(packages, patch_packages, all_streams, tracks, source_ctx)
 
     return assemble_resolved_catalog(streams, packages, tracks, track_options)
 

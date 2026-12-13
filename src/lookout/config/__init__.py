@@ -15,7 +15,7 @@ the caller owns input invariants.
 from lookout.config._common import ConfigError, ConfigValue, ScalarValue, canonical_digest
 from lookout.config.catalog import ResolvedCatalog, load_catalog_dir
 from lookout.config.manager import CatalogManager, atomic_write_bytes
-from lookout.config.packages import PackagePolicy
+from lookout.config.packages import PackagePolicy, PackageRules
 from lookout.config.runtime import RuntimeSettings, SecretToken
 from lookout.config.streams import BuildTarget, StreamConfig, VersionPolicy
 from lookout.config.versions import VersionTrack
@@ -26,6 +26,7 @@ __all__ = [
     "ConfigError",
     "ConfigValue",
     "PackagePolicy",
+    "PackageRules",
     "ResolvedCatalog",
     "RuntimeSettings",
     "ScalarValue",

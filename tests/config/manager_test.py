@@ -135,7 +135,7 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
     packages_note = packages_unlinked.replace('"v1 note"', '"operator updated note"')
     atomic_write_bytes(hot_dir / "packages.toml", packages_note.encode("utf-8"))
     assert manager.reload_if_changed() == (False, set())
-    assert manager.current.packages["openssl"].notes == "operator updated note"
+    assert manager.current.policy_for("openssl").notes == "operator updated note"
 
     # Overlay-only policy edits reload cleanly while base files stay untouched.
     atomic_write_bytes(
@@ -146,8 +146,8 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
         ).encode(),
     )
     assert manager.reload_if_changed() == (True, {"openssl"})
-    assert manager.current.packages["openssl"].comparison_track is None
-    assert manager.current.packages["openssl"].watch == ("glibc@commits",)
+    assert manager.current.policy_for("openssl").comparison_track is None
+    assert manager.current.policy_for("openssl").watch == ("glibc@commits",)
 
     # Editing the primary track when comparison is disabled does not wake comparison,
     # whereas editing its explicit watch track still wakes {"openssl"}.
@@ -177,7 +177,7 @@ def test_catalog_manager_hot_reloads_tracks_policies_and_retains_snapshot_on_err
     assert {"glibc", "msgspec", "openssl"} <= affected
     assert "falling back to built-in catalog" in caplog.text
     assert manager.current.tracks["openssl"].options["prefix"] == "v"
-    assert manager.current.packages["openssl"].comparison_track is None
+    assert manager.current.policy_for("openssl").comparison_track is None
     assert manager.settings.github_token.reveal() == canary_v2
 
     # Malformed IPv6 URL with embedded secret in hot streams.toml also falls back without leaking.
@@ -320,12 +320,12 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
 
     manager = CatalogManager(base_dir, overlay_path)
     assert manager.current.streams["creek"].targets["rva23"].label == "RVA23 Mirror"
-    assert manager.current.packages["openssl"].comparison_track is None
-    assert dict(manager.current.packages["openssl"].monitors["security"]) == {
+    assert manager.current.policy_for("openssl").comparison_track is None
+    assert dict(manager.current.policy_for("openssl").monitors["security"]) == {
         "vendor": "quictls",
         "product": "quictls",
     }
-    assert dict(manager.current.packages["openssl"].monitors["eol"]) == {
+    assert dict(manager.current.policy_for("openssl").monitors["eol"]) == {
         "product": "openssl",
         "cycle_parts": 2,
     }
@@ -349,10 +349,50 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
     )
     assert manager.reload_if_changed() == (True, {"openssl"})
     assert manager.current.streams["creek"].targets["rva23"].label == "RVA23"
-    assert manager.current.packages["openssl"].comparison_track == "openssl"
-    assert manager.current.packages["openssl"].monitors["security"]["product"] == "openssl"
+    assert manager.current.policy_for("openssl").comparison_track == "openssl"
+    assert manager.current.policy_for("openssl").monitors["security"]["product"] == "openssl"
 
     atomic_write_bytes(overlay_path, b"[runtime]\nlisten_port = 9000\n")
     assert manager.reload_if_changed() == (True, set())
     assert manager.current == pure_base
     assert manager.current.catalog_digest == pure_base.catalog_digest
+
+
+def test_reload_tracks_branch_specific_bindings_only_on_active_streams(tmp_path: Path) -> None:
+    streams = (
+        _STREAMS_TOML
+        + '\n["2027"]\ndisplay_name = "2027 LTS"\nversion_policy = "same_minor"\n'
+        + 'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "2027-lts"\n'
+        + 'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi:2027"\n\n'
+        + '["2027".targets.x86_64]\nlabel = "x86_64"\n'
+        + 'repository = "x86_64"\narchitecture = "x86_64"\n'
+    )
+    versions_v1 = (
+        'openssl = { source = "github", github = "openssl/openssl", prefix = "v" }\n'
+        '"openssl@3.0" = { source = "github", github = "openssl/openssl", prefix = "3.0-" }\n'
+    )
+    packages = (
+        '[openssl]\ntrack_label = "3.x"\n\n[openssl.branches."2027"]\ncompare = "openssl@3.0"\n'
+    )
+    base_dir = _write_catalog_dir(
+        tmp_path / "base",
+        streams=streams,
+        versions=versions_v1,
+        packages=packages,
+    )
+    overlay_path = tmp_path / "lookout.toml"
+    atomic_write_bytes(overlay_path, b"[runtime]\nlisten_port = 8080\n")
+
+    manager = CatalogManager(base_dir, overlay_path)
+    versions_v2 = versions_v1.replace('prefix = "3.0-"', 'prefix = "openssl-3.0-"')
+    atomic_write_bytes(base_dir / "versions.toml", versions_v2.encode("utf-8"))
+    assert manager.reload_if_changed() == (True, {"openssl"})
+
+    # Once runtime.enabled_streams disables 2027, changes to 2027-only track openssl@3.0
+    # update the track catalog digest without waking openssl on creek.
+    atomic_write_bytes(overlay_path, b'[runtime]\nenabled_streams = ["creek"]\n')
+    assert manager.reload_if_changed() == (True, set())
+
+    versions_v3 = versions_v2.replace('prefix = "openssl-3.0-"', 'prefix = "openssl-3.0-r2-"')
+    atomic_write_bytes(base_dir / "versions.toml", versions_v3.encode("utf-8"))
+    assert manager.reload_if_changed() == (True, set())

@@ -13,4 +13,5 @@ avahi = { source = "github", github = "avahi/avahi", use_latest_release = true, 
 glibc = { source = "anitya_stable", anitya_id = 5401, prefix = "v" }
 "glibc@commits" = { source = "gitea", gitea = "glibc/glibc-mirror", host = "forge.sourceware.org", branch = "master" }
 openssl = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-" }
+"openssl@3.0" = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-", include_regex = '^openssl-3\.0\.[0-9]+$' }
 python-msgspec = { source = "pypi", pypi = "msgspec" }

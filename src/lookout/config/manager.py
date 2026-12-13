@@ -26,7 +26,7 @@ from lookout.config.catalog import (
     read_regular_bytes,
 )
 from lookout.config.overlay import validate_overlay_sections
-from lookout.config.packages import PackagePolicy
+from lookout.config.packages import PackageRules
 from lookout.config.runtime import RuntimeSettings, parse_runtime_section
 from lookout.config.versions import VersionTrack
 
@@ -100,14 +100,29 @@ def _load_effective_base(
 
 
 def _changed_keys(
-    old_map: Mapping[str, PackagePolicy | VersionTrack],
-    new_map: Mapping[str, PackagePolicy | VersionTrack],
+    old_map: Mapping[str, PackageRules | VersionTrack],
+    new_map: Mapping[str, PackageRules | VersionTrack],
 ) -> set[str]:
     changed = set(old_map.keys() ^ new_map.keys())
     for key in old_map.keys() & new_map.keys():
         if old_map[key].fingerprint != new_map[key].fingerprint:
             changed.add(key)
     return changed
+
+
+def _rules_use_tracks(
+    rules: PackageRules,
+    streams: Mapping[str, Any],
+    changed_tracks: set[str],
+) -> bool:
+    candidates = (rules.resolve(sid) for sid in streams) if streams else (rules.shared,)
+    for policy in candidates:
+        track = policy.comparison_track
+        if (track is not None and track in changed_tracks) or not changed_tracks.isdisjoint(
+            policy.watch
+        ):
+            return True
+    return False
 
 
 def _diff_affected_packages(old: ResolvedCatalog, new: ResolvedCatalog) -> set[str]:
@@ -118,11 +133,8 @@ def _diff_affected_packages(old: ResolvedCatalog, new: ResolvedCatalog) -> set[s
 
     # Added, deleted, or modified policies are already in affected; remaining policies
     # have identical bindings, and '@'-qualified auxiliary tracks never bind implicitly.
-    for pkg_name, policy in new.packages.items():
-        track = policy.comparison_track
-        if (track is not None and track in changed_tracks) or not changed_tracks.isdisjoint(
-            policy.watch
-        ):
+    for pkg_name, rules in new.packages.items():
+        if _rules_use_tracks(rules, new.streams, changed_tracks):
             affected.add(pkg_name)
 
     affected.update(
