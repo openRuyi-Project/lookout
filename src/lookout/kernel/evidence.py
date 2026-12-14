@@ -182,8 +182,8 @@ class ObservationWrite:
     """Per-package domain observation addressed strictly by (stream_id, name) business identity.
 
     Asynchronous publishers must verify input_fingerprint against the live catalog before commit.
-    Setting in_flight=True (or expected_spec_commit) drops late results cleanly if the target
-    package was pruned or moved to a different SPEC commit while the probe was running.
+    in_flight=True drops writes only when the target package was pruned; supply
+    expected_spec_commit to also drop results from superseded SPEC commits.
     """
 
     stream_id: str
