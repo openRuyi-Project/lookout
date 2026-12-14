@@ -29,15 +29,17 @@ If a read-only mount blocks `<db_path>-shm` creation after a clean shutdown, `op
 
 ### Connection Validation and Fault Behavior
 
-`open_writer()` inspects an existing file in read-only mode before enabling `WAL` or executing DDL.
-Invalid files fail without altering file bytes, `journal_mode`, or `-wal` / `-shm` sidecars.
+`open_writer()` inspects an existing file before switching non-WAL databases into `WAL` or executing DDL.
+Rejected files leave the primary `<db_path>` bytes untouched (and keep `journal_mode` unchanged on non-WAL files, though SQLite's engine may materialize `-wal` / `-shm` sidecars when inspecting a file already flagged as `WAL`).
 
 | Database State on Disk | `open_writer(db_path)` | `open_reader(db_path)` |
 | :--- | :--- | :--- |
 | Missing file or `0`-byte empty file (`user_version = 0`, no tables) | Creates parent directories, switches to `WAL`, initializes Schema v1, sets `revision = 0`. | Raises `StorageError`. |
-| Non-empty file with `user_version = 0` and foreign tables | Raises `StorageError` without modifying file bytes or `journal_mode`. | Raises `StorageError`. |
-| `PRAGMA user_version != 1`, missing tables, or missing `package_projection.has_active_observation` | Raises `StorageError` without modifying file bytes or `journal_mode`. | Raises `StorageError`. |
+| Non-empty file with `user_version = 0` and foreign tables | Raises `StorageError` without modifying `<db_path>` bytes or `journal_mode`. | Raises `StorageError`. |
+| `PRAGMA user_version != 1`, missing required tables, missing `package_projection.has_active_observation`, or missing required capability index names (`idx_capabilities_providers` and `idx_capabilities_consumers` partial indexes, plus `idx_capabilities_pkg`) | Raises `StorageError` without modifying `<db_path>` bytes. | Raises `StorageError`. |
 | Initialized Schema v1 database | Opens `WAL` writer (`synchronous = NORMAL`, `foreign_keys = ON`, `trusted_schema = OFF`). | Opens read-only connection (`mode=ro`, `query_only = ON`, `trusted_schema = OFF`). |
+
+Because Lookout NextGen is pre-release and all SQLite state is derived from upstream Git, OBS, and monitor probes, pre-release development databases created with earlier Schema v1 layouts are detected by required table, column, and index names (`recreate database`) rather than carrying full DDL introspection or in-place migration code.
 
 ## 2. Online Backup and Recovery
 
@@ -137,7 +139,19 @@ If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBA
 ### Stream Sync and Inventory Isolation
 
 * **Stream preservation**: `sync_catalog_streams(conn, catalog, prune_missing=False)` updates active streams idempotently, preserves `streams.git_head_commit` unless `git_repo_url` or `git_branch` changes, and retains rows for temporarily disabled streams. Passing `prune_missing=True` deletes absent streams (`ON DELETE CASCADE` plus `trg_packages_fts_delete` cleans child rows and `package_fts`) and reconciles `meta_state.dirty_count` and `meta_state.next_stale_at`.
-* **SPEC vs OBS isolation**: `PackageSourceWrite` never deletes `package_builds`. `PackageBuildWrite` never overwrites `spec_commit` or `package_capabilities`. By default (`replace_all_targets=False`), `PackageBuildWrite` upserts only supplied targets. Set `replace_all_targets=True` only when committing a full target snapshot. Resubmitting unchanged target build states performs zero `package_builds` row updates (the `write_tx()` commit still advances `meta_state.revision`), skips projection rebuilds, and triggers zero downstream invalidations.
+* **SPEC vs OBS ownership isolation**: `PackageSourceWrite` never deletes `package_builds`. `PackageBuildWrite` never overwrites `spec_commit` or `package_capabilities`. By default (`replace_all_targets=False`), `PackageBuildWrite` upserts only supplied targets; set `replace_all_targets=True` only when committing a full target snapshot. Within one `commit_package_batch()` call, each `(stream_id, name, target_id)` may appear at most once across `builds` (and `replace_all_targets=True` cannot be combined with another `PackageBuildWrite` for the same package). Resubmitting unchanged target build states performs zero `package_builds` row updates (the `write_tx()` commit still advances `meta_state.revision`), skips projection rebuilds, and triggers zero downstream invalidations.
+* **`PackageSourceWrite` capability completeness** (`CapabilitySpec.target_id` always binds an explicit concrete build target; identical target profiles share evaluation in `SandboxPool` without collapsing persisted target identities):
+
+| Input Condition | `package_capabilities` Storage Behavior |
+| :--- | :--- |
+| `capabilities=None`, `spec_commit` unchanged | Keeps existing capability rows untouched. |
+| `spec_commit` changed (`capabilities=None` or partial) | Drops unverified prior-commit rows from the live graph (absence from the live graph is not a zero-dependency claim; observation evidence retains history and health). |
+| `capabilities` provided, `evaluated_targets=None` | Replaces the complete capability snapshot across all targets. |
+| `capabilities` provided, `evaluated_targets={...}` | Replaces rows only for targets in `evaluated_targets`. |
+| Target in `evaluated_targets` has zero `capabilities` entries | Clears stored capability rows for that target. |
+| Target failed evaluation (omitted from `evaluated_targets`, same `spec_commit`) | Retains prior capability rows for that target without interpreting failure as zero dependencies. |
+| `evaluated_targets=set()`, same `spec_commit`, no removed target | Preserves existing rows untouched with zero capability table rewrites. |
+| `active_targets={...}` excludes a retired target | Prunes stored capability rows belonging to removed stream targets regardless of `sync_catalog_streams` ordering. |
 * **In-flight staleness guards**: External callers address packages strictly by `(stream_id, name)`. Staleness protection splits across three distinct checks:
   * **Deleted package (`in_flight=True`)**: Drops writes targeting a missing package (`dropped_stale_count`) instead of raising `StorageError`. On its own, `in_flight=True` does not check `spec_commit`.
   * **Superseded SPEC commit (`expected_spec_commit`)**: Implies `in_flight=True` and also drops writes when `packages.spec_commit` differs from `expected_spec_commit` (`dropped_stale_count`). Within one batch, paired `PackageBuildWrite` and `ObservationWrite(domain="obs_build")` entries for the same package share one atomic precondition and reject conflicting `expected_spec_commit` values.
@@ -151,14 +165,15 @@ If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBA
 | Write Kind | Prior Row Match | Stored `check_state` | Payload & Timestamp Effect | `failure_count` |
 | :--- | :--- | :--- | :--- | :--- |
 | `fresh` | Any or none | `'ok'` | Replaces JSON payload, sets `observed_at = checked_at = ts`, sets `stale_at = ts + stale_after_sec` (or `NULL` if `0` on observations). | `0` |
-| `revalidated` | Must exist with non-null JSON and matching `input_fingerprint` (else raises `StorageError`) | `'ok'` | Preserves `observed_at` and JSON payload, advances `checked_at = ts` and `stale_at = ts + stale_after_sec`. Skips `FTS5` rebuilds and downstream cascades. | `0` |
+| `revalidated` | Must exist with non-null JSON and matching `input_fingerprint` (else raises `StorageError`) | `'ok'` | Preserves `observed_at` and JSON payload, advances `checked_at = ts` and `stale_at = ts + stale_after_sec`. Skips `FTS5` rebuilds. Skips downstream cascades when prior `check_state` was already `'ok'`; revalidating a `'degraded'` `rpm_spec` or `obs_build` observation back to `'ok'` schedules downstream re-evaluation across all provided targets. | `0` |
 | `failed` | Prior non-null JSON exists with **matching** `input_fingerprint` | `'degraded'` | Retains prior JSON payload, `fact_state`, `observed_at`, and `stale_at`. Records `last_error`. | `failure_count + 1` |
 | `failed` | No prior JSON, or `input_fingerprint` **changed** | `'error'` | Clears stale JSON payload, `observed_at`, `stale_at`, and `etag` so old evidence is never relabeled under a new input identity. | `1` on new `input_fingerprint`; `failure_count + 1` on repeated failures of that same `input_fingerprint` |
 | `inactive` | Any or none (`observations` only) | `'untracked'` or `'not_applicable'` | Clears `fact_json` and `stale_at = NULL`. Excluded from `has_active_observation` and `has_check_error`. | `0` |
 
 ### Bounded Capability Fan-Out
 
-Provider mutations (SPEC capability edits, version/commit changes, changed `PackageBuildWrite` rows, or non-revalidated `rpm_spec` / `obs_build` observations) schedule consumer `requires` re-evaluation without rewriting unchanged consumer projections:
+Provider mutations schedule consumer `requires` re-evaluation without rewriting unchanged consumer projections.
+Changed `PackageBuildWrite` rows (insertions, state transitions, or `replace_all_targets=True` deletions, including batches paired with `ObservationWrite.fresh(domain="obs_build")` on an already-healthy observation) scope invalidation strictly to the changed `target_id`s; package-level observation health or standalone `fact_state` transitions (`failed`, `inactive`, recovery from non-`'ok'`, or standalone `rpm_spec` / `obs_build` writes) invalidate all provided targets of that package:
 
 * **Distinct-package unit**: Consumer discovery deduplicates `pkg_id` per capability before applying `FANOUT_INLINE_LIMIT` or `DIRTY_DRAIN_BATCH_SIZE`, so packages declaring multiple version constraints or relations on the same capability never truncate fan-out slices.
 * **Inline path (`|D| <= FANOUT_INLINE_LIMIT`)**: `commit_package_batch()` pulls `observations.next_due_at` forward to `ts` for active future `requires` observations (`next_due_at > ts`) and reports the exact number of rows advanced in `invalidated_downstream_count`.

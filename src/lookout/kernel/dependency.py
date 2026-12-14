@@ -7,7 +7,8 @@
 """Capability degree invariants, non-starving cursor fan-out, and dependency due scheduling."""
 
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Final
 
 from lookout.kernel.db import (
@@ -23,26 +24,6 @@ type CapabilityEdge = tuple[str, str, str]
 
 FANOUT_INLINE_LIMIT: Final[int] = 64
 DIRTY_DRAIN_BATCH_SIZE: Final[int] = 500
-_CONSUMER_RELATIONS: Final[tuple[str, str]] = ("requires_build", "requires_run")
-
-_SKIP_SCAN_TARGETS_SQL: Final[str] = """
-WITH RECURSIVE distinct_targets(tid) AS (
-    SELECT (
-        SELECT target_id FROM package_capabilities
-        WHERE stream_id = ? AND capability_name = ? AND relation = ?
-        ORDER BY target_id ASC LIMIT 1
-    )
-    UNION ALL
-    SELECT (
-        SELECT target_id FROM package_capabilities
-        WHERE stream_id = ? AND capability_name = ? AND relation = ?
-          AND target_id > distinct_targets.tid
-        ORDER BY target_id ASC LIMIT 1
-    )
-    FROM distinct_targets WHERE distinct_targets.tid IS NOT NULL
-)
-SELECT tid FROM distinct_targets WHERE tid IS NOT NULL
-"""
 
 
 def collect_package_capabilities(
@@ -50,18 +31,27 @@ def collect_package_capabilities(
     pkg_ids: Sequence[int],
     changed_provides: set[CapabilityEdge],
     changed_requires: set[CapabilityEdge] | None = None,
+    *,
+    target_scope: Mapping[int, AbstractSet[str] | None] | None = None,
 ) -> None:
     """Collect provides and optional requires edges for pkg_ids via covering index."""
+    relation_filter = " AND relation = 'provides'" if changed_requires is None else ""
     for start in range(0, len(pkg_ids), SQL_CHUNK_SIZE):
         chunk = pkg_ids[start : start + SQL_CHUNK_SIZE]
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
-            f"SELECT relation, stream_id, capability_name, target_id FROM package_capabilities "
-            f"WHERE pkg_id IN ({placeholders})",
+            f"SELECT pkg_id, relation, stream_id, capability_name, target_id "
+            f"FROM package_capabilities WHERE pkg_id IN ({placeholders}){relation_filter}",
             tuple(chunk),
         ).fetchall()
         for row in rows:
-            edge = (str(row["stream_id"]), str(row["capability_name"]), str(row["target_id"]))
+            pid = int(row["pkg_id"])
+            tid = str(row["target_id"])
+            if target_scope is not None:
+                allowed = target_scope.get(pid)
+                if allowed is not None and tid not in allowed:
+                    continue
+            edge = (str(row["stream_id"]), str(row["capability_name"]), tid)
             if str(row["relation"]) == "provides":
                 changed_provides.add(edge)
             elif changed_requires is not None:
@@ -83,9 +73,8 @@ def query_reverse_dep_counts(
             JOIN package_capabilities AS req
               ON req.stream_id = prov.stream_id
              AND req.capability_name = prov.capability_name
+             AND req.target_id = prov.target_id
              AND req.relation IN ('requires_build', 'requires_run')
-             AND (prov.target_id = 'all' OR req.target_id = 'all'
-                  OR req.target_id = prov.target_id)
             WHERE prov.pkg_id IN ({placeholders})
               AND prov.relation = 'provides' AND req.pkg_id != prov.pkg_id
             GROUP BY prov.pkg_id
@@ -93,22 +82,6 @@ def query_reverse_dep_counts(
             tuple(chunk_ids),
         )
     }
-
-
-def _discover_consumer_branches(
-    conn: sqlite3.Connection,
-    stream_id: str,
-    cap_name: str,
-    prov_target: str,
-) -> list[tuple[str, str]]:
-    if prov_target != "all":
-        return [(rel, tid) for rel in _CONSUMER_RELATIONS for tid in ("all", prov_target)]
-    branches: list[tuple[str, str]] = []
-    for rel in _CONSUMER_RELATIONS:
-        params = (stream_id, cap_name, rel, stream_id, cap_name, rel)
-        for row in conn.execute(_SKIP_SCAN_TARGETS_SQL, params):
-            branches.append((rel, str(row[0])))
-    return branches
 
 
 def _scan_consumer_slice(
@@ -120,32 +93,15 @@ def _scan_consumer_slice(
     after_pkg_id: int,
     limit: int,
 ) -> list[int]:
-    """Page sorted distinct consumer pkg_ids using finite index seeks on idx_capabilities_lookup."""
-    branches = _discover_consumer_branches(conn, stream_id, cap_name, prov_target)
-    if not branches:
-        return []
-    if len(branches) == 1:
-        rel, tid = branches[0]
-        rows = conn.execute(
-            "SELECT DISTINCT pkg_id FROM package_capabilities "
-            "WHERE stream_id = ? AND capability_name = ? AND relation = ? "
-            "AND target_id = ? AND pkg_id > ? ORDER BY pkg_id ASC LIMIT ?",
-            (stream_id, cap_name, rel, tid, after_pkg_id, limit),
-        ).fetchall()
-        return [int(r[0]) for r in rows]
-
-    subqueries: list[str] = []
-    params: list[object] = []
-    for rel, tid in branches:
-        subqueries.append(
-            "SELECT pkg_id FROM (SELECT DISTINCT pkg_id FROM package_capabilities "
-            "WHERE stream_id = ? AND capability_name = ? AND relation = ? "
-            "AND target_id = ? AND pkg_id > ? ORDER BY pkg_id ASC LIMIT ?)"
-        )
-        params.extend((stream_id, cap_name, rel, tid, after_pkg_id, limit))
-    params.append(limit)
-    union_sql = f"SELECT pkg_id FROM ({' UNION '.join(subqueries)}) ORDER BY pkg_id ASC LIMIT ?"
-    return [int(r[0]) for r in conn.execute(union_sql, tuple(params)).fetchall()]
+    """Page sorted distinct consumer pkg_ids via covering index idx_capabilities_consumers."""
+    rows = conn.execute(
+        "SELECT DISTINCT pkg_id FROM package_capabilities "
+        "WHERE stream_id = ? AND capability_name = ? AND target_id = ? "
+        "AND relation IN ('requires_build', 'requires_run') "
+        "AND pkg_id > ? ORDER BY pkg_id ASC LIMIT ?",
+        (stream_id, cap_name, prov_target, after_pkg_id, limit),
+    ).fetchall()
+    return [int(r[0]) for r in rows]
 
 
 def probe_downstream_dependents(
@@ -223,19 +179,12 @@ def refresh_upstream_reverse_dep_counts(
         return
     provider_ids: set[int] = set()
     for stream_id, cap_name, target_id in changed_requires_topo:
-        if target_id == "all":
-            rows = conn.execute(
-                "SELECT pkg_id FROM package_capabilities "
-                "WHERE stream_id = ? AND capability_name = ? AND relation = 'provides'",
-                (stream_id, cap_name),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT pkg_id FROM package_capabilities "
-                "WHERE stream_id = ? AND capability_name = ? AND relation = 'provides' "
-                "AND target_id IN ('all', ?)",
-                (stream_id, cap_name, target_id),
-            ).fetchall()
+        rows = conn.execute(
+            "SELECT pkg_id FROM package_capabilities "
+            "WHERE stream_id = ? AND capability_name = ? AND target_id = ? "
+            "AND relation = 'provides'",
+            (stream_id, cap_name, target_id),
+        ).fetchall()
         for row in rows:
             pid = int(row[0])
             if pid not in rev_count_computed_pkgs:

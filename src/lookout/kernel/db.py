@@ -38,6 +38,13 @@ _REQUIRED_SCHEMA_TABLES: Final[frozenset[str]] = frozenset(
         "package_fts",
     }
 )
+_REQUIRED_SCHEMA_INDEXES: Final[frozenset[str]] = frozenset(
+    {
+        "idx_capabilities_providers",
+        "idx_capabilities_consumers",
+        "idx_capabilities_pkg",
+    }
+)
 
 # Keep fixed-width filter columns ahead of trailing variable-length JSON payloads
 # on standard ROWID tables to minimize B-tree overflow and metadata scan offsets.
@@ -139,8 +146,14 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     )
     """,
     (
-        "CREATE INDEX idx_capabilities_lookup "
-        "ON package_capabilities (stream_id, capability_name, relation, target_id, pkg_id)"
+        "CREATE INDEX idx_capabilities_providers "
+        "ON package_capabilities (stream_id, capability_name, target_id, pkg_id) "
+        "WHERE relation = 'provides'"
+    ),
+    (
+        "CREATE INDEX idx_capabilities_consumers "
+        "ON package_capabilities (stream_id, capability_name, target_id, pkg_id, relation) "
+        "WHERE relation IN ('requires_build', 'requires_run')"
     ),
     (
         "CREATE INDEX idx_capabilities_pkg "
@@ -345,6 +358,7 @@ def _inspect_database_state(conn: sqlite3.Connection, db_path: Path) -> bool:
             f"(missing table {sorted(missing)[0]!r}); recreate database"
         )
     _verify_projection_columns(conn, db_path)
+    _verify_required_indexes(conn, db_path)
     return True
 
 
@@ -354,6 +368,18 @@ def _verify_projection_columns(conn: sqlite3.Connection, db_path: Path) -> None:
         raise StorageError(
             f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
             "(missing column 'package_projection.has_active_observation'); recreate database"
+        )
+
+
+def _verify_required_indexes(conn: sqlite3.Connection, db_path: Path) -> None:
+    present_idx = {
+        str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
+    }
+    missing_idx = _REQUIRED_SCHEMA_INDEXES - present_idx
+    if missing_idx:
+        raise StorageError(
+            f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
+            f"(missing index {sorted(missing_idx)[0]!r}); recreate database"
         )
 
 

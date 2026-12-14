@@ -10,6 +10,7 @@ import json
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final, cast
@@ -354,11 +355,27 @@ def materialize_packages(
     return total, rev_count_computed
 
 
+def _check_unique_batch_build_targets(builds: Sequence[PackageBuildWrite]) -> None:
+    seen_targets: dict[tuple[str, str], set[str]] = defaultdict(set)
+    full_snapshots: set[tuple[str, str]] = set()
+    for b_write in builds:
+        key = (b_write.stream_id, b_write.name)
+        prior = seen_targets[key]
+        if key in full_snapshots or (b_write.replace_all_targets and prior):
+            raise StorageError(f"conflicting PackageBuildWrite snapshot scope for {key!r}")
+        if not prior.isdisjoint(b_write.target_builds):
+            raise StorageError(f"duplicate target_id in PackageBuildWrite batch for {key!r}")
+        prior.update(b_write.target_builds)
+        if b_write.replace_all_targets:
+            full_snapshots.add(key)
+
+
 def _collect_obs_preconditions(
     builds: Sequence[PackageBuildWrite],
     observations: Sequence[ObservationWrite],
 ) -> dict[tuple[str, str], tuple[bool, str | None]]:
     """Compute one unified validity condition per package for OBS builds + obs_build facts."""
+    _check_unique_batch_build_targets(builds)
     in_flight_by_key: dict[tuple[str, str], bool] = {}
     commits_by_key: dict[tuple[str, str], set[str]] = defaultdict(set)
 
@@ -514,6 +531,60 @@ def _propagate_dependency_invalidation(
     return self_count, enqueue_dirty_capabilities(conn, changed_provides, ts)
 
 
+def _read_prior_cascade_states(
+    conn: sqlite3.Connection,
+    live_obs: Sequence[tuple[int, ObservationWrite]],
+    paired_pkgs: AbstractSet[int],
+) -> dict[tuple[int, str], tuple[str, str]]:
+    probe_ids = sorted(
+        {
+            pid
+            for pid, obs in live_obs
+            if obs.domain in _CASCADE_DOMAINS
+            and (obs.kind == "revalidated" or (obs.kind == "fresh" and pid in paired_pkgs))
+        }
+    )
+    if not probe_ids:
+        return {}
+    prior: dict[tuple[int, str], tuple[str, str]] = {}
+    for start in range(0, len(probe_ids), SQL_CHUNK_SIZE):
+        chunk = probe_ids[start : start + SQL_CHUNK_SIZE]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT pkg_id, domain, check_state, fact_state FROM observations "
+            f"WHERE domain IN ('rpm_spec', 'obs_build') AND pkg_id IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall()
+        for row in rows:
+            prior[(int(row[0]), str(row[1]))] = (str(row[2]), str(row[3]))
+    return prior
+
+
+def _needs_full_package_cascade(
+    pkg_id: int,
+    obs: ObservationWrite,
+    *,
+    paired_spec_pkgs: AbstractSet[int],
+    paired_build_pkgs: AbstractSet[int],
+    provider_scope: Mapping[int, AbstractSet[str] | None],
+    prior_states: Mapping[tuple[int, str], tuple[str, str]],
+) -> bool:
+    if obs.domain not in _CASCADE_DOMAINS:
+        return False
+    prior = prior_states.get((pkg_id, obs.domain))
+    if obs.kind == "revalidated":
+        return prior is not None and prior[0] != "ok"
+    if obs.kind != "fresh":
+        return True
+    if prior is None or prior[0] != "ok":
+        return True
+    if obs.domain == "obs_build":
+        return pkg_id not in paired_build_pkgs or (
+            pkg_id not in provider_scope and prior[1] != obs.fact_state
+        )
+    return pkg_id not in paired_spec_pkgs or prior[1] != obs.fact_state
+
+
 def _apply_live_writes(
     conn: sqlite3.Connection,
     *,
@@ -529,7 +600,9 @@ def _apply_live_writes(
     source_ids: dict[tuple[str, str], int] = {}
     dirty_projection_pkgs: set[int] = set()
     dirty_fts_pkgs: set[int] = set()
-    effects = SourceMutationEffects(set(), set(), set(), set(), set())
+    paired_spec_pkgs: set[int] = set()
+    paired_build_pkgs: set[int] = set()
+    effects = SourceMutationEffects(set(), set(), set(), set(), {})
 
     for ev_write in upstream_evidence:
         apply_upstream_write(conn, ev_write, ts)
@@ -540,26 +613,42 @@ def _apply_live_writes(
         pkg_id = apply_package_source_write(conn, src_write, effects, known_packages)
         source_ids[(src_write.stream_id, src_write.name)] = pkg_id
         dirty_projection_pkgs.add(pkg_id)
+        if src_write.capabilities is not None:
+            paired_spec_pkgs.add(pkg_id)
 
     obs_pkg_ids, live_obs, dropped = _resolve_batch_targets(
         conn, observations, obs_gates, known_packages
     )
     for b_write in builds:
         b_pkg_id = obs_pkg_ids.get((b_write.stream_id, b_write.name))
-        if b_pkg_id is not None and write_package_build_rows(conn, b_pkg_id, b_write):
-            dirty_projection_pkgs.add(b_pkg_id)
-            effects.provider_change_pkgs.add(b_pkg_id)
+        if b_pkg_id is not None:
+            paired_build_pkgs.add(b_pkg_id)
+            changed_targets = write_package_build_rows(conn, b_pkg_id, b_write)
+            if changed_targets:
+                dirty_projection_pkgs.add(b_pkg_id)
+                effects.mark_provider_scope(b_pkg_id, changed_targets)
 
+    prior_cascade = _read_prior_cascade_states(conn, live_obs, paired_spec_pkgs | paired_build_pkgs)
     for obs_pkg_id, obs_write in live_obs:
+        if _needs_full_package_cascade(
+            obs_pkg_id,
+            obs_write,
+            paired_spec_pkgs=paired_spec_pkgs,
+            paired_build_pkgs=paired_build_pkgs,
+            provider_scope=effects.provider_scope,
+            prior_states=prior_cascade,
+        ):
+            effects.mark_provider_scope(obs_pkg_id)
         if apply_observation_write(conn, obs_pkg_id, obs_write, ts):
             dirty_fts_pkgs.add(obs_pkg_id)
         dirty_projection_pkgs.add(obs_pkg_id)
-        if obs_write.domain in _CASCADE_DOMAINS and obs_write.kind != "revalidated":
-            effects.provider_change_pkgs.add(obs_pkg_id)
 
-    if effects.provider_change_pkgs:
+    if effects.provider_scope:
         collect_package_capabilities(
-            conn, sorted(effects.provider_change_pkgs), effects.changed_provides
+            conn,
+            sorted(effects.provider_scope),
+            effects.changed_provides,
+            target_scope=effects.provider_scope,
         )
     return source_ids, dirty_projection_pkgs, dirty_fts_pkgs, effects, dropped
 

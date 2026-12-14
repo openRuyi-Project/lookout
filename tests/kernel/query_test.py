@@ -48,14 +48,14 @@ def _seed_diverse_fixture(db_path: Path, catalog: ResolvedCatalog) -> None:
                     name="OpenSSL",
                     buildsystem="cmake",
                     packaged_version="3.5.1",
-                    capabilities=(CapabilitySpec("libcrypto.so.3", "provides"),),
+                    capabilities=(CapabilitySpec("libcrypto.so.3", "provides", "rva23"),),
                 ),
                 PackageSourceWrite(
                     stream_id="creek",
                     name="rust-openssl",
                     buildsystem="cargo",
                     packaged_version="0.10.70",
-                    capabilities=(CapabilitySpec("libcrypto.so.3", "requires_run"),),
+                    capabilities=(CapabilitySpec("libcrypto.so.3", "requires_run", "rva23"),),
                 ),
                 PackageSourceWrite(
                     stream_id="creek",
@@ -63,8 +63,8 @@ def _seed_diverse_fixture(db_path: Path, catalog: ResolvedCatalog) -> None:
                     buildsystem="custom",
                     packaged_version="1.24.1",
                     capabilities=(
-                        CapabilitySpec("go-compiler", "provides"),
-                        CapabilitySpec("libcrypto.so.3", "requires_build"),
+                        CapabilitySpec("go-compiler", "provides", "rva23"),
+                        CapabilitySpec("libcrypto.so.3", "requires_build", "rva23"),
                     ),
                 ),
                 PackageSourceWrite(
@@ -72,7 +72,7 @@ def _seed_diverse_fixture(db_path: Path, catalog: ResolvedCatalog) -> None:
                     name="jq",
                     buildsystem="autotools",
                     packaged_version="1.7.1",
-                    capabilities=(CapabilitySpec("go-compiler", "requires_build"),),
+                    capabilities=(CapabilitySpec("go-compiler", "requires_build", "rva23"),),
                 ),
                 PackageSourceWrite(
                     stream_id="creek",

@@ -220,16 +220,16 @@ def test_reverse_dep_count_stays_invariant_across_insert_order_mutual_cycles_and
                         stream_id="creek",
                         name="pkg-a",
                         capabilities=(
-                            CapabilitySpec("cap-x", "provides"),
-                            CapabilitySpec("cap-y", "requires_run"),
+                            CapabilitySpec("cap-x", "provides", "rva23"),
+                            CapabilitySpec("cap-y", "requires_run", "rva23"),
                         ),
                     ),
                     PackageSourceWrite(
                         stream_id="creek",
                         name="pkg-b",
                         capabilities=(
-                            CapabilitySpec("cap-y", "provides"),
-                            CapabilitySpec("cap-x", "requires_run"),
+                            CapabilitySpec("cap-y", "provides", "rva23"),
+                            CapabilitySpec("cap-x", "requires_run", "rva23"),
                         ),
                     ),
                 ),
@@ -248,7 +248,7 @@ def test_reverse_dep_count_stays_invariant_across_insert_order_mutual_cycles_and
                     PackageSourceWrite(
                         stream_id="creek",
                         name="pkg-a",
-                        capabilities=(CapabilitySpec("cap-x", "provides"),),
+                        capabilities=(CapabilitySpec("cap-x", "provides", "rva23"),),
                     ),
                 ),
                 fanout_limit=fanout_limit,
@@ -276,9 +276,11 @@ def test_reverse_dep_count_stays_invariant_across_insert_order_mutual_cycles_and
                     stream_id="creek",
                     name="openssl",
                     capabilities=(
-                        CapabilitySpec("libcrypto.so.3", "provides", target_id="all"),
+                        CapabilitySpec("libcrypto.so.3", "provides", target_id="rva23"),
+                        CapabilitySpec("libcrypto.so.3", "provides", target_id="rva20"),
+                        CapabilitySpec("libcrypto.so.3", "provides", target_id="x86_64"),
                         CapabilitySpec("libssl-riscv", "provides", target_id="rva23"),
-                        CapabilitySpec("libcrypto.so.3", "requires_run", target_id="all"),
+                        CapabilitySpec("libcrypto.so.3", "requires_run", target_id="rva23"),
                     ),
                 ),
             ),
@@ -293,8 +295,8 @@ def test_reverse_dep_count_stays_invariant_across_insert_order_mutual_cycles_and
                     stream_id="creek",
                     name="curl",
                     capabilities=(
-                        CapabilitySpec("libcrypto.so.3", "requires_build"),
-                        CapabilitySpec("libcrypto.so.3", "requires_run"),
+                        CapabilitySpec("libcrypto.so.3", "requires_build", target_id="rva23"),
+                        CapabilitySpec("libcrypto.so.3", "requires_run", target_id="x86_64"),
                     ),
                 ),
                 PackageSourceWrite(
@@ -354,18 +356,18 @@ def test_provider_change_schedules_downstream_requires_inline_and_via_nonstarvin
             PackageSourceWrite(
                 stream_id="creek",
                 name="glibc",
-                capabilities=(CapabilitySpec("libc.so.6", "provides"),),
+                capabilities=(CapabilitySpec("libc.so.6", "provides", "rva23"),),
             ),
             PackageSourceWrite(
                 stream_id="creek",
                 name="zlib",
-                capabilities=(CapabilitySpec("libz.so.1", "provides"),),
+                capabilities=(CapabilitySpec("libz.so.1", "provides", "rva23"),),
             ),
         ]
         for idx in range(70):
-            caps = [CapabilitySpec("libc.so.6", "requires_run")]
+            caps = [CapabilitySpec("libc.so.6", "requires_run", "rva23")]
             if idx < 3:
-                caps.append(CapabilitySpec("libz.so.1", "requires_run"))
+                caps.append(CapabilitySpec("libz.so.1", "requires_run", "rva23"))
             seed_pkgs.append(
                 PackageSourceWrite(
                     stream_id="creek",
@@ -590,19 +592,19 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
                     stream_id="creek",
                     name="hub",
                     spec_commit="v1",
-                    capabilities=(CapabilitySpec("x", "provides"),),
+                    capabilities=(CapabilitySpec("x", "provides", "rva23"),),
                 ),
                 PackageSourceWrite(
                     stream_id="creek",
                     name="b",
                     spec_commit="v1",
-                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                    capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
                 ),
                 PackageSourceWrite(
                     stream_id="creek",
                     name="c",
                     spec_commit="v1",
-                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                    capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
                 ),
             ),
             now=140,
@@ -647,7 +649,7 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
                     stream_id="creek",
                     name="hub",
                     spec_commit="v2",
-                    capabilities=(CapabilitySpec("x", "provides"),),
+                    capabilities=(CapabilitySpec("x", "provides", "rva23"),),
                 ),
             ),
             now=160,
@@ -754,7 +756,7 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
                     stream_id="creek",
                     name="hub",
                     spec_commit="v4",
-                    capabilities=(CapabilitySpec("x", "provides"),),
+                    capabilities=(CapabilitySpec("x", "provides", "rva23"),),
                 ),
             ),
             now=205,
@@ -773,7 +775,7 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
                     stream_id="creek",
                     name="hub",
                     spec_commit="v5",
-                    capabilities=(CapabilitySpec("unused-y", "provides"),),
+                    capabilities=(CapabilitySpec("unused-y", "provides", "rva23"),),
                 ),
             ),
             now=210,
@@ -788,7 +790,10 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
 
         # Consumer modifying its own requires declaration or deleting its last dependency edge
         # immediately schedules its own requires re-evaluation.
-        for next_caps, ts in (((CapabilitySpec("missing", "requires_run"),), 220), ((), 240)):
+        for next_caps, ts in (
+            ((CapabilitySpec("missing", "requires_run", "rva23"),), 220),
+            ((), 240),
+        ):
             commit_package_batch(
                 writer,
                 observations=(
@@ -849,16 +854,16 @@ def test_multi_constraint_consumers_never_truncate_distinct_package_fanout(
             PackageSourceWrite(
                 stream_id="creek",
                 name="hub",
-                capabilities=(CapabilitySpec("x", "provides"),),
+                capabilities=(CapabilitySpec("x", "provides", "rva23"),),
             )
         ]
         for idx, pkg_name in enumerate(names):
             caps = [
-                CapabilitySpec("x", "requires_run", version_constraint=">= 1.0"),
-                CapabilitySpec("x", "requires_run", version_constraint="< 3.0"),
+                CapabilitySpec("x", "requires_run", "rva23", version_constraint=">= 1.0"),
+                CapabilitySpec("x", "requires_run", "rva23", version_constraint="< 3.0"),
             ]
             if multi_relation and idx == 0:
-                caps.append(CapabilitySpec("x", "requires_build"))
+                caps.append(CapabilitySpec("x", "requires_build", "rva23"))
             sources.append(
                 PackageSourceWrite(stream_id="creek", name=pkg_name, capabilities=tuple(caps))
             )
@@ -928,14 +933,14 @@ def test_identical_build_resubmit_revalidation_and_anchor_short_circuit(
                     stream_id="creek",
                     name="hub",
                     spec_commit="v1",
-                    capabilities=(CapabilitySpec("x", "provides"),),
+                    capabilities=(CapabilitySpec("x", "provides", "rva23"),),
                 ),
                 *(
                     PackageSourceWrite(
                         stream_id="creek",
                         name=name,
                         spec_commit="v1",
-                        capabilities=(CapabilitySpec("x", "requires_run"),),
+                        capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
                     )
                     for name in consumers
                 ),
@@ -1017,14 +1022,32 @@ def test_identical_build_resubmit_revalidation_and_anchor_short_circuit(
         assert int(hub_stale) == 750
         assert query_due_dependency_checks(writer, stream_id="creek", now=155, limit=100) == []
 
-        # 3. Removing a target via replace_all_targets=True wakes all 65 downstream consumers.
-        shrunk = commit_package_batch(
+        # 3. Removing unreferenced target rva20 via replace_all_targets=True updates hub's
+        #    projection without waking rva23 consumers; deleting rva23 wakes all 65 consumers.
+        unreferenced_del = commit_package_batch(
             writer,
             builds=(
                 PackageBuildWrite(
                     stream_id="creek",
                     name="hub",
                     target_builds={"rva23": "succeeded"},
+                    replace_all_targets=True,
+                ),
+            ),
+            now=158,
+        )
+        assert unreferenced_del.inline_projected_count == 1
+        assert unreferenced_del.queued_dirty_count == 0
+        assert unreferenced_del.invalidated_downstream_count == 0
+        assert query_due_dependency_checks(writer, stream_id="creek", now=159, limit=100) == []
+
+        shrunk = commit_package_batch(
+            writer,
+            builds=(
+                PackageBuildWrite(
+                    stream_id="creek",
+                    name="hub",
+                    target_builds={"rva20": "succeeded"},
                     replace_all_targets=True,
                 ),
             ),
@@ -1139,12 +1162,12 @@ def test_identical_build_resubmit_revalidation_and_anchor_short_circuit(
                 PackageSourceWrite(
                     stream_id="creek",
                     name="untracked-pkg",
-                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                    capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
                 ),
                 PackageSourceWrite(
                     stream_id="creek",
                     name="disabled-pkg",
-                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                    capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
                 ),
             ),
             now=200,

@@ -207,6 +207,25 @@ def test_schema_guards_reject_corrupt_unversioned_or_future_databases_without_si
     _assert_rejected_db_untouched(old_proj_db, old_proj_bytes)
     assert list(backup_dir.iterdir()) == []
 
+    # Pre-release v1 database lacking split capability partial indexes fails closed at open time.
+    old_idx_db = tmp_path / "old_idx_v1.sqlite3"
+    seed_idx = open_writer(old_idx_db, now=50)
+    seed_idx.close()
+    raw_idx = sqlite3.connect(old_idx_db, autocommit=True)
+    raw_idx.execute("PRAGMA journal_mode = DELETE")
+    raw_idx.execute("DROP INDEX idx_capabilities_consumers")
+    raw_idx.close()
+    old_idx_bytes = old_idx_db.read_bytes()
+    for fn in (
+        lambda: open_writer(old_idx_db),
+        lambda: open_reader(old_idx_db),
+        lambda: backup_database(old_idx_db, backup_dir / "old_idx.sqlite3"),
+    ):
+        with pytest.raises(StorageError, match="missing index 'idx_capabilities_consumers'"):
+            fn()
+    _assert_rejected_db_untouched(old_idx_db, old_idx_bytes)
+    assert list(backup_dir.iterdir()) == []
+
 
 def test_write_tx_advances_revision_atomically_and_read_tx_holds_wal_snapshot(
     tmp_path: Path,
@@ -296,7 +315,7 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
             )
             writer.execute(
                 "INSERT INTO dirty_capabilities (stream_id, capability_name, target_id, queued_at) "
-                "VALUES ('creek', 'libz.so.1', 'all', 220)"
+                "VALUES ('creek', 'libz.so.1', 'rva23', 220)"
             )
             writer.execute(
                 """
@@ -327,7 +346,7 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
             )
             writer.execute(
                 "INSERT INTO dirty_capabilities (stream_id, capability_name, target_id, queued_at) "
-                "VALUES ('2027', 'libcrypto.so.3', 'all', 220)"
+                "VALUES ('2027', 'libcrypto.so.3', 'rva23', 220)"
             )
             writer.execute(
                 """
