@@ -527,6 +527,18 @@ def test_validation_and_failed_batch_leave_zero_persistent_side_effects(
             stale_after_sec=60,
             next_due_at=120,
         )
+    for overflow_json in ('{"v": 1e999}', '{"v": -1e999}'):
+        with pytest.raises(StorageError, match="finite float range"):
+            ObservationWrite.fresh(
+                stream_id="creek",
+                name="openssl",
+                domain="security",
+                fact_state="clean",
+                fact_json=overflow_json,
+                input_fingerprint="fp",
+                stale_after_sec=60,
+                next_due_at=120,
+            )
 
     writer = open_writer(tmp_path / "atomic.sqlite3", now=100)
     try:
@@ -816,5 +828,330 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
                 """
             ).fetchone()[0]
             assert b_due == ts
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("multi_relation", [False, True])
+@pytest.mark.parametrize("consumer_count", [64, 65])
+def test_multi_constraint_consumers_never_truncate_distinct_package_fanout(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+    multi_relation: bool,
+    consumer_count: int,
+) -> None:
+    db_file = tmp_path / f"edges_{int(multi_relation)}_{consumer_count}.sqlite3"
+    writer = open_writer(db_file, now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=100)
+        names = [f"p{idx:03d}" for idx in range(consumer_count)]
+        sources = [
+            PackageSourceWrite(
+                stream_id="creek",
+                name="hub",
+                capabilities=(CapabilitySpec("x", "provides"),),
+            )
+        ]
+        for idx, pkg_name in enumerate(names):
+            caps = [
+                CapabilitySpec("x", "requires_run", version_constraint=">= 1.0"),
+                CapabilitySpec("x", "requires_run", version_constraint="< 3.0"),
+            ]
+            if multi_relation and idx == 0:
+                caps.append(CapabilitySpec("x", "requires_build"))
+            sources.append(
+                PackageSourceWrite(stream_id="creek", name=pkg_name, capabilities=tuple(caps))
+            )
+        commit_package_batch(writer, sources=sources, now=100)
+        commit_package_batch(
+            writer,
+            observations=tuple(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=pkg_name,
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="fp-1",
+                    stale_after_sec=500,
+                    next_due_at=999,
+                )
+                for pkg_name in names
+            ),
+            now=110,
+        )
+
+        res = commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite(stream_id="creek", name="hub", capabilities=()),),
+            now=120,
+        )
+        drained = 0
+        while True:
+            step = drain_dirty_capabilities(writer, batch_size=20, now=121)
+            if step == 0:
+                break
+            drained += step
+
+        if consumer_count <= 64:
+            assert res.invalidated_downstream_count == 64
+            assert res.queued_dirty_count == 0
+            assert drained == 0
+        else:
+            assert res.invalidated_downstream_count == 0
+            assert res.queued_dirty_count == 1
+            assert drained == 65
+
+        due_names = {
+            name
+            for _, name in query_due_dependency_checks(
+                writer, stream_id="creek", now=122, limit=100
+            )
+        }
+        assert due_names == set(names)
+    finally:
+        writer.close()
+
+
+def test_identical_build_resubmit_revalidation_and_anchor_short_circuit(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = open_writer(tmp_path / "work.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=100)
+        consumers = [f"app-{idx:02d}" for idx in range(65)]
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="hub",
+                    spec_commit="v1",
+                    capabilities=(CapabilitySpec("x", "provides"),),
+                ),
+                *(
+                    PackageSourceWrite(
+                        stream_id="creek",
+                        name=name,
+                        spec_commit="v1",
+                        capabilities=(CapabilitySpec("x", "requires_run"),),
+                    )
+                    for name in consumers
+                ),
+            ),
+            now=100,
+        )
+
+        build_ok = PackageBuildWrite(
+            stream_id="creek",
+            name="hub",
+            target_builds={"rva23": "succeeded", "rva20": "succeeded"},
+        )
+        commit_package_batch(
+            writer,
+            builds=(build_ok,),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="hub",
+                    domain="obs_build",
+                    fact_state="succeeded",
+                    fact_json="{}",
+                    input_fingerprint="obs-1",
+                    stale_after_sec=600,
+                    next_due_at=700,
+                ),
+            ),
+            now=105,
+        )
+        commit_package_batch(
+            writer,
+            observations=tuple(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=name,
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-1",
+                    stale_after_sec=600,
+                    next_due_at=999,
+                )
+                for name in consumers
+            ),
+            now=110,
+        )
+        assert read_meta_state(writer).dirty_count == 0
+        assert query_due_dependency_checks(writer, stream_id="creek", now=115, limit=100) == []
+
+        # 1. Resubmitting identical target build states triggers 0 projections and 0 fan-out.
+        repeat = commit_package_batch(writer, builds=(build_ok,), now=120)
+        assert repeat.inline_projected_count == 0
+        assert repeat.queued_dirty_count == 0
+        assert repeat.invalidated_downstream_count == 0
+        assert drain_dirty_capabilities(writer, now=121) == 0
+        assert query_due_dependency_checks(writer, stream_id="creek", now=122, limit=100) == []
+
+        # 2. HTTP 304 revalidation on obs_build advances stale_at without waking consumers.
+        reval = commit_package_batch(
+            writer,
+            builds=(build_ok,),
+            observations=(
+                ObservationWrite.revalidated(
+                    stream_id="creek",
+                    name="hub",
+                    domain="obs_build",
+                    input_fingerprint="obs-1",
+                    stale_after_sec=600,
+                    next_due_at=850,
+                ),
+            ),
+            now=150,
+        )
+        assert reval.inline_projected_count == 1
+        assert reval.queued_dirty_count == 0
+        hub_stale = writer.execute(
+            "SELECT min_stale_at FROM package_projection WHERE name = 'hub'"
+        ).fetchone()[0]
+        assert int(hub_stale) == 750
+        assert query_due_dependency_checks(writer, stream_id="creek", now=155, limit=100) == []
+
+        # 3. Removing a target via replace_all_targets=True wakes all 65 downstream consumers.
+        shrunk = commit_package_batch(
+            writer,
+            builds=(
+                PackageBuildWrite(
+                    stream_id="creek",
+                    name="hub",
+                    target_builds={"rva23": "succeeded"},
+                    replace_all_targets=True,
+                ),
+            ),
+            now=160,
+        )
+        assert shrunk.inline_projected_count == 1
+        assert shrunk.queued_dirty_count == 1
+        assert drain_dirty_capabilities(writer, batch_size=100, now=161) == 65
+        assert len(query_due_dependency_checks(writer, stream_id="creek", now=162, limit=100)) == 65
+
+        # 4. Short-circuit pre-check executes 66 package anchor reads for 65 live in-flight
+        #    writes (1 pre-tx probe + 65 in-tx checks), and failure_count resets on new fingerprint.
+        traced: list[str] = []
+        writer.set_trace_callback(traced.append)
+        try:
+            commit_package_batch(
+                writer,
+                observations=tuple(
+                    ObservationWrite.fresh(
+                        stream_id="creek",
+                        name=name,
+                        domain="security",
+                        fact_state="clean",
+                        fact_json="{}",
+                        input_fingerprint="sec-1",
+                        stale_after_sec=600,
+                        next_due_at=900,
+                        expected_spec_commit="v1",
+                    )
+                    for name in consumers
+                ),
+                now=170,
+            )
+        finally:
+            writer.set_trace_callback(None)
+        anchor_reads = sum("SELECT pkg_id, spec_commit FROM packages" in sql for sql in traced)
+        assert anchor_reads == 66
+
+        for fp, expected_cnt, ts in (("a", 1, 180), ("a", 2, 181), ("b", 1, 182)):
+            commit_package_batch(
+                writer,
+                observations=(
+                    ObservationWrite.failed(
+                        stream_id="creek",
+                        name="hub",
+                        domain="security",
+                        input_fingerprint=fp,
+                        stale_after_sec=60,
+                        next_due_at=ts + 60,
+                        error="timeout",
+                    ),
+                ),
+                now=ts,
+            )
+            obs_fc = writer.execute(
+                """
+                SELECT o.failure_count FROM observations AS o
+                JOIN packages AS p ON p.pkg_id = o.pkg_id
+                WHERE p.name = 'hub' AND o.domain = 'security'
+                """
+            ).fetchone()[0]
+            assert int(obs_fc) == expected_cnt
+
+        # 5. 'untracked' requires observation auto-activates when requires_* edges appear, while
+        #    explicitly policy-disabled 'not_applicable' stays suppressed and reports 0 advanced.
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(stream_id="creek", name="untracked-pkg"),
+                PackageSourceWrite(stream_id="creek", name="disabled-pkg"),
+            ),
+            observations=(
+                ObservationWrite.inactive(
+                    stream_id="creek",
+                    name="untracked-pkg",
+                    domain="requires",
+                    state="untracked",
+                    input_fingerprint="none",
+                    next_due_at=999,
+                ),
+                ObservationWrite.inactive(
+                    stream_id="creek",
+                    name="disabled-pkg",
+                    domain="requires",
+                    state="not_applicable",
+                    input_fingerprint="policy-off",
+                    next_due_at=999,
+                ),
+            ),
+            now=190,
+        )
+        commit_package_batch(
+            writer,
+            observations=tuple(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=name,
+                    domain="requires",
+                    fact_state="satisfied",
+                    fact_json="{}",
+                    input_fingerprint="req-2",
+                    stale_after_sec=600,
+                    next_due_at=999,
+                )
+                for name in consumers
+            ),
+            now=195,
+        )
+        reactivated = commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="untracked-pkg",
+                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                ),
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="disabled-pkg",
+                    capabilities=(CapabilitySpec("x", "requires_run"),),
+                ),
+            ),
+            now=200,
+        )
+        assert reactivated.invalidated_downstream_count == 0
+        assert query_due_dependency_checks(writer, stream_id="creek", now=205, limit=100) == [
+            ("creek", "untracked-pkg")
+        ]
     finally:
         writer.close()

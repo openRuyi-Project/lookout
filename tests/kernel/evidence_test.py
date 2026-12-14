@@ -119,7 +119,7 @@ def test_upstream_evidence_retains_last_known_good_only_for_matching_fingerprint
             )
         assert read_meta_state(writer).revision == rev_before
 
-        # Failure after input_fingerprint changed must NOT relabel old evidence as current.
+        # Failure after input_fingerprint changed must NOT relabel old evidence or inherit backoff.
         commit_upstream_evidence(
             writer,
             (
@@ -140,11 +140,34 @@ def test_upstream_evidence_retains_last_known_good_only_for_matching_fingerprint
         ).fetchone()
         assert cleared["check_state"] == "error"
         assert cleared["input_fingerprint"] == "fp-v2"
-        assert int(cleared["failure_count"]) == 2
+        assert int(cleared["failure_count"]) == 1
         assert cleared["observed_at"] is None
         assert cleared["stale_at"] is None
         assert cleared["etag"] is None
         assert cleared["evidence_json"] is None
+
+        # Repeating a failure on the same fp-v2 increments failure_count to 2, then switching
+        # to fp-v3 resets failure_count back to 1.
+        for fp, expected_failures, ts in (("fp-v2", 2, 2500), ("fp-v3", 1, 2600)):
+            commit_upstream_evidence(
+                writer,
+                (
+                    UpstreamEvidenceWrite.failed(
+                        domain="upstream_version",
+                        subject_key="github:openssl/openssl",
+                        input_fingerprint=fp,
+                        stale_after_sec=3600,
+                        next_due_at=ts + 300,
+                        error="http_504",
+                    ),
+                ),
+                now=ts,
+            )
+            cur_failures = writer.execute(
+                "SELECT failure_count FROM upstream_evidence "
+                "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
+            ).fetchone()[0]
+            assert int(cur_failures) == expected_failures
     finally:
         writer.close()
 

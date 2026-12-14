@@ -320,25 +320,31 @@ def write_package_build_rows(
     conn: sqlite3.Connection,
     pkg_id: int,
     build: PackageBuildWrite,
-) -> None:
-    """Persist validated per-target build rows without touching SPEC columns."""
+) -> bool:
+    """Persist per-target build rows and return whether stored target states changed."""
+    changed = False
     if build.replace_all_targets:
         if build.target_builds:
             placeholders = ",".join("?" for _ in build.target_builds)
-            conn.execute(
+            del_cur = conn.execute(
                 f"DELETE FROM package_builds "
                 f"WHERE pkg_id = ? AND target_id NOT IN ({placeholders})",
                 (pkg_id, *build.target_builds.keys()),
             )
         else:
-            conn.execute("DELETE FROM package_builds WHERE pkg_id = ?", (pkg_id,))
+            del_cur = conn.execute("DELETE FROM package_builds WHERE pkg_id = ?", (pkg_id,))
+        changed = del_cur.rowcount > 0
 
     if build.target_builds:
-        conn.executemany(
+        up_cur = conn.executemany(
             """
             INSERT INTO package_builds (pkg_id, stream_id, target_id, build_state)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(pkg_id, target_id) DO UPDATE SET build_state = excluded.build_state
+            WHERE package_builds.build_state != excluded.build_state
             """,
             [(pkg_id, build.stream_id, tid, state) for tid, state in build.target_builds.items()],
         )
+        if up_cur.rowcount > 0:
+            changed = True
+    return changed

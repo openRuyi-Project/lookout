@@ -18,6 +18,7 @@ from lookout.kernel.db import (
     SQL_CHUNK_SIZE,
     StorageError,
     now_sec,
+    parse_finite_json_float,
     reconcile_meta_watermarks,
     reject_nonfinite_json,
     write_tx,
@@ -68,8 +69,9 @@ _UPSERT_PROJECTION_SQL: Final[str] = """
 INSERT INTO package_projection (
     pkg_id, stream_id, name, name_sort, buildsystem, source_state, build_state,
     version_state, security_state, eol_state, license_state, yanked_state, requires_state,
-    reverse_dep_count, has_check_error, min_stale_at, updated_at, summary_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    reverse_dep_count, has_active_observation, has_check_error, min_stale_at,
+    updated_at, summary_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(pkg_id) DO UPDATE SET
     stream_id = excluded.stream_id, name = excluded.name, name_sort = excluded.name_sort,
     buildsystem = excluded.buildsystem, source_state = excluded.source_state,
@@ -77,6 +79,7 @@ ON CONFLICT(pkg_id) DO UPDATE SET
     security_state = excluded.security_state, eol_state = excluded.eol_state,
     license_state = excluded.license_state, yanked_state = excluded.yanked_state,
     requires_state = excluded.requires_state, reverse_dep_count = excluded.reverse_dep_count,
+    has_active_observation = excluded.has_active_observation,
     has_check_error = excluded.has_check_error, min_stale_at = excluded.min_stale_at,
     updated_at = excluded.updated_at, summary_json = excluded.summary_json
 """
@@ -97,7 +100,11 @@ def _decode_fact_object(raw_json: str | None, pkg_id: int, domain: str) -> dict[
     if raw_json is None:
         return {}
     try:
-        parsed = json.loads(raw_json, parse_constant=reject_nonfinite_json)
+        parsed = json.loads(
+            raw_json,
+            parse_float=parse_finite_json_float,
+            parse_constant=reject_nonfinite_json,
+        )
     except json.JSONDecodeError as err:
         raise StorageError(
             f"corrupt observations.fact_json for pkg_id={pkg_id}, domain={domain!r}: {err}"
@@ -159,6 +166,7 @@ def _build_projection_row(
     buildsystem = str(pkg_row["buildsystem"]) if pkg_row["buildsystem"] is not None else "unknown"
 
     col_states = dict.fromkeys(PROJECTION_DOMAIN_COLUMNS.values(), "untracked")
+    has_active_obs = 0
     has_check_error = 0
     stale_candidates: list[int] = []
     extracted: dict[str, str | None] = {
@@ -177,6 +185,8 @@ def _build_projection_row(
 
         if domain in PROJECTION_DOMAIN_COLUMNS:
             col_states[PROJECTION_DOMAIN_COLUMNS[domain]] = fact_state
+        if check_state in ("ok", "degraded"):
+            has_active_obs = 1
         if check_state in ("error", "degraded"):
             has_check_error = 1
         if stale_at is not None:
@@ -220,6 +230,7 @@ def _build_projection_row(
         col_states["yanked_state"],
         col_states["requires_state"],
         rev_count,
+        has_active_obs,
         has_check_error,
         min(stale_candidates, default=None),
         ts,
@@ -374,9 +385,55 @@ def _collect_obs_preconditions(
     return gates
 
 
+def _probe_all_stale_drop_count(
+    conn: sqlite3.Connection,
+    observations: Sequence[ObservationWrite],
+    obs_gates: Mapping[tuple[str, str], tuple[bool, str | None]],
+) -> int | None:
+    """Return dropped count when every target is stale; stop immediately on first live target."""
+    if any(not is_flight for is_flight, _ in obs_gates.values()):
+        return None
+    if any(obs.domain != "obs_build" and not obs.in_flight for obs in observations):
+        return None
+
+    preview_known: KnownPackageMap = {}
+    dropped = 0
+    for (stream_id, name), (in_flight, expected_commit) in obs_gates.items():
+        if (
+            resolve_target_precondition(
+                conn,
+                stream_id,
+                name,
+                in_flight=in_flight,
+                expected_spec_commit=expected_commit,
+                known_packages=preview_known,
+            )
+            is not None
+        ):
+            return None
+        dropped += 1
+
+    for obs_write in observations:
+        if obs_write.domain == "obs_build":
+            continue
+        if (
+            resolve_target_precondition(
+                conn,
+                obs_write.stream_id,
+                obs_write.name,
+                in_flight=obs_write.in_flight,
+                expected_spec_commit=obs_write.expected_spec_commit,
+                known_packages=preview_known,
+            )
+            is not None
+        ):
+            return None
+        dropped += 1
+    return dropped
+
+
 def _resolve_batch_targets(
     conn: sqlite3.Connection,
-    builds: Sequence[PackageBuildWrite],
     observations: Sequence[ObservationWrite],
     obs_gates: Mapping[tuple[str, str], tuple[bool, str | None]],
     known_packages: KnownPackageMap,
@@ -485,12 +542,11 @@ def _apply_live_writes(
         dirty_projection_pkgs.add(pkg_id)
 
     obs_pkg_ids, live_obs, dropped = _resolve_batch_targets(
-        conn, builds, observations, obs_gates, known_packages
+        conn, observations, obs_gates, known_packages
     )
     for b_write in builds:
         b_pkg_id = obs_pkg_ids.get((b_write.stream_id, b_write.name))
-        if b_pkg_id is not None:
-            write_package_build_rows(conn, b_pkg_id, b_write)
+        if b_pkg_id is not None and write_package_build_rows(conn, b_pkg_id, b_write):
             dirty_projection_pkgs.add(b_pkg_id)
             effects.provider_change_pkgs.add(b_pkg_id)
 
@@ -498,7 +554,7 @@ def _apply_live_writes(
         if apply_observation_write(conn, obs_pkg_id, obs_write, ts):
             dirty_fts_pkgs.add(obs_pkg_id)
         dirty_projection_pkgs.add(obs_pkg_id)
-        if obs_write.domain in _CASCADE_DOMAINS:
+        if obs_write.domain in _CASCADE_DOMAINS and obs_write.kind != "revalidated":
             effects.provider_change_pkgs.add(obs_pkg_id)
 
     if effects.provider_change_pkgs:
@@ -528,11 +584,9 @@ def commit_package_batch(
 
     obs_gates = _collect_obs_preconditions(builds, observations)
     if not has_non_obs:
-        live_obs_ids, live_obs, preview_dropped = _resolve_batch_targets(
-            conn, builds, observations, obs_gates, {}
-        )
-        if not live_obs_ids and not live_obs:
-            return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, preview_dropped)
+        stale_dropped = _probe_all_stale_drop_count(conn, observations, obs_gates)
+        if stale_dropped is not None:
+            return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, stale_dropped)
 
     ts = now_sec(now)
     with write_tx(conn, now=ts):

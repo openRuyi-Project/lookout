@@ -173,6 +173,7 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         yanked_state        TEXT NOT NULL,
         requires_state      TEXT NOT NULL,
         reverse_dep_count   INTEGER NOT NULL DEFAULT 0 CHECK (reverse_dep_count >= 0),
+        has_active_observation INTEGER NOT NULL DEFAULT 0 CHECK (has_active_observation IN (0, 1)),
         has_check_error     INTEGER NOT NULL DEFAULT 0 CHECK (has_check_error IN (0, 1)),
         min_stale_at        INTEGER,
         updated_at          INTEGER NOT NULL,
@@ -184,10 +185,19 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         "CREATE INDEX idx_proj_stream_impact "
         "ON package_projection (stream_id, reverse_dep_count DESC, name_sort)"
     ),
-    "CREATE INDEX idx_proj_security ON package_projection (stream_id, security_state)",
-    "CREATE INDEX idx_proj_version ON package_projection (stream_id, version_state)",
+    "CREATE INDEX idx_proj_source ON package_projection (stream_id, source_state)",
     "CREATE INDEX idx_proj_build ON package_projection (stream_id, build_state)",
+    "CREATE INDEX idx_proj_version ON package_projection (stream_id, version_state)",
+    "CREATE INDEX idx_proj_security ON package_projection (stream_id, security_state)",
+    "CREATE INDEX idx_proj_eol ON package_projection (stream_id, eol_state)",
+    "CREATE INDEX idx_proj_license ON package_projection (stream_id, license_state)",
+    "CREATE INDEX idx_proj_yanked ON package_projection (stream_id, yanked_state)",
+    "CREATE INDEX idx_proj_requires ON package_projection (stream_id, requires_state)",
     "CREATE INDEX idx_proj_buildsystem ON package_projection (stream_id, buildsystem)",
+    (
+        "CREATE INDEX idx_proj_check ON package_projection "
+        "(stream_id, has_check_error, has_active_observation, min_stale_at)"
+    ),
     "CREATE INDEX idx_proj_stale ON package_projection (stream_id, min_stale_at)",
     """
     CREATE TABLE package_builds (
@@ -256,6 +266,14 @@ def clean_optional_text(value: str | None, field_name: str) -> str | None:
     return require_token(value, field_name)
 
 
+def parse_finite_json_float(token: str) -> float:
+    """Decode a JSON float literal and reject values overflowing IEEE-754 finite range."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise StorageError(f"JSON number out of finite float range: {token!r}")
+    return value
+
+
 def reject_nonfinite_json(constant: str) -> Any:
     """Reject NaN and Infinity constants while validating JSON payloads."""
     raise StorageError(f"JSON payload must not contain {constant}")
@@ -266,7 +284,11 @@ def validate_json_text(raw: str, field_name: str, *, require_object: bool) -> st
     if "\x00" in raw:
         raise StorageError(f"{field_name} must not contain null characters")
     try:
-        parsed = json.loads(raw, parse_constant=reject_nonfinite_json)
+        parsed = json.loads(
+            raw,
+            parse_float=parse_finite_json_float,
+            parse_constant=reject_nonfinite_json,
+        )
     except json.JSONDecodeError as err:
         raise StorageError(f"{field_name} must be valid JSON: {err}") from err
     if require_object and not isinstance(parsed, dict):
@@ -322,7 +344,17 @@ def _inspect_database_state(conn: sqlite3.Connection, db_path: Path) -> bool:
             f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
             f"(missing table {sorted(missing)[0]!r}); recreate database"
         )
+    _verify_projection_columns(conn, db_path)
     return True
+
+
+def _verify_projection_columns(conn: sqlite3.Connection, db_path: Path) -> None:
+    proj_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(package_projection)")}
+    if "has_active_observation" not in proj_cols:
+        raise StorageError(
+            f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
+            "(missing column 'package_projection.has_active_observation'); recreate database"
+        )
 
 
 def _verify_initialized_schema(conn: sqlite3.Connection, db_path: Path) -> None:

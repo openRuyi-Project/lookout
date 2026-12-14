@@ -175,6 +175,38 @@ def test_schema_guards_reject_corrupt_unversioned_or_future_databases_without_si
     _assert_rejected_db_untouched(prerelease_db, pre_bytes)
     assert list(backup_dir.iterdir()) == []
 
+    # Pre-release v1 database missing package_projection.has_active_observation is likewise
+    # rejected at open time without mutating journal_mode or file bytes.
+    old_proj_db = tmp_path / "old_proj_v1.sqlite3"
+    seed_proj = open_writer(old_proj_db, now=50)
+    seed_proj.close()
+    raw_proj = sqlite3.connect(old_proj_db, autocommit=True)
+    raw_proj.execute("PRAGMA journal_mode = DELETE")
+    raw_proj.execute("DROP TABLE package_projection")
+    raw_proj.execute(
+        """
+        CREATE TABLE package_projection (
+            pkg_id INTEGER PRIMARY KEY,
+            stream_id TEXT NOT NULL,
+            name TEXT NOT NULL
+        )
+        """
+    )
+    raw_proj.close()
+    old_proj_bytes = old_proj_db.read_bytes()
+    for fn in (
+        lambda: open_writer(old_proj_db),
+        lambda: open_reader(old_proj_db),
+        lambda: backup_database(old_proj_db, backup_dir / "old_proj.sqlite3"),
+    ):
+        with pytest.raises(
+            StorageError,
+            match=r"missing column 'package_projection\.has_active_observation'",
+        ):
+            fn()
+    _assert_rejected_db_untouched(old_proj_db, old_proj_bytes)
+    assert list(backup_dir.iterdir()) == []
+
 
 def test_write_tx_advances_revision_atomically_and_read_tx_holds_wal_snapshot(
     tmp_path: Path,

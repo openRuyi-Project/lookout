@@ -39,7 +39,10 @@ ON CONFLICT(domain, subject_key) DO UPDATE SET
     stale_after_sec = excluded.stale_after_sec, stale_at = excluded.stale_at,
     last_attempt_at = excluded.last_attempt_at,
     failure_count = CASE
-        WHEN excluded.check_state = 'error' THEN upstream_evidence.failure_count + 1 ELSE 0
+        WHEN excluded.check_state = 'error'
+         AND upstream_evidence.input_fingerprint = excluded.input_fingerprint
+        THEN upstream_evidence.failure_count + 1
+        ELSE excluded.failure_count
     END,
     next_due_at = excluded.next_due_at, etag = excluded.etag,
     last_error = excluded.last_error, evidence_json = excluded.evidence_json
@@ -58,7 +61,10 @@ ON CONFLICT(pkg_id, domain) DO UPDATE SET
     stale_after_sec = excluded.stale_after_sec, stale_at = excluded.stale_at,
     last_attempt_at = excluded.last_attempt_at,
     failure_count = CASE
-        WHEN excluded.check_state = 'error' THEN observations.failure_count + 1 ELSE 0
+        WHEN excluded.check_state = 'error'
+         AND observations.input_fingerprint = excluded.input_fingerprint
+        THEN observations.failure_count + 1
+        ELSE excluded.failure_count
     END,
     next_due_at = excluded.next_due_at, last_error = excluded.last_error,
     fact_json = excluded.fact_json

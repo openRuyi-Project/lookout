@@ -127,7 +127,7 @@ def _scan_consumer_slice(
     if len(branches) == 1:
         rel, tid = branches[0]
         rows = conn.execute(
-            "SELECT pkg_id FROM package_capabilities "
+            "SELECT DISTINCT pkg_id FROM package_capabilities "
             "WHERE stream_id = ? AND capability_name = ? AND relation = ? "
             "AND target_id = ? AND pkg_id > ? ORDER BY pkg_id ASC LIMIT ?",
             (stream_id, cap_name, rel, tid, after_pkg_id, limit),
@@ -138,7 +138,7 @@ def _scan_consumer_slice(
     params: list[object] = []
     for rel, tid in branches:
         subqueries.append(
-            "SELECT pkg_id FROM (SELECT pkg_id FROM package_capabilities "
+            "SELECT pkg_id FROM (SELECT DISTINCT pkg_id FROM package_capabilities "
             "WHERE stream_id = ? AND capability_name = ? AND relation = ? "
             "AND target_id = ? AND pkg_id > ? ORDER BY pkg_id ASC LIMIT ?)"
         )
@@ -171,18 +171,20 @@ def invalidate_downstream_requires(
     pkg_ids: set[int] | Sequence[int],
     ts: int,
 ) -> int:
-    """Pull active 'requires' observations forward to ts without rewriting unchanged projections."""
+    """Pull active future 'requires' observations forward to ts and return rows advanced."""
     ordered = sorted(pkg_ids)
+    advanced = 0
     for start in range(0, len(ordered), SQL_CHUNK_SIZE):
         chunk = ordered[start : start + SQL_CHUNK_SIZE]
         placeholders = ",".join("?" for _ in chunk)
-        conn.execute(
-            f"UPDATE observations SET next_due_at = MIN(next_due_at, ?) "
+        cur = conn.execute(
+            f"UPDATE observations SET next_due_at = ? "
             f"WHERE domain = 'requires' AND check_state NOT IN ('untracked', 'not_applicable') "
-            f"AND pkg_id IN ({placeholders})",
-            (ts, *chunk),
+            f"AND next_due_at > ? AND pkg_id IN ({placeholders})",
+            (ts, ts, *chunk),
         )
-    return len(ordered)
+        advanced += cur.rowcount
+    return advanced
 
 
 def enqueue_dirty_capabilities(
@@ -295,9 +297,9 @@ def drain_dirty_capabilities(
         return 0
 
     ts = now_sec(now)
-    processed = 0
+    scanned = 0
     with write_tx(conn, now=ts):
-        while processed == 0:
+        while scanned == 0:
             q_row = conn.execute(
                 "SELECT stream_id, capability_name, target_id, cursor_pkg_id, replay_required "
                 "FROM dirty_capabilities "
@@ -314,7 +316,8 @@ def drain_dirty_capabilities(
             has_more = len(fetched) > batch_size
             batch_ids = fetched[:batch_size]
             if batch_ids:
-                processed = invalidate_downstream_requires(conn, batch_ids, ts)
+                invalidate_downstream_requires(conn, batch_ids, ts)
+                scanned = len(batch_ids)
 
             # Guard against infinite replay if all consumers of a capability disappeared.
             allow_replay = replay_req and (bool(batch_ids) or cur_id > 0)
@@ -326,7 +329,7 @@ def drain_dirty_capabilities(
                 replay_required=allow_replay,
             )
         reconcile_meta_watermarks(conn)
-    return processed
+    return scanned
 
 
 def query_due_dependency_checks(
@@ -354,7 +357,8 @@ def query_due_dependency_checks(
             f"    WHERE c.pkg_id = p.pkg_id AND c.relation IN ('requires_build', 'requires_run')"
             f") AND NOT EXISTS ("
             f"    SELECT 1 FROM observations AS o "
-            f"    WHERE o.pkg_id = p.pkg_id AND o.domain = 'requires'"
+            f"    WHERE o.pkg_id = p.pkg_id AND o.domain = 'requires' "
+            f"    AND o.check_state != 'untracked'"
             f") {stream_filter}ORDER BY p.pkg_id ASC LIMIT ?",
             unseeded_params,
         ).fetchall()
