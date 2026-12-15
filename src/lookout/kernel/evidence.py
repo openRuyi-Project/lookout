@@ -85,6 +85,7 @@ class UpstreamEvidenceWrite:
     evidence_json: str | None = None
     etag: str | None = None
     error: str | None = None
+    retain_prior_evidence: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "domain", require_token(self.domain, "domain"))
@@ -99,6 +100,8 @@ class UpstreamEvidenceWrite:
         expected = {"fresh": (True, False), "revalidated": (False, False), "failed": (False, True)}
         if self.kind not in expected or shape != expected[self.kind]:
             raise StorageError(f"invalid payload/error combination for {self.kind!r} upstream")
+        if not self.retain_prior_evidence and self.kind != "failed":
+            raise StorageError("retain_prior_evidence=False is only valid for failed upstream")
         if self.kind == "fresh" and self.evidence_json is not None:
             validate_json_text(self.evidence_json, "evidence_json", require_object=False)
         elif self.kind == "failed" and self.error is not None:
@@ -163,8 +166,9 @@ class UpstreamEvidenceWrite:
         stale_after_sec: int,
         next_due_at: int,
         error: str,
+        retain_prior_evidence: bool = True,
     ) -> UpstreamEvidenceWrite:
-        """Build a failed upstream probe write preserving matching prior evidence."""
+        """Build a failed upstream probe write retaining or evicting matching prior evidence."""
         return cls(
             domain,
             subject_key,
@@ -175,6 +179,7 @@ class UpstreamEvidenceWrite:
             None,
             None,
             error,
+            retain_prior_evidence,
         )
 
 
@@ -474,43 +479,46 @@ def apply_upstream_write(
             )
         return
 
-    retained = conn.execute(
-        """
-        UPDATE upstream_evidence
-        SET check_state = 'degraded', last_attempt_at = ?, failure_count = failure_count + 1,
-            next_due_at = ?, last_error = ?
-        WHERE domain = ? AND subject_key = ?
-          AND evidence_json IS NOT NULL AND input_fingerprint = ?
-        """,
-        (
-            ts,
-            write.next_due_at,
-            write.error,
-            write.domain,
-            write.subject_key,
-            write.input_fingerprint,
-        ),
-    )
-    if retained.rowcount == 0:
-        conn.execute(
-            _UPSERT_UPSTREAM_SQL,
+    if write.retain_prior_evidence:
+        retained = conn.execute(
+            """
+            UPDATE upstream_evidence
+            SET check_state = 'degraded', last_attempt_at = ?, failure_count = failure_count + 1,
+                next_due_at = ?, last_error = ?
+            WHERE domain = ? AND subject_key = ?
+              AND evidence_json IS NOT NULL AND input_fingerprint = ?
+            """,
             (
+                ts,
+                write.next_due_at,
+                write.error,
                 write.domain,
                 write.subject_key,
-                "error",
                 write.input_fingerprint,
-                None,
-                None,
-                write.stale_after_sec,
-                None,
-                ts,
-                1,
-                write.next_due_at,
-                None,
-                write.error,
-                None,
             ),
         )
+        if retained.rowcount == 1:
+            return
+
+    conn.execute(
+        _UPSERT_UPSTREAM_SQL,
+        (
+            write.domain,
+            write.subject_key,
+            "error",
+            write.input_fingerprint,
+            None,
+            None,
+            write.stale_after_sec,
+            None,
+            ts,
+            1,
+            write.next_due_at,
+            None,
+            write.error,
+            None,
+        ),
+    )
 
 
 def commit_upstream_evidence(

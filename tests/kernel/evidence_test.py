@@ -168,6 +168,67 @@ def test_upstream_evidence_retains_last_known_good_only_for_matching_fingerprint
                 "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
             ).fetchone()[0]
             assert int(cur_failures) == expected_failures
+
+        # Explicit cache eviction (retain_prior_evidence=False) clears evidence_json on matching
+        # input_fingerprint, and subsequent transient failures cannot resurrect it.
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.fresh(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v3",
+                    evidence_json='{"tags":["3.5.2"]}',
+                    stale_after_sec=3600,
+                    next_due_at=6200,
+                ),
+            ),
+            now=2700,
+        )
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.failed(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v3",
+                    stale_after_sec=3600,
+                    next_due_at=2900,
+                    error="identity_mismatch",
+                    retain_prior_evidence=False,
+                ),
+            ),
+            now=2800,
+        )
+        evicted = writer.execute(
+            "SELECT check_state, failure_count, evidence_json FROM upstream_evidence "
+            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
+        ).fetchone()
+        assert evicted["check_state"] == "error"
+        assert int(evicted["failure_count"]) == 1
+        assert evicted["evidence_json"] is None
+
+        commit_upstream_evidence(
+            writer,
+            (
+                UpstreamEvidenceWrite.failed(
+                    domain="upstream_version",
+                    subject_key="github:openssl/openssl",
+                    input_fingerprint="fp-v3",
+                    stale_after_sec=3600,
+                    next_due_at=3100,
+                    error="http_503",
+                ),
+            ),
+            now=2950,
+        )
+        after_outage = writer.execute(
+            "SELECT check_state, failure_count, evidence_json FROM upstream_evidence "
+            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
+        ).fetchone()
+        assert after_outage["check_state"] == "error"
+        assert int(after_outage["failure_count"]) == 2
+        assert after_outage["evidence_json"] is None
     finally:
         writer.close()
 
