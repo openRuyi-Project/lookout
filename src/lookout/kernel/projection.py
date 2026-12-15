@@ -22,6 +22,7 @@ from lookout.kernel.db import (
     parse_finite_json_float,
     reconcile_meta_watermarks,
     reject_nonfinite_json,
+    require_token,
     write_tx,
 )
 from lookout.kernel.dependency import (
@@ -576,7 +577,7 @@ def _needs_full_package_cascade(
         return prior is not None and prior[0] != "ok"
     if obs.kind != "fresh":
         return True
-    if prior is None or prior[0] != "ok":
+    if prior is None or prior[0] != obs.fresh_check_state:
         return True
     if obs.domain == "obs_build":
         return pkg_id not in paired_build_pkgs or (
@@ -653,6 +654,36 @@ def _apply_live_writes(
     return source_ids, dirty_projection_pkgs, dirty_fts_pkgs, effects, dropped
 
 
+def _clean_stream_git_heads(
+    stream_git_heads: Mapping[str, str] | None,
+) -> dict[str, str]:
+    if not stream_git_heads:
+        return {}
+    cleaned = {
+        require_token(sid, "stream_git_heads.stream_id"): require_token(
+            commit, "stream_git_heads.git_head_commit"
+        )
+        for sid, commit in stream_git_heads.items()
+    }
+    if len(cleaned) != len(stream_git_heads):
+        raise StorageError("duplicate stream_id after normalization in stream_git_heads")
+    return cleaned
+
+
+def _apply_stream_git_heads(
+    conn: sqlite3.Connection,
+    cleaned_heads: Mapping[str, str],
+    ts: int,
+) -> None:
+    for sid, commit in cleaned_heads.items():
+        cur = conn.execute(
+            "UPDATE streams SET git_head_commit = ?, updated_at = ? WHERE stream_id = ?",
+            (commit, ts, sid),
+        )
+        if cur.rowcount != 1:
+            raise StorageError(f"unknown stream_id {sid!r} in stream_git_heads")
+
+
 def commit_package_batch(
     conn: sqlite3.Connection,
     *,
@@ -661,13 +692,15 @@ def commit_package_batch(
     observations: Sequence[ObservationWrite] = (),
     upstream_evidence: Sequence[UpstreamEvidenceWrite] = (),
     prune_stream_packages: Mapping[str, frozenset[str]] | None = None,
+    stream_git_heads: Mapping[str, str] | None = None,
     fanout_limit: int = FANOUT_INLINE_LIMIT,
     now: int | None = None,
 ) -> ProjectionCommitResult:
     """Commit isolated source/build/observation writes and propagate exact invalidations."""
     if fanout_limit < 0:
         raise StorageError("fanout_limit must be non-negative")
-    has_non_obs = bool(sources or upstream_evidence or prune_stream_packages)
+    cleaned_heads = _clean_stream_git_heads(stream_git_heads)
+    has_non_obs = bool(sources or upstream_evidence or prune_stream_packages or cleaned_heads)
     if not has_non_obs and not builds and not observations:
         return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, 0)
 
@@ -679,6 +712,8 @@ def commit_package_batch(
 
     ts = now_sec(now)
     with write_tx(conn, now=ts):
+        if cleaned_heads:
+            _apply_stream_git_heads(conn, cleaned_heads, ts)
         source_ids, dirty_proj, dirty_fts, effects, dropped = _apply_live_writes(
             conn,
             sources=sources,

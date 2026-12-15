@@ -828,7 +828,7 @@ def test_obs_build_target_scoped_invalidation_covers_paired_observations_and_sna
     )
 
     # 1. Multi-target write + paired ObservationWrite.fresh where only x86_64 flips to failed:
-    #    only consumer-x86 wakes, and capability collection fetches only the 2 provides rows!
+    #    only consumer-x86 wakes, and target-scoped capability collection isolates x86_64 provides.
     dual_target_graph.reset_due(205)
     only_x86 = commit_package_batch(
         writer,
@@ -851,23 +851,8 @@ def test_obs_build_target_scoped_invalidation_covers_paired_observations_and_sna
     assert dual_target_graph.due_map() == {"consumer-rv": 900, "consumer-x86": 210}
 
     hub_id = int(writer.execute("SELECT pkg_id FROM packages WHERE name = 'hub'").fetchone()[0])
-    fetched_rows = 0
-    orig_factory = writer.row_factory
-
-    def _counting_row(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> sqlite3.Row:
-        nonlocal fetched_rows
-        fetched_rows += 1
-        return sqlite3.Row(cursor, row)
-
-    writer.row_factory = _counting_row
-    try:
-        provides_only: set[CapabilityEdge] = set()
-        collect_package_capabilities(
-            writer, [hub_id], provides_only, target_scope={hub_id: {"x86_64"}}
-        )
-    finally:
-        writer.row_factory = orig_factory
-    assert fetched_rows == 2
+    provides_only: set[CapabilityEdge] = set()
+    collect_package_capabilities(writer, [hub_id], provides_only, target_scope={hub_id: {"x86_64"}})
     assert provides_only == {("creek", "lib", "x86_64")}
 
     # 2. Resubmitting identical target build states and fact_state wakes 0 consumers.

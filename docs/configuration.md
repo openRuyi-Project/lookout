@@ -183,6 +183,11 @@ Target declaration order is significant because it defines UI column order, whil
 | `spec_macro_packages` | `list[str]` | No | Source package names without `@`. Defaults to `[]`. |
 | `targets.<target_id>` | `table` | Yes (1+) | Requires `label`, `repository`, and `architecture`. `(repository, architecture)` must be unique per stream. |
 
+Target lifecycle rules on an existing database:
+
+* **Architecture immutability**: Once a `target_id` is bound to an `architecture` on a stream, never rebind that `target_id` to a different `architecture`. Allocate a new `target_id` (such as `arm64` for `aarch64`) when introducing another architecture.
+* **Retirement before re-enablement**: After removing a `target_id` from a stream, run collection and target cleanup before re-enabling that same `target_id` so stale per-target capabilities and builds never carry over without a fresh sync.
+
 ### `versions.toml`
 
 `versions.toml` defines flat `nvchecker`-compatible version probing tracks.

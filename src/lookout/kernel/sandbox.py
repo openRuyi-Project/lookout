@@ -242,6 +242,14 @@ class TargetSpecEvaluation:
 
 
 @dataclass(frozen=True, slots=True)
+class TargetSpecNotApplicable:
+    """SPEC explicitly excludes this target architecture via ExclusiveArch or ExcludeArch."""
+
+    target_id: str
+    architecture: str
+
+
+@dataclass(frozen=True, slots=True)
 class TargetSpecFailure:
     """Isolated SPEC evaluation failure for one target without discarding sibling targets."""
 
@@ -250,7 +258,7 @@ class TargetSpecFailure:
     error: str
 
 
-type TargetOutcome = TargetSpecEvaluation | TargetSpecFailure
+type TargetOutcome = TargetSpecEvaluation | TargetSpecNotApplicable | TargetSpecFailure
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,6 +609,11 @@ def _decode_profile_prototype(
     rpm_ver = _opt_str(raw_prof, "rpm_version")
     if not rpm_ver or "%" in rpm_ver:
         raise ValueError("invalid rpm_version")
+    not_applicable = raw_prof.get("not_applicable", False)
+    if not isinstance(not_applicable, bool):
+        raise ValueError("invalid not_applicable flag")
+    if not_applicable:
+        return TargetSpecNotApplicable(target_id="", architecture=expected_arch), rpm_ver
 
     check_state, excerpt, subpackages = _validate_profile_check_and_subs(raw_prof)
     proto = TargetSpecEvaluation(

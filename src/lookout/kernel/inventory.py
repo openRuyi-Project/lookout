@@ -109,6 +109,7 @@ class PackageSourceWrite:
     capabilities: tuple[CapabilitySpec, ...] | None = None
     evaluated_targets: AbstractSet[str] | None = None
     active_targets: AbstractSet[str] | None = None
+    preserve_metadata: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stream_id", require_token(self.stream_id, "stream_id"))
@@ -133,9 +134,44 @@ class PackageSourceWrite:
         eval_targets = _clean_target_scope(self.evaluated_targets, "evaluated_targets")
         act_targets = _clean_target_scope(self.active_targets, "active_targets")
         _validate_capability_scope(caps, eval_targets, act_targets)
+        if self.preserve_metadata:
+            has_meta = self.has_bundled_vendor or any(
+                val is not None
+                for val in (
+                    self.buildsystem,
+                    self.spec_commit,
+                    self.packaged_version,
+                    self.packaged_release,
+                )
+            )
+            has_scope = eval_targets is not None and bool(eval_targets or act_targets)
+            if has_meta or caps != () or not has_scope:
+                raise StorageError(
+                    "preserve_metadata requires empty capabilities, explicit target scope, "
+                    "and unset package metadata fields"
+                )
         object.__setattr__(self, "capabilities", caps)
         object.__setattr__(self, "evaluated_targets", eval_targets)
         object.__setattr__(self, "active_targets", act_targets)
+
+    @classmethod
+    def revoke_targets(
+        cls,
+        *,
+        stream_id: str,
+        name: str,
+        excluded_targets: AbstractSet[str],
+        active_targets: AbstractSet[str] | None = None,
+    ) -> PackageSourceWrite:
+        """Revoke confirmed excluded target capabilities without overwriting package metadata."""
+        return cls(
+            stream_id=stream_id,
+            name=name,
+            capabilities=(),
+            evaluated_targets=excluded_targets,
+            active_targets=active_targets,
+            preserve_metadata=True,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,28 +391,7 @@ def _sync_package_capabilities(
         effects.changed_requires_topo.update(old_req_topo ^ new_req_topo)
 
 
-def apply_package_source_write(
-    conn: sqlite3.Connection,
-    pkg: PackageSourceWrite,
-    effects: SourceMutationEffects,
-    known_packages: KnownPackageMap,
-) -> int:
-    """Upsert SPEC-owned package columns and diff capabilities against true topology changes."""
-    prior = conn.execute(
-        "SELECT pkg_id, spec_commit, packaged_version, packaged_release "
-        "FROM packages WHERE stream_id = ? AND name = ?",
-        (pkg.stream_id, pkg.name),
-    ).fetchone()
-    prior_commit = (
-        None if prior is None or prior["spec_commit"] is None else str(prior["spec_commit"])
-    )
-    spec_commit_changed = prior is not None and prior_commit != pkg.spec_commit
-    source_version_changed = prior is not None and (
-        prior_commit,
-        prior["packaged_version"],
-        prior["packaged_release"],
-    ) != (pkg.spec_commit, pkg.packaged_version, pkg.packaged_release)
-
+def _upsert_package_metadata_row(conn: sqlite3.Connection, pkg: PackageSourceWrite) -> int:
     row = conn.execute(
         """
         INSERT INTO packages (
@@ -403,8 +418,43 @@ def apply_package_source_write(
     ).fetchone()
     if row is None:
         raise StorageError(f"failed to upsert package ({pkg.stream_id!r}, {pkg.name!r})")
-    pkg_id = int(row[0])
-    known_packages[(pkg.stream_id, pkg.name)] = (pkg_id, pkg.spec_commit)
+    return int(row[0])
+
+
+def apply_package_source_write(
+    conn: sqlite3.Connection,
+    pkg: PackageSourceWrite,
+    effects: SourceMutationEffects,
+    known_packages: KnownPackageMap,
+) -> int:
+    """Upsert SPEC-owned package columns and diff capabilities against true topology changes."""
+    prior = conn.execute(
+        "SELECT pkg_id, spec_commit, packaged_version, packaged_release "
+        "FROM packages WHERE stream_id = ? AND name = ?",
+        (pkg.stream_id, pkg.name),
+    ).fetchone()
+    prior_commit = (
+        None if prior is None or prior["spec_commit"] is None else str(prior["spec_commit"])
+    )
+    if pkg.preserve_metadata:
+        if prior is None:
+            raise StorageError(
+                f"cannot revoke target capabilities of unknown package "
+                f"({pkg.stream_id!r}, {pkg.name!r})"
+            )
+        pkg_id = int(prior["pkg_id"])
+        known_packages[(pkg.stream_id, pkg.name)] = (pkg_id, prior_commit)
+        spec_commit_changed = False
+        source_version_changed = False
+    else:
+        spec_commit_changed = prior is not None and prior_commit != pkg.spec_commit
+        source_version_changed = prior is not None and (
+            prior_commit,
+            prior["packaged_version"],
+            prior["packaged_release"],
+        ) != (pkg.spec_commit, pkg.packaged_version, pkg.packaged_release)
+        pkg_id = _upsert_package_metadata_row(conn, pkg)
+        known_packages[(pkg.stream_id, pkg.name)] = (pkg_id, pkg.spec_commit)
 
     if pkg.capabilities is not None or spec_commit_changed:
         assert pkg.evaluated_targets is None or isinstance(pkg.evaluated_targets, frozenset)

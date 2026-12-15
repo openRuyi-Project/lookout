@@ -120,6 +120,7 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
                                 )
                             ),
         input_fingerprint   TEXT NOT NULL,
+        attempt_fingerprint TEXT NOT NULL,
         observed_at         INTEGER,
         checked_at          INTEGER,
         stale_after_sec     INTEGER NOT NULL CHECK (stale_after_sec >= 0),
@@ -357,18 +358,22 @@ def _inspect_database_state(conn: sqlite3.Connection, db_path: Path) -> bool:
             f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
             f"(missing table {sorted(missing)[0]!r}); recreate database"
         )
-    _verify_projection_columns(conn, db_path)
+    _verify_required_columns(conn, db_path)
     _verify_required_indexes(conn, db_path)
     return True
 
 
-def _verify_projection_columns(conn: sqlite3.Connection, db_path: Path) -> None:
-    proj_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(package_projection)")}
-    if "has_active_observation" not in proj_cols:
-        raise StorageError(
-            f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
-            "(missing column 'package_projection.has_active_observation'); recreate database"
-        )
+def _verify_required_columns(conn: sqlite3.Connection, db_path: Path) -> None:
+    for table, column in (
+        ("package_projection", "has_active_observation"),
+        ("observations", "attempt_fingerprint"),
+    ):
+        present = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in present:
+            raise StorageError(
+                f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
+                f"(missing column '{table}.{column}'); recreate database"
+            )
 
 
 def _verify_required_indexes(conn: sqlite3.Connection, db_path: Path) -> None:
@@ -590,6 +595,42 @@ def _streams_already_synced(
     return not (prune_missing and (existing.keys() - catalog.streams.keys()))
 
 
+def _verify_stream_target_transitions(conn: sqlite3.Connection, stream: StreamConfig) -> None:
+    row = conn.execute(
+        "SELECT targets_json FROM streams WHERE stream_id = ?",
+        (stream.stream_id,),
+    ).fetchone()
+    if row is None:
+        return
+    previous = json.loads(str(row[0]))
+    for tid, target in stream.targets.items():
+        if tid in previous:
+            prev_arch = previous[tid].get("architecture")
+            if prev_arch != target.architecture:
+                raise StorageError(
+                    f"target_id {tid!r} on stream {stream.stream_id!r} cannot rebind "
+                    f"architecture from {prev_arch!r} to {target.architecture!r}"
+                )
+            continue
+        has_stale_rows = (
+            conn.execute(
+                "SELECT 1 FROM package_capabilities WHERE stream_id = ? AND target_id = ? LIMIT 1",
+                (stream.stream_id, tid),
+            ).fetchone()
+            is not None
+            or conn.execute(
+                "SELECT 1 FROM package_builds WHERE stream_id = ? AND target_id = ? LIMIT 1",
+                (stream.stream_id, tid),
+            ).fetchone()
+            is not None
+        )
+        if has_stale_rows:
+            raise StorageError(
+                f"cannot enable target_id {tid!r} on stream {stream.stream_id!r} while uncleaned "
+                f"target capabilities or builds remain; complete target cleanup first"
+            )
+
+
 def sync_catalog_streams(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
@@ -603,6 +644,7 @@ def sync_catalog_streams(
     ts = now_sec(now)
     with write_tx(conn, now=ts):
         for stream in catalog.streams.values():
+            _verify_stream_target_transitions(conn, stream)
             conn.execute(
                 """
                 INSERT INTO streams (

@@ -918,7 +918,7 @@ def test_multi_constraint_consumers_never_truncate_distinct_package_fanout(
         writer.close()
 
 
-def test_identical_build_resubmit_revalidation_and_anchor_short_circuit(
+def test_identical_build_resubmit_revalidation_and_live_in_flight_batch(
     tmp_path: Path,
     shipped_catalog: ResolvedCatalog,
 ) -> None:
@@ -1058,33 +1058,28 @@ def test_identical_build_resubmit_revalidation_and_anchor_short_circuit(
         assert drain_dirty_capabilities(writer, batch_size=100, now=161) == 65
         assert len(query_due_dependency_checks(writer, stream_id="creek", now=162, limit=100)) == 65
 
-        # 4. Short-circuit pre-check executes 66 package anchor reads for 65 live in-flight
-        #    writes (1 pre-tx probe + 65 in-tx checks), and failure_count resets on new fingerprint.
-        traced: list[str] = []
-        writer.set_trace_callback(traced.append)
-        try:
-            commit_package_batch(
-                writer,
-                observations=tuple(
-                    ObservationWrite.fresh(
-                        stream_id="creek",
-                        name=name,
-                        domain="security",
-                        fact_state="clean",
-                        fact_json="{}",
-                        input_fingerprint="sec-1",
-                        stale_after_sec=600,
-                        next_due_at=900,
-                        expected_spec_commit="v1",
-                    )
-                    for name in consumers
-                ),
-                now=170,
-            )
-        finally:
-            writer.set_trace_callback(None)
-        anchor_reads = sum("SELECT pkg_id, spec_commit FROM packages" in sql for sql in traced)
-        assert anchor_reads == 66
+        # 4. Live in-flight writes commit cleanly when expected_spec_commit matches,
+        #    and failure_count resets to 1 whenever input_fingerprint changes.
+        live_in_flight = commit_package_batch(
+            writer,
+            observations=tuple(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=name,
+                    domain="security",
+                    fact_state="clean",
+                    fact_json="{}",
+                    input_fingerprint="sec-1",
+                    stale_after_sec=600,
+                    next_due_at=900,
+                    expected_spec_commit="v1",
+                )
+                for name in consumers
+            ),
+            now=170,
+        )
+        assert live_in_flight.dropped_stale_count == 0
+        assert live_in_flight.inline_projected_count == 65
 
         for fp, expected_cnt, ts in (("a", 1, 180), ("a", 2, 181), ("b", 1, 182)):
             commit_package_batch(

@@ -17,6 +17,7 @@ import pytest
 
 from lookout.config import ResolvedCatalog
 from lookout.config.catalog import assemble_resolved_catalog
+from lookout.config.streams import BuildTarget
 from lookout.kernel.db import (
     SCHEMA_VERSION,
     StorageError,
@@ -336,8 +337,8 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
                 """
                 INSERT INTO observations (
                     pkg_id, domain, fact_state, check_state, input_fingerprint,
-                    stale_after_sec, last_attempt_at, next_due_at, fact_json
-                ) VALUES (10, 'security', 'clean', 'ok', 'fp1', 3600, 220, 3820, '{}')
+                    attempt_fingerprint, stale_after_sec, last_attempt_at, next_due_at, fact_json
+                ) VALUES (10, 'security', 'clean', 'ok', 'fp1', 'fp1', 3600, 220, 3820, '{}')
                 """
             )
             writer.execute(
@@ -496,5 +497,94 @@ def test_backup_database_creates_verified_online_snapshot_without_overwriting(
             dangling.symlink_to(tmp_path / "nonexistent_target")
             with pytest.raises(StorageError, match="refusing to overwrite"):
                 backup_database(db_path, dangling)
+    finally:
+        writer.close()
+
+
+def test_sync_streams_rejects_target_arch_rebind_and_uncleaned_target_reenable(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = open_writer(tmp_path / "lookout.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+        creek = shipped_catalog.streams["creek"]
+
+        def _with_creek_targets(targets: dict[str, BuildTarget]) -> ResolvedCatalog:
+            updated_creek = replace(creek, targets=MappingProxyType(targets))
+            streams = dict(shipped_catalog.streams)
+            streams["creek"] = updated_creek
+            return assemble_resolved_catalog(
+                streams,
+                shipped_catalog.packages,
+                shipped_catalog.tracks,
+                shipped_catalog.track_options,
+            )
+
+        # 1. Rebinding an existing target_id to another architecture is rejected even on empty DB.
+        rebound_targets = dict(creek.targets)
+        rebound_targets["rva23"] = replace(
+            creek.targets["rva23"],
+            architecture="aarch64",
+            repository="arm64",
+            label="ARM64",
+        )
+        rev_before = read_meta_state(writer).revision
+        with pytest.raises(StorageError, match="cannot rebind architecture"):
+            sync_catalog_streams(writer, _with_creek_targets(rebound_targets), now=120)
+        assert read_meta_state(writer).revision == rev_before
+        stored_targets = json.loads(
+            writer.execute("SELECT targets_json FROM streams WHERE stream_id = 'creek'").fetchone()[
+                0
+            ]
+        )
+        assert stored_targets["rva23"]["architecture"] == "riscv64"
+
+        # 2. Retiring rva23 succeeds, but re-enabling rva23 before target cleanup is rejected.
+        with write_tx(writer, now=130):
+            cur = writer.execute("INSERT INTO packages (stream_id, name) VALUES ('creek', 'hub')")
+            assert cur.lastrowid is not None
+            pkg_id = int(cur.lastrowid)
+            writer.execute(
+                "INSERT INTO package_capabilities (pkg_id, stream_id, relation, capability_name, "
+                "target_id) VALUES (?, 'creek', 'provides', 'libhub', 'rva23')",
+                (pkg_id,),
+            )
+            writer.execute(
+                "INSERT INTO package_builds (pkg_id, stream_id, target_id, build_state) "
+                "VALUES (?, 'creek', 'rva23', 'succeeded')",
+                (pkg_id,),
+            )
+
+        x86_only = _with_creek_targets({"x86_64": creek.targets["x86_64"]})
+        sync_catalog_streams(writer, x86_only, now=140)
+
+        rev_after_retire = read_meta_state(writer).revision
+        with pytest.raises(StorageError, match="uncleaned target capabilities or builds"):
+            sync_catalog_streams(writer, shipped_catalog, now=150)
+        assert read_meta_state(writer).revision == rev_after_retire
+
+        # Cleaning only capabilities while stale package_builds rows remain still blocks re-enable.
+        with write_tx(writer, now=160):
+            writer.execute(
+                "DELETE FROM package_capabilities WHERE stream_id = 'creek' AND target_id = 'rva23'"
+            )
+        rev_after_partial = read_meta_state(writer).revision
+        with pytest.raises(StorageError, match="uncleaned target capabilities or builds"):
+            sync_catalog_streams(writer, shipped_catalog, now=170)
+        assert read_meta_state(writer).revision == rev_after_partial
+
+        # 3. Once retired target capabilities and builds are cleaned, re-enabling rva23 succeeds.
+        with write_tx(writer, now=180):
+            writer.execute(
+                "DELETE FROM package_builds WHERE stream_id = 'creek' AND target_id = 'rva23'"
+            )
+        sync_catalog_streams(writer, shipped_catalog, now=190)
+        restored_targets = json.loads(
+            writer.execute("SELECT targets_json FROM streams WHERE stream_id = 'creek'").fetchone()[
+                0
+            ]
+        )
+        assert "rva23" in restored_targets
     finally:
         writer.close()

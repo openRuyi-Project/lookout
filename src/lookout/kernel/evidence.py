@@ -50,19 +50,20 @@ ON CONFLICT(domain, subject_key) DO UPDATE SET
 
 _UPSERT_OBSERVATION_SQL: Final[str] = """
 INSERT INTO observations (
-    pkg_id, domain, fact_state, check_state, input_fingerprint, observed_at, checked_at,
-    stale_after_sec, stale_at, last_attempt_at, failure_count, next_due_at,
-    last_error, fact_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    pkg_id, domain, fact_state, check_state, input_fingerprint, attempt_fingerprint,
+    observed_at, checked_at, stale_after_sec, stale_at, last_attempt_at,
+    failure_count, next_due_at, last_error, fact_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(pkg_id, domain) DO UPDATE SET
     fact_state = excluded.fact_state, check_state = excluded.check_state,
     input_fingerprint = excluded.input_fingerprint,
+    attempt_fingerprint = excluded.attempt_fingerprint,
     observed_at = excluded.observed_at, checked_at = excluded.checked_at,
     stale_after_sec = excluded.stale_after_sec, stale_at = excluded.stale_at,
     last_attempt_at = excluded.last_attempt_at,
     failure_count = CASE
         WHEN excluded.check_state = 'error'
-         AND observations.input_fingerprint = excluded.input_fingerprint
+         AND observations.attempt_fingerprint = excluded.attempt_fingerprint
         THEN observations.failure_count + 1
         ELSE excluded.failure_count
     END,
@@ -199,6 +200,7 @@ class ObservationWrite:
     inactive_state: InactiveCheckState | None = None
     in_flight: bool = False
     expected_spec_commit: str | None = None
+    retain_prior_fact: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stream_id", require_token(self.stream_id, "stream_id"))
@@ -218,26 +220,35 @@ class ObservationWrite:
 
     def _validate_kind_invariants(self) -> None:
         shape = (
+            self.kind,
             self.fact_json is not None,
             self.error is not None,
             self.inactive_state is not None,
         )
-        expected = {
-            "fresh": (True, False, False),
-            "revalidated": (False, False, False),
-            "failed": (False, True, False),
-            "inactive": (False, False, True),
+        allowed = {
+            ("fresh", True, False, False),
+            ("fresh", True, True, False),
+            ("revalidated", False, False, False),
+            ("failed", False, True, False),
+            ("inactive", False, False, True),
         }
-        if self.kind not in expected or shape != expected[self.kind]:
+        if shape not in allowed:
             raise StorageError(f"invalid payload/error combination for {self.kind!r} observation")
+        if self.retain_prior_fact and self.kind != "failed":
+            raise StorageError("retain_prior_fact is only valid for failed observations")
+        if self.error is not None:
+            object.__setattr__(self, "error", require_token(self.error, "error"))
         if self.kind == "fresh" and self.fact_json is not None:
             validate_json_text(self.fact_json, "fact_json", require_object=True)
         elif self.kind == "revalidated" and self.stale_after_sec <= 0:
             raise StorageError("revalidated observation requires positive stale_after_sec")
-        elif self.kind == "failed" and self.error is not None:
-            object.__setattr__(self, "error", require_token(self.error, "error"))
         elif self.kind == "inactive" and self.inactive_state not in ("untracked", "not_applicable"):
             raise StorageError("inactive_state must be 'untracked' or 'not_applicable'")
+
+    @property
+    def fresh_check_state(self) -> Literal["ok", "degraded"]:
+        """Return the stored check_state produced by a fresh observation write."""
+        return "degraded" if self.error is not None else "ok"
 
     @classmethod
     def fresh(
@@ -251,10 +262,11 @@ class ObservationWrite:
         input_fingerprint: str,
         stale_after_sec: int,
         next_due_at: int,
+        error: str | None = None,
         in_flight: bool = False,
         expected_spec_commit: str | None = None,
     ) -> ObservationWrite:
-        """Build a confirmed domain observation write."""
+        """Build a confirmed domain observation write (degraded when error is set)."""
         return cls(
             stream_id,
             name,
@@ -265,7 +277,7 @@ class ObservationWrite:
             fact_state,
             stale_after_sec,
             fact_json,
-            None,
+            error,
             None,
             in_flight,
             expected_spec_commit,
@@ -315,8 +327,9 @@ class ObservationWrite:
         fallback_state: str = "unknown",
         in_flight: bool = False,
         expected_spec_commit: str | None = None,
+        retain_prior_fact: bool = False,
     ) -> ObservationWrite:
-        """Build a failed observation write retaining matching prior evidence when present."""
+        """Build a failed observation write retaining prior evidence when applicable."""
         return cls(
             stream_id,
             name,
@@ -331,6 +344,7 @@ class ObservationWrite:
             None,
             in_flight,
             expected_spec_commit,
+            retain_prior_fact,
         )
 
     @classmethod
@@ -530,7 +544,8 @@ def apply_observation_write(
                 pkg_id,
                 write.domain,
                 write.fact_state,
-                "ok",
+                write.fresh_check_state,
+                write.input_fingerprint,
                 write.input_fingerprint,
                 ts,
                 ts,
@@ -539,7 +554,7 @@ def apply_observation_write(
                 ts,
                 0,
                 write.next_due_at,
-                None,
+                write.error,
                 write.fact_json,
             ),
         )
@@ -549,12 +564,14 @@ def apply_observation_write(
         cur = conn.execute(
             """
             UPDATE observations
-            SET check_state = 'ok', checked_at = ?, stale_after_sec = ?, stale_at = ?,
-                last_attempt_at = ?, failure_count = 0, next_due_at = ?, last_error = NULL
+            SET check_state = 'ok', attempt_fingerprint = ?, checked_at = ?,
+                stale_after_sec = ?, stale_at = ?, last_attempt_at = ?,
+                failure_count = 0, next_due_at = ?, last_error = NULL
             WHERE pkg_id = ? AND domain = ?
               AND observed_at IS NOT NULL AND fact_json IS NOT NULL AND input_fingerprint = ?
             """,
             (
+                write.input_fingerprint,
                 ts,
                 write.stale_after_sec,
                 ts + write.stale_after_sec,
@@ -581,6 +598,7 @@ def apply_observation_write(
                 write.fact_state,
                 write.inactive_state,
                 write.input_fingerprint,
+                write.input_fingerprint,
                 None,
                 None,
                 0,
@@ -597,11 +615,29 @@ def apply_observation_write(
     retained = conn.execute(
         """
         UPDATE observations
-        SET check_state = 'degraded', last_attempt_at = ?, failure_count = failure_count + 1,
-            next_due_at = ?, last_error = ?
-        WHERE pkg_id = ? AND domain = ? AND fact_json IS NOT NULL AND input_fingerprint = ?
+        SET check_state = 'degraded',
+            attempt_fingerprint = ?,
+            last_attempt_at = ?,
+            failure_count = CASE
+                WHEN attempt_fingerprint = ? THEN failure_count + 1
+                ELSE 1
+            END,
+            next_due_at = ?,
+            last_error = ?
+        WHERE pkg_id = ? AND domain = ? AND fact_json IS NOT NULL
+          AND (? OR input_fingerprint = ?)
         """,
-        (ts, write.next_due_at, write.error, pkg_id, write.domain, write.input_fingerprint),
+        (
+            write.input_fingerprint,
+            ts,
+            write.input_fingerprint,
+            write.next_due_at,
+            write.error,
+            pkg_id,
+            write.domain,
+            int(write.retain_prior_fact),
+            write.input_fingerprint,
+        ),
     )
     if retained.rowcount == 1:
         return False
@@ -613,6 +649,7 @@ def apply_observation_write(
             write.domain,
             write.fact_state,
             "error",
+            write.input_fingerprint,
             write.input_fingerprint,
             None,
             None,

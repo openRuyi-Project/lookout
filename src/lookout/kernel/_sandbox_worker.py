@@ -157,6 +157,33 @@ def _append_hdr_deps(
             )
 
 
+def _parse_librpm_spec(rpm_mod: Any, spec_file: Path) -> Any | None:
+    rpmspec_none = int(getattr(rpm_mod, "RPMSPEC_NONE", 0))
+    rpmspec_anyarch = int(getattr(rpm_mod, "RPMSPEC_ANYARCH", 1))
+    try:
+        return rpm_mod.spec(str(spec_file), rpmspec_none)
+    except ValueError:
+        rpm_mod.spec(str(spec_file), rpmspec_anyarch)
+        return None
+
+
+def _extract_spec_files(
+    parsed: Any,
+    rpm_mod: Any,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    is_source_bit = int(rpm_mod.RPMBUILD_ISSOURCE)
+    is_patch_bit = int(getattr(rpm_mod, "RPMBUILD_ISPATCH", 2))
+    sources: list[dict[str, object]] = []
+    patches: list[dict[str, object]] = []
+    for location, number, flags in parsed.sources:
+        entry: dict[str, object] = {"number": int(number), "location": str(location)}
+        if int(flags) & is_source_bit:
+            sources.append(entry)
+        elif int(flags) & is_patch_bit:
+            patches.append(entry)
+    return sources, patches
+
+
 def _eval_librpm_profile(
     rpm_mod: Any,
     spec_file: Path,
@@ -181,21 +208,18 @@ def _eval_librpm_profile(
         if arch and target_cpu != arch:
             raise _ArchMismatchError(target_cpu)
 
-        parsed = rpm_mod.spec(str(spec_file))
+        parsed = _parse_librpm_spec(rpm_mod, spec_file)
+        if parsed is None:
+            return {
+                "ok": True,
+                "not_applicable": True,
+                "rpm_version": str(rpm_mod.__version__),
+                "target_cpu": target_cpu,
+            }
         src_hdr = parsed.sourceHeader
         main_name = _decode_rpm_tag(src_hdr[rpm_mod.RPMTAG_NAME])
         check_state, check_excerpt = _classify_check_section(getattr(parsed, "check", None))
-        is_source_bit = int(rpm_mod.RPMBUILD_ISSOURCE)
-        is_patch_bit = int(getattr(rpm_mod, "RPMBUILD_ISPATCH", 2))
-
-        sources: list[dict[str, object]] = []
-        patches: list[dict[str, object]] = []
-        for location, number, flags in parsed.sources:
-            entry: dict[str, object] = {"number": int(number), "location": str(location)}
-            if int(flags) & is_source_bit:
-                sources.append(entry)
-            elif int(flags) & is_patch_bit:
-                patches.append(entry)
+        sources, patches = _extract_spec_files(parsed, rpm_mod)
 
         caps: list[dict[str, str | None]] = []
         seen_caps: set[tuple[str, str, str | None]] = set()
@@ -349,6 +373,13 @@ def _eval_fixture_profile(
     reported_cpu = str(template.get("target_cpu", target_macros.get("_target_cpu", arch)))
     if arch and reported_cpu != arch and not template.get("allow_cpu_mismatch"):
         raise _ArchMismatchError(reported_cpu)
+    if template.get("not_applicable"):
+        return {
+            "ok": True,
+            "not_applicable": True,
+            "rpm_version": str(template.get("rpm_version", "fixture-1.0")),
+            "target_cpu": reported_cpu,
+        }
 
     check_state, check_excerpt = _classify_check_section(
         cast(str | None, template.get("check_script"))

@@ -328,3 +328,120 @@ def test_rowid_reuse_and_stale_in_flight_tasks_never_pollute_other_or_newer_pack
         )
     finally:
         writer.close()
+
+
+def test_observation_retain_prior_fact_separates_fact_and_attempt_fingerprints(
+    tmp_path: Path,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = open_writer(tmp_path / "attempt_fp.sqlite3", now=100)
+    try:
+        sync_catalog_streams(writer, shipped_catalog, now=110)
+        with pytest.raises(StorageError, match="retain_prior_fact"):
+            ObservationWrite(
+                stream_id="creek",
+                name="openssl",
+                domain="rpm_spec",
+                input_fingerprint="fp-1",
+                next_due_at=500,
+                kind="fresh",
+                fact_state="ok",
+                stale_after_sec=900,
+                fact_json="{}",
+                retain_prior_fact=True,
+            )
+
+        commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite(stream_id="creek", name="openssl", spec_commit="c1"),),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="openssl",
+                    domain="rpm_spec",
+                    fact_state="ok",
+                    fact_json='{"subpackages":[]}',
+                    input_fingerprint="fp-1",
+                    stale_after_sec=900,
+                    next_due_at=1000,
+                ),
+            ),
+            now=200,
+        )
+
+        # Retain prior fact across fp-1 -> fp-2 failure, then increment backoff on repeated fp-2.
+        for fp, ts, expected_failures in (("fp-2", 300, 1), ("fp-2", 310, 2), ("fp-3", 320, 1)):
+            commit_package_batch(
+                writer,
+                observations=(
+                    ObservationWrite.failed(
+                        stream_id="creek",
+                        name="openssl",
+                        domain="rpm_spec",
+                        fallback_state="parse_error",
+                        input_fingerprint=fp,
+                        stale_after_sec=900,
+                        next_due_at=ts + 300,
+                        error="eval_failed",
+                        retain_prior_fact=True,
+                    ),
+                ),
+                now=ts,
+            )
+            row = writer.execute(
+                "SELECT check_state, input_fingerprint, attempt_fingerprint, "
+                "failure_count, fact_json FROM observations WHERE domain = 'rpm_spec'"
+            ).fetchone()
+            assert row["check_state"] == "degraded"
+            assert row["input_fingerprint"] == "fp-1"
+            assert row["attempt_fingerprint"] == fp
+            assert int(row["failure_count"]) == expected_failures
+            assert row["fact_json"] == '{"subpackages":[]}'
+
+        # A failed attempt fingerprint cannot revalidate prior evidence produced by fp-1.
+        rev_before_reval = read_meta_state(writer).revision
+        with pytest.raises(StorageError, match="cannot revalidate"):
+            commit_package_batch(
+                writer,
+                observations=(
+                    ObservationWrite.revalidated(
+                        stream_id="creek",
+                        name="openssl",
+                        domain="rpm_spec",
+                        input_fingerprint="fp-3",
+                        stale_after_sec=900,
+                        next_due_at=900,
+                    ),
+                ),
+                now=330,
+            )
+        assert read_meta_state(writer).revision == rev_before_reval
+
+        # Default retain_prior_fact=False clears incompatible fact_json on fingerprint change.
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.failed(
+                    stream_id="creek",
+                    name="openssl",
+                    domain="rpm_spec",
+                    fallback_state="parse_error",
+                    input_fingerprint="fp-4",
+                    stale_after_sec=900,
+                    next_due_at=700,
+                    error="eval_failed",
+                ),
+            ),
+            now=400,
+        )
+        cleared = writer.execute(
+            "SELECT check_state, input_fingerprint, attempt_fingerprint, "
+            "failure_count, fact_json FROM observations WHERE domain = 'rpm_spec'"
+        ).fetchone()
+        assert cleared["check_state"] == "error"
+        assert cleared["input_fingerprint"] == "fp-4"
+        assert cleared["attempt_fingerprint"] == "fp-4"
+        assert int(cleared["failure_count"]) == 1
+        assert cleared["fact_json"] is None
+    finally:
+        writer.close()
