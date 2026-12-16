@@ -118,6 +118,7 @@ class SpecCollectionSummary:
     evaluated_packages: int
     revalidated_packages: int
     skipped_fresh_packages: int
+    retry_pending_packages: int
     failed_packages: int
     partial_packages: int
     pruned_packages: int
@@ -290,6 +291,7 @@ def _extract_configured_local_sources(
 
 
 def _compute_env_digest(
+    stream: StreamConfig,
     sandbox: SandboxPool,
     sandbox_targets: Sequence[SandboxTarget],
     macros: Sequence[MacroInput],
@@ -297,6 +299,8 @@ def _compute_env_digest(
     return canonical_digest(
         {
             "collector_version": SPEC_COLLECTOR_VERSION,
+            # Identical blobs do not establish the provenance of a Git changelog.
+            "source": (stream.git_repo_url, stream.git_branch),
             "backend": sandbox.config.backend,
             "strict_confinement": sandbox.config.strict_confinement,
             "targets": [
@@ -401,10 +405,10 @@ def _plan_stream_candidates(
     catalog: ResolvedCatalog,
     pkg_trees: Mapping[str, PackageTree],
     stored: Mapping[str, _StoredPkgState],
-) -> tuple[list[_EvalCandidate], list[ObservationWrite], int]:
+) -> tuple[list[_EvalCandidate], list[ObservationWrite], int, int]:
     to_evaluate: list[_EvalCandidate] = []
     refreshed_obs: list[ObservationWrite] = []
-    skipped_fresh = 0
+    skipped_fresh = retry_pending = 0
 
     for pkg_name, pkg_tree in pkg_trees.items():
         policy = catalog.declared_policy_for(pkg_name, run.stream.stream_id)
@@ -440,9 +444,11 @@ def _plan_stream_candidates(
                     next_due_at=run.ts + run.schedule.recheck_interval_sec,
                 )
             )
+        elif existing is not None and existing.failure_count:
+            retry_pending += 1
         else:
             skipped_fresh += 1
-    return to_evaluate, refreshed_obs, skipped_fresh
+    return to_evaluate, refreshed_obs, skipped_fresh, retry_pending
 
 
 def _resolve_succeeded_changelogs(
@@ -711,7 +717,9 @@ def _make_failed_writes(
     existing = cand.existing
     prior_failures = _prior_consecutive_failures(existing, cand.input_fingerprint)
     if existing is None:
-        src_write: PackageSourceWrite | None = PackageSourceWrite(run.stream.stream_id, cand.name)
+        src_write: PackageSourceWrite | None = PackageSourceWrite(
+            run.stream.stream_id, cand.name, capabilities=()
+        )
     elif prior_failures == 0 or excluded_targets:
         # A failed parse cannot revoke a target; explicit exclusions and removals can.
         src_write = PackageSourceWrite.revoke_targets(
@@ -730,7 +738,7 @@ def _make_failed_writes(
         stale_after_sec=run.schedule.stale_after_sec,
         next_due_at=run.ts + run.schedule.retry_delay(prior_failures),
         error=error_msg,
-        retain_prior_fact=True,
+        retain_prior_fact=existing is not None,
     )
     return src_write, obs_write
 
@@ -900,7 +908,7 @@ def collect_stream_specs(
         repo_dir=repo_dir,
         stream=stream,
         head_commit=head_commit,
-        env_digest=_compute_env_digest(sandbox, sandbox_targets, stream_macros),
+        env_digest=_compute_env_digest(stream, sandbox, sandbox_targets, stream_macros),
         history_rewritten=history_rewritten,
         sandbox_targets=sandbox_targets,
         stream_macros=stream_macros,
@@ -909,8 +917,9 @@ def collect_stream_specs(
         git_bin=git_bin,
     )
     authoritative_names = frozenset(pkg_trees)
-    to_evaluate, revalidated_obs, skipped_fresh = _plan_stream_candidates(
-        run, catalog, pkg_trees, stored
+    # A cleared HEAD leaves names to prune, not a baseline for the new source.
+    to_evaluate, revalidated_obs, skipped_fresh, retry_pending = _plan_stream_candidates(
+        run, catalog, pkg_trees, stored if prior_head is not None else {}
     )
     sources_out, eval_obs, failed_count, partial_count = _execute_evaluations(
         run, to_evaluate, sandbox, authoritative_count=len(authoritative_names)
@@ -943,6 +952,7 @@ def collect_stream_specs(
         evaluated_packages=len(to_evaluate),
         revalidated_packages=len(revalidated_obs),
         skipped_fresh_packages=skipped_fresh,
+        retry_pending_packages=retry_pending,
         failed_packages=failed_count,
         partial_packages=partial_count,
         pruned_packages=pruned_count,

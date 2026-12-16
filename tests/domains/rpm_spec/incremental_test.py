@@ -287,3 +287,41 @@ def test_patch_evidence_follows_declared_paths_not_shared_git_blobs(spec_env: Sp
 
     assert spec_env.fact("a").patch_cves == ("CVE-2026-1234", "CVE-2026-2001")
     assert spec_env.fact("b").patch_cves == ("CVE-2026-1234",)
+
+
+def test_new_git_source_with_identical_blobs_gets_its_own_commit(spec_env: SpecTestEnv) -> None:
+    spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
+    original = spec_env.commit("Main history")
+    spec_env.collect(now=101)
+    spec_env.git("checkout", "--orphan", "other")
+    new = spec_env.commit("Independent history")
+    assert new != original
+    creek = spec_env.catalog.streams["creek"]
+    spec_env.configure(
+        streams={**spec_env.catalog.streams, "creek": replace(creek, git_branch="other")}, now=102
+    )
+    result = spec_env.collect(now=103)
+    assert result.previous_head_commit is None
+    assert result.evaluated_packages == 1
+    assert spec_env.pkg_row("ripgrep")["spec_commit"] == new
+    assert spec_env.fact("ripgrep").spec_commit == new
+    assert spec_env.collect(now=104).skipped_fresh_packages == 1
+
+
+def test_failed_spec_in_new_source_does_not_retain_original_provides(spec_env: SpecTestEnv) -> None:
+    spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
+    spec_env.commit("Main")
+    spec_env.collect(now=101)
+    assert spec_env.capability_targets("ripgrep")
+    spec_env.git("checkout", "-b", "replacement")
+    spec_env.write_files({"SPECS/ripgrep/ripgrep.spec": b"broken"})
+    spec_env.commit("Unparseable replacement")
+    creek = spec_env.catalog.streams["creek"]
+    spec_env.configure(
+        streams={**spec_env.catalog.streams, "creek": replace(creek, git_branch="replacement")},
+        now=102,
+    )
+    assert spec_env.collect(now=103).failed_packages == 1
+    assert spec_env.pkg_row("ripgrep")["packaged_version"] is None
+    assert spec_env.obs_row("ripgrep")["fact_json"] is None
+    assert not spec_env.capability_targets("ripgrep")

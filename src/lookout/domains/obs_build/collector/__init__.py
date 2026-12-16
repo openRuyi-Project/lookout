@@ -82,6 +82,7 @@ class ObsCollectionSummary:
     failed_packages: int
     resolved_header_versions: int
     awaiting_metadata: bool = False
+    retry_pending_packages: int = 0
     commit_result: ProjectionCommitResult | None = None
 
 
@@ -340,10 +341,18 @@ class _Batch:
                     retain_prior_fact=keep,
                 )
             )
-        return self.publish(conn, len(packages), failed=len(packages))
+        return self.publish(
+            conn, len(packages), failed=len(pending), retry_pending=len(packages) - len(pending)
+        )
 
     def publish(
-        self, conn: sqlite3.Connection, total: int, *, failed: int = 0, resolved: int = 0
+        self,
+        conn: sqlite3.Connection,
+        total: int,
+        *,
+        failed: int = 0,
+        retry_pending: int = 0,
+        resolved: int = 0,
     ) -> ObsCollectionSummary:
         result = None
         if self.builds or self.observations or self.upstream:
@@ -368,7 +377,8 @@ class _Batch:
             total_packages=total,
             updated_packages=updated,
             revalidated_packages=revalidated,
-            skipped_fresh_packages=total - updated - revalidated - failed,
+            skipped_fresh_packages=total - updated - revalidated - failed - retry_pending,
+            retry_pending_packages=retry_pending,
             degraded_packages=sum(
                 w.kind == "fresh" and w.error is not None for w in self.observations
             ),

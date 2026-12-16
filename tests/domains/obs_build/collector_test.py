@@ -616,6 +616,9 @@ def test_poll_mode_respects_prior_metadata_checkpoint_health(
         assert obs_env.read_fact("hub").last_successful_version == "1.0"
         if status_only:
             assert follow_up.awaiting_metadata is True
+        else:
+            assert follow_up.retry_pending_packages == 1
+            assert follow_up.skipped_fresh_packages == follow_up.failed_packages == 0
     else:
         assert check_state == "degraded"
         assert failed_x86 == ["hub"]
