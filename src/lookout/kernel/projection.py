@@ -22,6 +22,7 @@ from lookout.kernel.db import (
     StorageError,
     now_sec,
     parse_finite_json_float,
+    read_meta_state,
     reconcile_meta_watermarks,
     reject_nonfinite_json,
     require_token,
@@ -119,6 +120,20 @@ class SpecInventory:
         if any(name != require_token(name, "package.name") for name in self.names):
             raise StorageError("noncanonical name in SPEC inventory")
 
+    def check_scope(
+        self,
+        sources: Sequence[PackageSourceWrite],
+        builds: Sequence[PackageBuildWrite],
+        observations: Sequence[ObservationWrite],
+        upstream: Sequence[UpstreamEvidenceWrite],
+    ) -> None:
+        if builds or upstream:
+            raise StorageError("SPEC inventory only accepts source and rpm_spec writes")
+        if any(w.name not in self.names for w in chain(sources, observations)):
+            raise StorageError("package outside declared SPEC inventory")
+        if any(w.domain != "rpm_spec" for w in observations):
+            raise StorageError("publication only accepts rpm_spec evidence")
+
 
 @dataclass(frozen=True, slots=True)
 class ObsPoll:
@@ -127,14 +142,45 @@ class ObsPoll:
     stream_id: str
     catalog: ResolvedCatalog
 
-    def check_snapshots(
-        self, builds: Sequence[PackageBuildWrite], observations: Sequence[ObservationWrite]
+    def check_scope(
+        self,
+        sources: Sequence[PackageSourceWrite],
+        builds: Sequence[PackageBuildWrite],
+        observations: Sequence[ObservationWrite],
+        upstream: Sequence[UpstreamEvidenceWrite],
     ) -> None:
+        if sources:
+            raise StorageError("OBS poll cannot change sources")
+        if any(w.domain != "obs_build" for w in chain(observations, upstream)):
+            raise StorageError("publication only accepts obs_build evidence")
         snapshots = {b.name for b in builds if b.replace_all_targets}
         if len(snapshots) != len(builds):
             raise StorageError("OBS poll requires full target snapshots")
         if any(w.kind == "fresh" and w.name not in snapshots for w in observations):
             raise StorageError("fresh OBS fact without target snapshot")
+
+
+@dataclass(frozen=True, slots=True)
+class VersionPoll:
+    """One probe batch shared by packages from the same inventory snapshot."""
+
+    revision: int
+    stream_ids: frozenset[str]
+
+    def check_scope(
+        self,
+        sources: Sequence[PackageSourceWrite],
+        builds: Sequence[PackageBuildWrite],
+        observations: Sequence[ObservationWrite],
+        upstream: Sequence[UpstreamEvidenceWrite],
+    ) -> None:
+        if sources or builds or any(w.stream_id not in self.stream_ids for w in observations):
+            raise StorageError("version poll outside selected inventories")
+        if any(w.domain != "upstream_version" for w in chain(observations, upstream)):
+            raise StorageError("version poll only accepts upstream_version evidence")
+
+
+type _Publication = SpecInventory | ObsPoll | VersionPoll
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,25 +229,33 @@ def _clean_fact_str(value: object) -> str | None:
     return None
 
 
-def _extract_summary_and_fts_fields(
-    pkg_id: int,
-    domain: str,
-    raw_json: str | None,
+def _project_observation(
+    pkg: sqlite3.Row,
+    obs: sqlite3.Row,
     *,
     need_fts: bool,
     fields: dict[str, str | None],
-) -> None:
+) -> str:
+    domain, raw_json = obs["domain"], obs["fact_json"]
+    pkg_id, state = int(pkg["pkg_id"]), str(obs["fact_state"])
     if domain == "upstream_version":
         fact = _decode_fact_object(raw_json, pkg_id, domain)
         fields["upstream_version"] = _clean_fact_str(fact.get("latest_version"))
         if need_fts:
             fields["upstream_id"] = _clean_fact_str(fact.get("upstream_id")) or ""
+        # SPEC can commit before the next poll. Keep the upstream value, not a
+        # comparison against an earlier package, in the indexed projection.
+        if state in {"current", "changed", "outdated", "ahead"} and any(
+            key in fact and fact[key] != pkg[key] for key in ("spec_commit", "packaged_version")
+        ):
+            return "unknown"
     elif need_fts and domain == "rpm_spec":
         fact = _decode_fact_object(raw_json, pkg_id, domain)
         fields["subpackages"] = _join_string_tokens(fact.get("subpackages"))
     elif need_fts and domain == "security":
         fact = _decode_fact_object(raw_json, pkg_id, domain)
         fields["advisory_ids"] = _join_string_tokens(fact.get("advisory_ids"))
+    return state
 
 
 def _build_projection_row(
@@ -231,7 +285,7 @@ def _build_projection_row(
 
     for obs in pkg_obs:
         domain = str(obs["domain"])
-        fact_state = str(obs["fact_state"])
+        fact_state = _project_observation(pkg_row, obs, need_fts=need_fts, fields=extracted)
         check_state = str(obs["check_state"])
         stale_at = None if obs["stale_at"] is None else int(obs["stale_at"])
 
@@ -244,9 +298,6 @@ def _build_projection_row(
         if stale_at is not None:
             stale_candidates.append(stale_at)
 
-        _extract_summary_and_fts_fields(
-            pkg_id, domain, obs["fact_json"], need_fts=need_fts, fields=extracted
-        )
         domain_summaries[domain] = {
             "fact_state": fact_state,
             "check_state": check_state,
@@ -593,7 +644,7 @@ def _apply_live_writes(
     builds: Sequence[PackageBuildWrite],
     observations: Sequence[ObservationWrite],
     upstream_evidence: Sequence[UpstreamEvidenceWrite],
-    publication: SpecInventory | ObsPoll | None,
+    publication: _Publication | None,
     obs_gates: _ObsGates,
     ts: int,
 ) -> tuple[dict[tuple[str, str], int], set[int], set[int], SourceMutationEffects, int]:
@@ -657,7 +708,7 @@ def _apply_live_writes(
 
 
 def _check_batch(
-    publication: SpecInventory | ObsPoll | None,
+    publication: _Publication | None,
     sources: Sequence[PackageSourceWrite],
     builds: Sequence[PackageBuildWrite],
     observations: Sequence[ObservationWrite],
@@ -669,21 +720,11 @@ def _check_batch(
     check_upstream_keys(upstream)
     if publication is None:
         return
-    if any(w.stream_id != publication.stream_id for w in chain(sources, builds, observations)):
+    if not isinstance(publication, VersionPoll) and any(
+        w.stream_id != publication.stream_id for w in chain(sources, builds, observations)
+    ):
         raise StorageError("cross-stream publication")
-    if isinstance(publication, SpecInventory):
-        domain = "rpm_spec"
-        if builds or upstream:
-            raise StorageError("SPEC inventory only accepts source and rpm_spec writes")
-        if any(w.name not in publication.names for w in chain(sources, observations)):
-            raise StorageError("package outside declared SPEC inventory")
-    else:
-        domain = "obs_build"
-        if sources:
-            raise StorageError("OBS poll cannot change sources")
-        publication.check_snapshots(builds, observations)
-    if any(w.domain != domain for w in chain(observations, upstream)):
-        raise StorageError(f"publication only accepts {domain} evidence")
+    publication.check_scope(sources, builds, observations, upstream)
 
 
 def read_synced_head(
@@ -706,9 +747,11 @@ def read_synced_head(
     return row[0]
 
 
-def _begin_publication(
-    conn: sqlite3.Connection, publication: SpecInventory | ObsPoll, ts: int
-) -> None:
+def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: int) -> None:
+    if isinstance(publication, VersionPoll):
+        if read_meta_state(conn).revision != publication.revision:
+            raise StalePublicationError("database changed during collection; rerun the pass")
+        return
     head = read_synced_head(conn, publication.catalog, publication.stream_id)
     if isinstance(publication, SpecInventory):
         if head != publication.previous_head:
@@ -727,7 +770,7 @@ def commit_package_batch(
     builds: Sequence[PackageBuildWrite] = (),
     observations: Sequence[ObservationWrite] = (),
     upstream_evidence: Sequence[UpstreamEvidenceWrite] = (),
-    publication: SpecInventory | ObsPoll | None = None,
+    publication: _Publication | None = None,
     fanout_limit: int = FANOUT_INLINE_LIMIT,
     now: int | None = None,
 ) -> ProjectionCommitResult:
@@ -735,7 +778,9 @@ def commit_package_batch(
     if fanout_limit < 0:
         raise StorageError("fanout_limit must be non-negative")
     _check_batch(publication, sources, builds, observations, upstream_evidence)
-    has_non_obs = bool(sources or upstream_evidence or isinstance(publication, SpecInventory))
+    has_non_obs = bool(
+        sources or upstream_evidence or isinstance(publication, (SpecInventory, VersionPoll))
+    )
     if not (has_non_obs or builds or observations):
         return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, 0)
 

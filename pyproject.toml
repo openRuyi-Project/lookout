@@ -26,9 +26,14 @@ requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115,<1",
     "jinja2>=3.1,<4",
+    "packaging>=24,<27",
     "pydantic>=2.12,<3",
+    "tomlkit>=0.15,<1",
     "uvicorn>=0.30,<1",
 ]
+
+[project.optional-dependencies]
+upstream = ["nvchecker==2.22", "jq>=1.8,<2"]
 
 [project.scripts]
 lookout = "lookout.cli:main"
@@ -48,6 +53,8 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["lookout*", "nvchecker_source*"]
+namespaces = true
 
 [tool.setuptools.package-data]
 lookout = ["py.typed"]
@@ -61,7 +68,7 @@ xfail_strict = true
 
 [tool.pyright]
 include = ["src", "scripts", "tests"]
-extraPaths = ["."]
+extraPaths = ["src", "."]
 pythonVersion = "3.14"
 typeCheckingMode = "strict"
 

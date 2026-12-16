@@ -1,0 +1,611 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Upstream track deduplication, bounded probing, and per-stream package version evaluation."""
+
+import sqlite3
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from itertools import batched
+from typing import Final
+
+from lookout.config import (
+    PackagePolicy,
+    ResolvedCatalog,
+    SecretToken,
+    VersionTrack,
+    canonical_digest,
+)
+from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SpecFact, decode_spec_fact
+from lookout.domains.upstream_version.collector._nvchecker import (
+    NvcheckerRunner,
+    TrackProbeOutcome,
+    TrackRunner,
+    VersionCollectError,
+)
+from lookout.domains.upstream_version.models import (
+    VERSION_DOMAIN_ID,
+    TrackProbeEvidence,
+    WatchedTrackFact,
+    decode_track_probe_evidence,
+    encode_track_probe_evidence,
+    encode_upstream_version_fact,
+    evaluate_package_version,
+)
+from lookout.kernel import (
+    ObservationWrite,
+    ProjectionCommitResult,
+    StalePublicationError,
+    UpstreamEvidenceWrite,
+    VersionPoll,
+    commit_package_batch,
+    read_meta_state,
+    read_synced_head,
+)
+from lookout.kernel.db import SQL_CHUNK_SIZE, StorageError, now_sec, read_tx
+from lookout.kernel.evidence import InactiveCheckState
+
+
+@dataclass(frozen=True, slots=True)
+class VersionScheduleConfig:
+    """Freshness and exponential retry backoff parameters for upstream_version checks."""
+
+    stale_after_sec: int = 86400
+    poll_interval_sec: int = 21600
+    retry_base_sec: int = 300
+    retry_max_sec: int = 3600
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("stale_after_sec", self.stale_after_sec),
+            ("poll_interval_sec", self.poll_interval_sec),
+            ("retry_base_sec", self.retry_base_sec),
+            ("retry_max_sec", self.retry_max_sec),
+        ):
+            if val <= 0:
+                raise ValueError(f"VersionScheduleConfig.{name} must be positive")
+
+    def retry_delay(self, prior_failures: int) -> int:
+        """Compute deterministic capped exponential backoff in seconds."""
+        shift = min(max(0, prior_failures), 16)
+        return min(self.retry_max_sec, self.retry_base_sec * (1 << shift))
+
+
+@dataclass(frozen=True, slots=True)
+class VersionCollectionSummary:
+    """Per-stream package version evaluation counters from one collection pass."""
+
+    stream_id: str
+    total_packages: int
+    inactive_packages: int
+    updated_packages: int
+    revalidated_packages: int
+    skipped_fresh_packages: int
+    retry_pending_packages: int
+    degraded_packages: int
+    failed_packages: int
+    probed_tracks: int
+    commit_result: ProjectionCommitResult | None = None
+
+    @property
+    def tracked_packages(self) -> int:
+        """Number of packages referencing at least one configured VersionTrack."""
+        return self.total_packages - self.inactive_packages
+
+
+@dataclass(frozen=True, slots=True)
+class _Plan:
+    """A package consumes its comparison track and optional independent watches."""
+
+    pkg_id: int
+    stream_id: str
+    name: str
+    spec_commit: str | None
+    spec_fp: str | None
+    spec_at: int | None
+    spec_expires: int | None
+    check_state: str | None
+    input_fp: str | None
+    attempt_fp: str | None
+    next_due: int | None
+    expires: int | None
+    last_error: str | None
+    policy: PackagePolicy
+    comparison: VersionTrack | None
+    watches: tuple[VersionTrack, ...]
+
+    @property
+    def tracks(self) -> tuple[VersionTrack, ...]:
+        return (self.comparison, *self.watches) if self.comparison else self.watches
+
+    @property
+    def inactive_state(self) -> InactiveCheckState:
+        return "not_applicable" if self.policy.comparison_track is None else "untracked"
+
+
+@dataclass(frozen=True, slots=True)
+class _Slot:
+    """A cached or newly probed track. A failed retry never moves the success clocks."""
+
+    track: VersionTrack
+    evidence: TrackProbeEvidence | None
+    observed_at: int | None
+    stale_at: int | None
+    next_due: int
+    error: str | None
+    failures: int = 0
+
+    def as_watch(self) -> WatchedTrackFact:
+        ev = self.evidence
+        return WatchedTrackFact(
+            track_id=self.track.track_id,
+            source=self.track.source,
+            track_fingerprint=self.track.fingerprint,
+            version=ev.version if ev else None,
+            revision=ev.revision if ev else None,
+            revision_committed_at=ev.revision_committed_at if ev else None,
+            observed_at=self.observed_at,
+            stale_at=self.stale_at,
+            error=self.error,
+        )
+
+    def identity(self) -> tuple[object, ...]:
+        ev = self.evidence
+        return (
+            self.track.track_id,
+            self.track.fingerprint,
+            (ev.version, ev.revision, ev.revision_committed_at) if ev else None,
+        )
+
+
+_DEFAULT_SCHEDULE: Final = VersionScheduleConfig()
+
+
+def _plans(conn: sqlite3.Connection, catalog: ResolvedCatalog, sid: str, ts: int) -> list[_Plan]:
+    if read_synced_head(conn, catalog, sid) is None:
+        # Retired package rows do not authorize a new source to issue requests.
+        return []
+    rows = conn.execute(
+        """
+        SELECT p.pkg_id, p.name, p.spec_commit,
+               v.check_state, v.input_fingerprint, v.attempt_fingerprint,
+               v.next_due_at, v.stale_at AS expires, v.last_error,
+               s.input_fingerprint AS spec_fp, s.observed_at, s.stale_at
+        FROM packages AS p
+        LEFT JOIN observation_checks AS v ON v.pkg_id = p.pkg_id AND v.domain = ?
+        LEFT JOIN observation_checks AS s ON s.pkg_id = p.pkg_id AND s.domain = ?
+            AND s.observed_at IS NOT NULL AND s.input_fingerprint = s.attempt_fingerprint
+            AND (s.stale_at IS NULL OR s.stale_at > ?)
+        WHERE p.stream_id = ? ORDER BY p.pkg_id
+        """,
+        (VERSION_DOMAIN_ID, SPEC_DOMAIN_ID, ts, sid),
+    )
+    plans: list[_Plan] = []
+    for row in rows:
+        policy = catalog.policy_for(row["name"], sid)
+        comparison = catalog.tracks.get(policy.comparison_track or "")
+        watches = tuple(
+            catalog.tracks[k] for k in dict.fromkeys(policy.watch) if k in catalog.tracks
+        )
+        plans.append(
+            _Plan(
+                pkg_id=row["pkg_id"],
+                stream_id=sid,
+                name=row["name"],
+                spec_commit=row["spec_commit"],
+                spec_fp=row["spec_fp"],
+                spec_at=row["observed_at"],
+                spec_expires=row["stale_at"],
+                check_state=row["check_state"],
+                input_fp=row["input_fingerprint"],
+                attempt_fp=row["attempt_fingerprint"],
+                next_due=row["next_due_at"],
+                expires=row["expires"],
+                last_error=row["last_error"],
+                policy=policy,
+                comparison=comparison,
+                watches=watches,
+            )
+        )
+    return plans
+
+
+def _cached_tracks(
+    conn: sqlite3.Connection, tracks: Mapping[str, VersionTrack]
+) -> dict[str, _Slot]:
+    cached: dict[str, _Slot] = {}
+    for chunk in batched(tracks, SQL_CHUNK_SIZE, strict=False):
+        rows = conn.execute(
+            f"""
+            SELECT subject_key, input_fingerprint, observed_at, stale_at, failure_count,
+                   next_due_at, last_error, evidence_json FROM upstream_evidence
+            WHERE domain = ? AND subject_key IN ({",".join("?" * len(chunk))})
+            """,
+            (VERSION_DOMAIN_ID, *chunk),
+        )
+        for row in rows:
+            tid = row["subject_key"]
+            track = tracks[tid]
+            if row["input_fingerprint"] != track.fingerprint:
+                continue
+            evidence = None
+            if row["evidence_json"] is not None:
+                try:
+                    evidence = decode_track_probe_evidence(
+                        row["evidence_json"], expected_track_id=tid
+                    )
+                except ValueError as err:
+                    raise StorageError(f"invalid evidence for track {tid!r}") from err
+                if not evidence.matches(track):
+                    raise StorageError(f"stored evidence mismatches track {tid!r}")
+            cached[tid] = _Slot(
+                track,
+                evidence,
+                row["observed_at"],
+                row["stale_at"],
+                row["next_due_at"],
+                row["last_error"],
+                row["failure_count"],
+            )
+    return cached
+
+
+def _resolve_probe(
+    track: VersionTrack,
+    prior: _Slot | None,
+    result: TrackProbeOutcome | None,
+    schedule: VersionScheduleConfig,
+    ts: int,
+) -> tuple[_Slot, UpstreamEvidenceWrite]:
+    ev = result.evidence if result else None
+    tid = track.track_id
+    if ev is None or not ev.matches(track):
+        error = (result.error if result else None) or "missing or mismatched track result"
+        due = ts + schedule.retry_delay(prior.failures if prior else 0)
+        failed = UpstreamEvidenceWrite.failed(
+            domain=VERSION_DOMAIN_ID,
+            subject_key=tid,
+            input_fingerprint=track.fingerprint,
+            stale_after_sec=schedule.stale_after_sec,
+            next_due_at=due,
+            error=error,
+            retain_prior_evidence=prior is not None,
+        )
+        if prior:
+            return replace(prior, next_due=due, error=error), failed
+        return _Slot(track, None, None, None, due, error), failed
+
+    due = ts + schedule.poll_interval_sec
+    if prior is not None and prior.evidence == ev and prior.observed_at is not None:
+        write = UpstreamEvidenceWrite.revalidated(
+            domain=VERSION_DOMAIN_ID,
+            subject_key=tid,
+            input_fingerprint=track.fingerprint,
+            stale_after_sec=schedule.stale_after_sec,
+            next_due_at=due,
+        )
+        observed_at = prior.observed_at
+    else:
+        write = UpstreamEvidenceWrite.fresh(
+            domain=VERSION_DOMAIN_ID,
+            subject_key=tid,
+            input_fingerprint=track.fingerprint,
+            evidence_json=encode_track_probe_evidence(ev),
+            stale_after_sec=schedule.stale_after_sec,
+            next_due_at=due,
+        )
+        observed_at = ts
+    return _Slot(track, ev, observed_at, ts + schedule.stale_after_sec, due, None), write
+
+
+def _probe_due(
+    tracks: Mapping[str, VersionTrack],
+    slots: dict[str, _Slot],
+    runner: TrackRunner | None,
+    catalog: ResolvedCatalog,
+    token: SecretToken | None,
+    schedule: VersionScheduleConfig,
+    ts: int,
+) -> dict[str, UpstreamEvidenceWrite]:
+    # A failed track obeys backoff even if the previous evidence has expired.
+    due: dict[str, VersionTrack] = {}
+    for tid, track in tracks.items():
+        slot = slots.get(tid)
+        if (
+            slot is None
+            or slot.next_due <= ts
+            or (not slot.error and (slot.stale_at is None or slot.stale_at <= ts))
+        ):
+            due[tid] = track
+    if not due:
+        return {}
+    ordered = sorted(due, key=lambda k: (slots[k].next_due if k in slots else -1, k))
+    active = runner if runner is not None else NvcheckerRunner()
+    outcomes = active.probe_tracks(
+        {tid: due[tid] for tid in ordered}, track_options=catalog.track_options, github_token=token
+    )
+    writes: dict[str, UpstreamEvidenceWrite] = {}
+    for tid, track in due.items():
+        slots[tid], writes[tid] = _resolve_probe(
+            track, slots.get(tid), outcomes.get(tid), schedule, ts
+        )
+    return writes
+
+
+def _spec_facts(conn: sqlite3.Connection, pkg_ids: Sequence[int]) -> dict[int, SpecFact]:
+    loaded: dict[int, SpecFact] = {}
+    with read_tx(conn):
+        for chunk in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
+            rows = conn.execute(
+                f"""
+                SELECT pkg_id, fact_json FROM observation_facts
+                WHERE domain = ? AND pkg_id IN ({",".join("?" * len(chunk))})
+                """,
+                (SPEC_DOMAIN_ID, *chunk),
+            )
+            for row in rows:
+                loaded[row["pkg_id"]] = decode_spec_fact(row["fact_json"])
+    return loaded
+
+
+@dataclass(frozen=True, slots=True)
+class _Evaluation:
+    plan: _Plan
+    primary: _Slot | None
+    watches: tuple[_Slot, ...]
+    fingerprint: str
+    expires: int
+    due: int
+    error: str | None
+    unavailable: bool
+
+
+def _fingerprint(
+    plan: _Plan,
+    primary: _Slot | None,
+    watches: tuple[_Slot, ...],
+) -> str:
+    # Only materialized inputs participate. A complete outage may retain matching
+    # evidence, but cannot renew it. Watch clocks are part of the stored dossier.
+    return canonical_digest(
+        {
+            "spec": (plan.spec_commit, plan.spec_fp, plan.spec_at) if plan.spec_fp else None,
+            "compare": plan.policy.comparison_track,
+            "label": plan.policy.track_label,
+            "primary": primary.identity() if primary else None,
+            "watches": [(s.identity(), s.observed_at, s.stale_at) for s in watches],
+        }
+    )
+
+
+def _inputs(
+    plan: _Plan, slots: Mapping[str, _Slot], ts: int, schedule: VersionScheduleConfig
+) -> _Evaluation:
+    primary = slots[plan.comparison.track_id] if plan.comparison else None
+    watches = tuple(slots[t.track_id] for t in plan.watches)
+    active = (primary, *watches) if primary else watches
+    valid_until = [s.stale_at for s in active if not s.error and s.stale_at is not None]
+    unavailable = not valid_until
+    if plan.spec_expires is not None and primary and not primary.error:
+        valid_until.append(plan.spec_expires)
+    expires = min(valid_until, default=ts + schedule.stale_after_sec)
+    error = next((f"track {s.track.track_id!r}: {s.error}" for s in active if s.error), None)
+    fp = _fingerprint(plan, primary, watches)
+    return _Evaluation(
+        plan, primary, watches, fp, expires, min(s.next_due for s in active), error, unavailable
+    )
+
+
+@dataclass(slots=True)
+class _Counts:
+    inactive: int = 0
+    revalidated: int = 0
+    skipped: int = 0
+    pending: int = 0
+    degraded: int = 0
+    failed: int = 0
+
+
+def _inactive(plan: _Plan) -> ObservationWrite | None:
+    state = plan.inactive_state
+    if plan.check_state == state:
+        return None
+    return ObservationWrite.inactive(
+        stream_id=plan.stream_id,
+        name=plan.name,
+        domain=VERSION_DOMAIN_ID,
+        state=state,
+        input_fingerprint=state,
+        next_due_at=0,
+    )
+
+
+def _failed(item: _Evaluation, schedule: VersionScheduleConfig) -> ObservationWrite:
+    plan = item.plan
+    assert item.error is not None
+    return ObservationWrite.failed(
+        stream_id=plan.stream_id,
+        name=plan.name,
+        domain=VERSION_DOMAIN_ID,
+        input_fingerprint=item.fingerprint,
+        stale_after_sec=schedule.stale_after_sec,
+        next_due_at=item.due,
+        error=item.error,
+        fallback_state=plan.inactive_state if item.primary is None else "unknown",
+        in_flight=True,
+        expected_spec_commit=plan.spec_commit,
+    )
+
+
+def _fresh(item: _Evaluation, spec: SpecFact | None, ts: int) -> ObservationWrite:
+    plan = item.plan
+    # A missing comparison must not erase an independently observed watch.
+    primary = item.primary
+    evidence = primary.evidence if primary and not primary.error else None
+    fact = evaluate_package_version(
+        plan.name,
+        plan.policy,
+        plan.comparison,
+        spec,
+        evidence,
+        spec_usable=spec is not None,
+        watches=tuple(s.as_watch() for s in item.watches),
+    )
+    return ObservationWrite.fresh(
+        stream_id=plan.stream_id,
+        name=plan.name,
+        domain=VERSION_DOMAIN_ID,
+        fact_state=fact.fact_state,
+        fact_json=encode_upstream_version_fact(fact),
+        input_fingerprint=item.fingerprint,
+        stale_after_sec=item.expires - ts,
+        next_due_at=item.due,
+        error=item.error,
+        in_flight=True,
+        expected_spec_commit=plan.spec_commit,
+    )
+
+
+def _schedule_write(
+    item: _Evaluation,
+    attempted: bool,
+    counts: _Counts,
+    needed: list[_Evaluation],
+    writes: list[ObservationWrite],
+    schedule: VersionScheduleConfig,
+    ts: int,
+) -> None:
+    """Defer expensive SPEC decoding until a package needs a new verdict."""
+    plan = item.plan
+    unchanged = (
+        not attempted
+        and plan.attempt_fp == item.fingerprint
+        and plan.next_due == item.due
+        and plan.last_error == item.error
+    )
+    if item.unavailable:
+        if attempted:
+            counts.failed += 1
+        else:
+            counts.pending += 1
+        if not unchanged:
+            writes.append(_failed(item, schedule))
+    elif item.error:
+        counts.degraded += 1
+        if not unchanged:
+            needed.append(item)
+    elif plan.input_fp != item.fingerprint or plan.check_state != "ok":
+        needed.append(item)
+    elif unchanged and plan.expires == item.expires:
+        counts.skipped += 1
+    else:
+        counts.revalidated += 1
+        writes.append(
+            ObservationWrite.revalidated(
+                stream_id=plan.stream_id,
+                name=plan.name,
+                domain=VERSION_DOMAIN_ID,
+                input_fingerprint=item.fingerprint,
+                stale_after_sec=item.expires - ts,
+                next_due_at=item.due,
+                in_flight=True,
+                expected_spec_commit=plan.spec_commit,
+            )
+        )
+
+
+def _evaluate_stream(
+    conn: sqlite3.Connection,
+    sid: str,
+    plans: Sequence[_Plan],
+    slots: Mapping[str, _Slot],
+    probed: Mapping[str, UpstreamEvidenceWrite],
+    schedule: VersionScheduleConfig,
+    ts: int,
+    writes: list[ObservationWrite],
+) -> VersionCollectionSummary:
+    counts = _Counts()
+    needed: list[_Evaluation] = []
+    touched: set[str] = set()
+    for plan in plans:
+        if not plan.tracks:
+            counts.inactive += 1
+            if inactive := _inactive(plan):
+                writes.append(inactive)
+            continue
+
+        attempted = {t.track_id for t in plan.tracks if t.track_id in probed}
+        touched.update(attempted)
+        item = _inputs(plan, slots, ts, schedule)
+        _schedule_write(item, bool(attempted), counts, needed, writes, schedule, ts)
+
+    facts = _spec_facts(conn, [i.plan.pkg_id for i in needed if i.plan.spec_fp])
+    writes.extend(_fresh(i, facts.get(i.plan.pkg_id), ts) for i in needed)
+    return VersionCollectionSummary(
+        stream_id=sid,
+        total_packages=len(plans),
+        inactive_packages=counts.inactive,
+        updated_packages=len(needed),
+        revalidated_packages=counts.revalidated,
+        skipped_fresh_packages=counts.skipped,
+        retry_pending_packages=counts.pending,
+        degraded_packages=counts.degraded,
+        failed_packages=counts.failed,
+        probed_tracks=len(touched),
+    )
+
+
+def collect_upstream_versions(
+    conn: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    runner: TrackRunner | None = None,
+    *,
+    stream_ids: Sequence[str] | None = None,
+    github_token: SecretToken | None = None,
+    schedule: VersionScheduleConfig = _DEFAULT_SCHEDULE,
+    now: int | None = None,
+) -> dict[str, VersionCollectionSummary]:
+    """Share each probe across the selected streams, not the package verdicts."""
+    targets = tuple(catalog.streams if stream_ids is None else dict.fromkeys(stream_ids))
+    ts = now_sec(now)
+    try:
+        with read_tx(conn):
+            revision = read_meta_state(conn).revision
+            plans = {sid: _plans(conn, catalog, sid, ts) for sid in targets}
+            tracks = {t.track_id: t for group in plans.values() for p in group for t in p.tracks}
+            slots = _cached_tracks(conn, tracks)
+        probed = _probe_due(tracks, slots, runner, catalog, github_token, schedule, ts)
+
+        writes: list[ObservationWrite] = []
+        reports = {
+            sid: _evaluate_stream(conn, sid, plans[sid], slots, probed, schedule, ts, writes)
+            for sid in targets
+        }
+        if writes or probed:
+            # A single-writer pass publishes shared evidence and all consumers together.
+            result = commit_package_batch(
+                conn,
+                observations=writes,
+                upstream_evidence=tuple(probed.values()),
+                publication=VersionPoll(revision, frozenset(sid for sid in targets if plans[sid])),
+                now=ts,
+            )
+            for sid in {w.stream_id for w in writes}:
+                reports[sid] = replace(reports[sid], commit_result=result)
+        return reports
+    except StalePublicationError as err:
+        raise VersionCollectError(str(err)) from err
+
+
+__all__ = [
+    "NvcheckerRunner",
+    "TrackProbeOutcome",
+    "TrackRunner",
+    "VersionCollectError",
+    "VersionCollectionSummary",
+    "VersionScheduleConfig",
+    "collect_upstream_versions",
+]

@@ -1,0 +1,345 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Unit and property tests for version comparison, Source0 provenance, TOML dump, and plugins."""
+
+import asyncio
+import importlib
+import json
+import sys
+import tomllib
+from copy import deepcopy
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+from typing import Any, cast
+from unittest.mock import AsyncMock
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from lookout.config import PackagePolicy, ResolvedCatalog, SecretToken, VersionTrack
+from lookout.config.versions import parse_versions
+from lookout.domains.rpm_spec.models import SpecFact, SpecFileRef
+from lookout.domains.upstream_version.collector._nvchecker import (
+    render_github_keyfile_toml,
+    render_nvchecker_toml,
+)
+from lookout.domains.upstream_version.models import (
+    TrackProbeEvidence,
+    decode_track_probe_evidence,
+    decode_upstream_version_fact,
+    encode_track_probe_evidence,
+    encode_upstream_version_fact,
+    evaluate_package_version,
+    rpm_vercmp,
+    track_registry_identity,
+    track_upstream_id,
+)
+from nvchecker_source import anitya_stable, crates_index, go_proxy
+
+_CURRENT_SHA = "123456" + "a" * 34
+_LATEST_SHA = "123456" + "b" * 34
+_PACKAGING_SPEC_COMMIT = "deadbeef" * 5
+
+
+def _make_spec(
+    name: str = "widget",
+    version: str | None = "1.0.0",
+    sources: tuple[SpecFileRef, ...] = (),
+    spec_commit: str = _PACKAGING_SPEC_COMMIT,
+) -> SpecFact:
+    return SpecFact(
+        spec_path=f"SPECS/{name}/{name}.spec",
+        spec_sha256="a" * 64,
+        spec_commit=spec_commit,
+        name=name,
+        version=version,
+        release="1",
+        summary="summary",
+        license="MIT",
+        url=None,
+        description=None,
+        buildsystem="cmake",
+        go_module=None,
+        sources=sources,
+        subpackages=(),
+        patch_cves=(),
+        changelog_cves=(),
+        lockfiles=(),
+        vendor_artifacts=(),
+        bundled_provides=(),
+        targets=MappingProxyType({}),
+    )
+
+
+def _same_toml_values(left: object, right: object) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict) and isinstance(right, dict):
+        ld = cast(dict[str, object], left)
+        rd = cast(dict[str, object], right)
+        return ld.keys() == rd.keys() and all(_same_toml_values(ld[k], rd[k]) for k in ld)
+    return left == right
+
+
+def test_tomlkit_render_roundtrips_shipped_and_legacy_tracks(
+    shipped_catalog: ResolvedCatalog,
+    repo_root: Path,
+) -> None:
+    rendered = render_nvchecker_toml(
+        shipped_catalog.tracks,
+        {
+            **shipped_catalog.track_options,
+            "oldver": "old.json",
+            "newver": "new.json",
+            "keyfile": "/etc/shadow",
+        },
+        keyfile_path=Path("/tmp/lookout-keys.toml"),
+    )
+    parsed = tomllib.loads(rendered)
+    cfg = parsed.pop("__config__")
+    assert "oldver" not in cfg and "newver" not in cfg
+    assert cfg["keyfile"] == "/tmp/lookout-keys.toml"
+    expected_shipped = {
+        tid: {"source": t.source, **t.options} for tid, t in shipped_catalog.tracks.items()
+    }
+    assert _same_toml_values(parsed, expected_shipped)
+
+    key_doc = tomllib.loads(render_github_keyfile_toml(SecretToken("ghp_example_secret")))
+    assert key_doc == {"keys": {"github.com": "ghp_example_secret"}}
+
+    legacy_nv = repo_root.parent / "lookout" / "config" / "versions" / "nvchecker.toml"
+    if legacy_nv.is_file():
+        raw_legacy = tomllib.loads(legacy_nv.read_text(encoding="utf-8"))
+        tracks, opts = parse_versions(raw_legacy, legacy_nv)
+        assert len(tracks) > 5000
+        dumped = render_nvchecker_toml(tracks, opts)
+        reparsed = tomllib.loads(dumped)
+        reparsed_cfg = reparsed.pop("__config__", {})
+        assert _same_toml_values(reparsed_cfg, dict(opts))
+        expected_legacy = {tid: {"source": t.source, **t.options} for tid, t in tracks.items()}
+        assert _same_toml_values(reparsed, expected_legacy)
+
+
+_RPM_VER_STRATEGY = st.from_regex(r"[0-9A-Za-z._+~^]{1,24}", fullmatch=True)
+
+
+@settings(max_examples=200)
+@given(left=_RPM_VER_STRATEGY, right=_RPM_VER_STRATEGY)
+def test_rpm_vercmp_algebraic_and_native_librpm_equivalence(left: str, right: str) -> None:
+    assert rpm_vercmp(left, left) == 0
+    ab = rpm_vercmp(left, right)
+    ba = rpm_vercmp(right, left)
+    assert ab == -ba
+    try:
+        rpm_mod: Any = importlib.import_module("rpm")
+    except ModuleNotFoundError:
+        return
+    native = int(rpm_mod.labelCompare(("0", left, "0"), ("0", right, "0")))
+    expected = -1 if native < 0 else (1 if native > 0 else 0)
+    assert ab == expected
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "expected"),
+    [
+        ("1.0~rc1", "1.0", -1),
+        ("1.0~~", "1.0~", -1),
+        ("1.0", "1.0^git20260101", -1),
+        ("1.0^git20260101", "1.0.1", -1),
+        ("1.01", "1.1", 0),
+        ("1.0.", "1.0", 0),
+        ("1.0a", "1.0.1", -1),
+        ("3.3.2", "3.4.0", -1),
+    ],
+)
+def test_rpm_vercmp_known_boundary_vectors(left: str, right: str, expected: int) -> None:
+    assert rpm_vercmp(left, right) == expected
+
+
+def test_commit_comparison_uses_corroborated_source0_never_spec_commit() -> None:
+    repo = "https://github.com/example/widget"
+    track = VersionTrack(
+        "widget@commits",
+        "git",
+        MappingProxyType({"git": f"{repo}.git", "use_commit": True, "branch": "main"}),
+    )
+    policy = PackagePolicy("widget", comparison_track="widget@commits")
+    src_url = f"{repo}/archive/{_CURRENT_SHA}.tar.gz#/widget.tar.gz"
+    spec = _make_spec(
+        version=f"0+git20260203.{_CURRENT_SHA[:7]}",
+        sources=(SpecFileRef(0, src_url),),
+        spec_commit=_LATEST_SHA,
+    )
+
+    ev_same = TrackProbeEvidence("widget@commits", "git", track.fingerprint, _CURRENT_SHA)
+    res_same = evaluate_package_version("widget", policy, track, spec, ev_same, spec_usable=True)
+    assert res_same.fact_state == "current"
+    assert res_same.latest_version is None
+    assert res_same.revision is not None
+    assert res_same.revision.current_commit == _CURRENT_SHA
+    assert res_same.revision.packaged_date == "2026-02-03"
+
+    # Shares first 6 hex characters with _CURRENT_SHA; must still detect 'changed'.
+    ev_diff = TrackProbeEvidence("widget@commits", "git", track.fingerprint, _LATEST_SHA)
+    res_diff = evaluate_package_version("widget", policy, track, spec, ev_diff, spec_usable=True)
+    assert res_diff.fact_state == "changed"
+
+    # Even when SpecFact.spec_commit equals _LATEST_SHA, missing Source0 commit yields 'unknown'.
+    local_spec = _make_spec(
+        version=f"0+git20260203.{_LATEST_SHA[:7]}",
+        sources=(SpecFileRef(0, "widget-local.tar.gz"),),
+        spec_commit=_LATEST_SHA,
+    )
+    res_unverified = evaluate_package_version(
+        "widget", policy, track, local_spec, ev_diff, spec_usable=True
+    )
+    assert res_unverified.fact_state == "unknown"
+    assert res_unverified.reason == "Source0 commit and tracked branch cannot be reliably compared"
+
+    roundtripped = decode_upstream_version_fact(
+        encode_upstream_version_fact(res_diff), expected_name="widget"
+    )
+    assert roundtripped == res_diff
+    assert (
+        decode_track_probe_evidence(
+            encode_track_probe_evidence(ev_diff), expected_track_id="widget@commits"
+        )
+        == ev_diff
+    )
+
+
+def test_ecosystem_release_comparison_and_source0_identity_conflict() -> None:
+    crates_track = VersionTrack("serde", "crates_index", MappingProxyType({"cratesio": "serde"}))
+    policy = PackagePolicy("rust-serde", comparison_track="serde")
+
+    # Pre-release 1.0.210-rc.1 packaged as 1.0.210~rc.1 against formal 1.0.210 is outdated.
+    rc_spec = _make_spec(
+        name="rust-serde",
+        version="1.0.210~rc.1",
+        sources=(SpecFileRef(0, "https://static.crates.io/crates/serde/1.0.210-rc.1/download"),),
+    )
+    ev = TrackProbeEvidence("serde", "crates_index", crates_track.fingerprint, "1.0.210")
+    rc_fact = evaluate_package_version(
+        "rust-serde", policy, crates_track, rc_spec, ev, spec_usable=True
+    )
+    assert rc_fact.fact_state == "outdated"
+
+    # Conflicting Source0 crate (tokio vs configured serde) refuses comparison as 'unknown'.
+    wrong_spec = _make_spec(
+        name="rust-serde",
+        version="1.0.210",
+        sources=(SpecFileRef(0, "https://static.crates.io/crates/tokio/1.0.210/download"),),
+    )
+    conflict = evaluate_package_version(
+        "rust-serde", policy, crates_track, wrong_spec, ev, spec_usable=True
+    )
+    assert conflict.fact_state == "unknown"
+    assert conflict.reason == "Source0 release identity differs from configured upstream track"
+
+
+@pytest.mark.parametrize("archive_name", ["serde", "tokio"])
+def test_contradictory_source0_must_not_fall_back_to_rpm(archive_name: str) -> None:
+    track = VersionTrack("serde", "crates_index", {"cratesio": "serde"})
+    source = f"https://static.crates.io/crates/{archive_name}/1.0.1/download"
+    spec = _make_spec(version="1.0.0", sources=(SpecFileRef(0, source),))
+    fact = evaluate_package_version(
+        "widget",
+        PackagePolicy("widget", comparison_track="serde"),
+        track,
+        spec,
+        TrackProbeEvidence("serde", track.source, track.fingerprint, "1.1.0"),
+        spec_usable=True,
+    )
+    assert fact.fact_state == "unknown"
+    assert fact.source_release is None
+    assert fact.latest_version == "1.1.0"
+
+
+def test_search_id_is_not_a_transport_credential() -> None:
+    def search_id(url: str) -> str | None:
+        return track_upstream_id(VersionTrack("pkg", "git", {"git": url}))
+
+    repo = "https://host.test/owner/repo.git"
+    assert search_id(repo) == repo
+    assert search_id("https://user:secret@host.test/owner/repo.git") is None
+    assert search_id(repo + "?token=example") is None
+
+
+def test_decode_rejects_type_coercion_without_exposing_payload() -> None:
+    raw = '{"source":"gh","track_id":"x","track_fingerprint":"sample","version":12}'
+    with pytest.raises(ValueError) as caught:
+        decode_track_probe_evidence(raw)
+    assert "sample" not in str(caught.value)
+    assert caught.value.__context__ is None
+
+
+def test_custom_nvchecker_source_plugins_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    records = [{"vers": "2.1.0", "yanked": False}, {"vers": "2.2.0", "yanked": True}]
+    body = "\n".join(json.dumps(r) for r in records).encode("utf-8")
+    get_mock = AsyncMock(return_value=SimpleNamespace(body=body))
+    api = SimpleNamespace(GetVersionError=RuntimeError, session=SimpleNamespace(get=get_mock))
+    monkeypatch.setitem(sys.modules, "nvchecker.api", api)
+
+    store: dict[str, Any] = {}
+
+    class SimpleCache:
+        async def get_json(self, url: str) -> Any:
+            return store[url]
+
+        async def get(self, key: str, fn: Any) -> Any:
+            if key not in store:
+                store[key] = await fn(key)
+            return store[key]
+
+    cache = SimpleCache()
+
+    async def exercise() -> None:
+        a = await crates_index.get_version(
+            "t1", {"source": "crates_index", "cratesio": "widget"}, cache=cache
+        )
+        b = await crates_index.get_version(
+            "t2",
+            {"source": "crates_index", "url": "https://index.crates.io/wi/dg/widget"},
+            cache=cache,
+        )
+        assert a == ["2.1.0"] and b == ["2.1.0"] and a is not b
+        assert get_mock.await_count == 1
+
+        anitya_url = "https://release-monitoring.org/api/v2/versions/?project_id=5401"
+        store[anitya_url] = {"stable_versions": ["2.40", "3100"], "latest_version": "999-rc1"}
+        assert await anitya_stable.get_version(
+            "glibc", {"source": "anitya_stable", "anitya_id": 5401}, cache=cache
+        ) == ["2.40"]
+
+        go_url = "https://proxy.golang.org/github.com/!team/!widget/v2/@latest"
+        store[go_url] = {"Version": "v2.1.0"}
+        assert await go_proxy.get_version(
+            "go-w", {"source": "go_proxy", "url": go_url}, cache=cache
+        ) == ["v2.1.0"]
+        store[go_url] = {"Version": "v0.0.0-20260101000000-abcdef123456"}
+        assert (
+            await go_proxy.get_version("go-w", {"source": "go_proxy", "url": go_url}, cache=cache)
+            == []
+        )
+
+        for plugin, bad_rule in (
+            (crates_index, {"source": "crates_index", "cratesio": "w", "url": "https://x"}),
+            (crates_index, {"source": "crates_index", "cratesio": "../secret"}),
+            (anitya_stable, {"source": "anitya_stable", "anitya_id": True}),
+            (anitya_stable, {"source": "anitya_stable", "anitya_id": 0}),
+            (go_proxy, {"source": "go_proxy"}),
+        ):
+            snap = deepcopy(bad_rule)
+            with pytest.raises(RuntimeError):
+                await plugin.get_version("bad", bad_rule, cache=cache)
+            assert bad_rule == snap
+
+    asyncio.run(exercise())
+    assert track_registry_identity(
+        "go_proxy", {"url": "https://proxy.golang.com.cn/github.com/!team/!widget/v2/@latest"}
+    ) == ("Go", "github.com/Team/Widget/v2")

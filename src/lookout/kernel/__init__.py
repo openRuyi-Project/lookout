@@ -41,6 +41,7 @@ from lookout.kernel.projection import (
     ProjectionCommitResult,
     SpecInventory,
     StalePublicationError,
+    VersionPoll,
     commit_package_batch,
     read_synced_head,
 )
@@ -89,6 +90,7 @@ __all__ = [
     "StalePublicationError",
     "StorageError",
     "UpstreamEvidenceWrite",
+    "VersionPoll",
     "backup_database",
     "commit_package_batch",
     "commit_upstream_evidence",
