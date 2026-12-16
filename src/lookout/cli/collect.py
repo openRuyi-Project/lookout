@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Publish SPEC inventories, OBS results and a shared batch of upstream probes."""
+"""Publish SPEC inventories, OBS results, upstream probes, and direct dependency checks."""
 
 import argparse
 import hashlib
@@ -26,6 +26,12 @@ from lookout.domains.obs_build.collector import (
     UrllibObsClient,
     collect_stream_obs,
 )
+from lookout.domains.requires.collector import (
+    RequiresCollectError,
+    RequiresCollectionSummary,
+    collect_stream_requires,
+    drain_pending_requires,
+)
 from lookout.domains.rpm_spec.collector import (
     SpecCollectError,
     SpecCollectionSummary,
@@ -40,7 +46,6 @@ from lookout.domains.upstream_version.collector import (
 )
 from lookout.kernel import (
     StorageError,
-    drain_dirty_capabilities,
     open_writer,
     read_meta_state,
     read_synced_head,
@@ -48,12 +53,12 @@ from lookout.kernel import (
 )
 from lookout.kernel.sandbox import SandboxError, SandboxPool
 
-HELP = "Collect SPEC, OBS and upstream versions once"
+HELP = "Collect SPEC, OBS, upstream versions, and direct dependencies once"
 
 
 @dataclass(frozen=True, slots=True)
 class StreamCollectReport:
-    """Per-stream SPEC, OBS, and upstream version stage outcomes from a single pass."""
+    """Per-stream SPEC, OBS, upstream version, and dependency stage outcomes."""
 
     stream_id: str
     rpm_spec: SpecCollectionSummary | None
@@ -62,6 +67,8 @@ class StreamCollectReport:
     obs_build_error: str | None
     upstream_version: VersionCollectionSummary | None = None
     upstream_version_error: str | None = None
+    requires: RequiresCollectionSummary | None = None
+    requires_error: str | None = None
 
     @property
     def has_stage_error(self) -> bool:
@@ -69,6 +76,7 @@ class StreamCollectReport:
             self.rpm_spec_error is not None
             or self.obs_build_error is not None
             or self.upstream_version_error is not None
+            or self.requires_error is not None
         )
 
 
@@ -88,7 +96,15 @@ class CollectRunReport:
 
 def _public_fields(value: object) -> dict[str, object]:
     # Never deep-copy commit_result: it holds the private package-to-rowid map.
-    if isinstance(value, (SpecCollectionSummary, ObsCollectionSummary, VersionCollectionSummary)):
+    if isinstance(
+        value,
+        (
+            SpecCollectionSummary,
+            ObsCollectionSummary,
+            VersionCollectionSummary,
+            RequiresCollectionSummary,
+        ),
+    ):
         payload = {
             f.name: getattr(value, f.name)
             for f in fields(value)
@@ -137,7 +153,15 @@ def _collect_one_stream(
         # Only a previously published source permits OBS or version checks on old names.
         if read_synced_head(writer, catalog, sid) is None:
             skipped = "skipped: no published inventory for this Git source"
-            return StreamCollectReport(sid, None, spec_error, None, skipped, None, skipped)
+            return StreamCollectReport(
+                sid,
+                None,
+                spec_error,
+                None,
+                skipped,
+                upstream_version_error=skipped,
+                requires_error=skipped,
+            )
 
     obs = None
     obs_error = None
@@ -154,13 +178,6 @@ def _collect_one_stream(
     except ValueError:
         obs_error = "invalid OBS client configuration or stored evidence"
     return StreamCollectReport(sid, spec, spec_error, obs, obs_error)
-
-
-def _drain_all_dirty_capabilities(writer: sqlite3.Connection) -> int:
-    total = 0
-    while drained := drain_dirty_capabilities(writer):
-        total += drained
-    return total
 
 
 def _attach_upstream_versions(
@@ -204,6 +221,24 @@ def _attach_upstream_versions(
     return tuple(merged)
 
 
+def _attach_requires(
+    writer: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    reports: Sequence[StreamCollectReport],
+) -> tuple[StreamCollectReport, ...]:
+    merged: list[StreamCollectReport] = []
+    for item in reports:
+        if item.requires_error is not None:
+            merged.append(item)
+            continue
+        try:
+            summary = collect_stream_requires(writer, catalog, item.stream_id)
+            merged.append(replace(item, requires=summary))
+        except RequiresCollectError as err:
+            merged.append(replace(item, requires_error=str(err)))
+    return tuple(merged)
+
+
 def collect_once(
     manager: CatalogManager,
     *,
@@ -233,7 +268,8 @@ def collect_once(
             version_runner_factory,
             settings.github_token,
         )
-        drained = _drain_all_dirty_capabilities(writer)
+        drained = drain_pending_requires(writer)
+        reports = _attach_requires(writer, catalog, reports)
         meta = read_meta_state(writer)
 
     return CollectRunReport(
@@ -257,6 +293,7 @@ def run(manager: CatalogManager, args: argparse.Namespace) -> int:
             ("rpm_spec", item.rpm_spec_error),
             ("obs_build", item.obs_build_error),
             ("upstream_version", item.upstream_version_error),
+            ("requires", item.requires_error),
         ):
             if error is not None:
                 print(f"error: [{item.stream_id}/{domain}] {error}", file=sys.stderr)

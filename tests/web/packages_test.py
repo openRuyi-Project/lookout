@@ -37,6 +37,14 @@ from lookout.domains.obs_build.models import (
     ObsTargetBuild,
     encode_obs_build_fact,
 )
+from lookout.domains.requires.models import (
+    REQUIRES_DOMAIN_ID,
+    RequiresFact,
+    TargetRequiresSummary,
+    UnknownRequirement,
+    UnmetRequirement,
+    encode_requires_fact,
+)
 from lookout.domains.rpm_spec.models import (
     SpecFact,
     SpecFileRef,
@@ -1165,3 +1173,149 @@ def test_public_rule_change_beneath_overlay_invalidates_detail_only(
         assert manager.current.catalog_digest == digest
         headers = {"If-None-Match": listing.headers["etag"]}
         assert client.get("/api/v1/packages", headers=headers).status_code == 304
+
+
+def _seed_unmet_dependency(db_path: Path, catalog: ResolvedCatalog) -> None:
+    req_fact = RequiresFact(
+        name="app",
+        fact_state="unmet",
+        spec_commit="old-c1",
+        targets={
+            "rva23": TargetRequiresSummary(
+                target_id="rva23",
+                architecture="riscv64",
+                status="satisfied",
+                requires_build_count=1,
+                requires_run_count=1,
+                satisfied_count=2,
+            ),
+            "rva20": TargetRequiresSummary("rva20", "riscv64", "not_applicable"),
+            "x86_64": TargetRequiresSummary(
+                target_id="x86_64",
+                architecture="x86_64",
+                status="unmet",
+                requires_build_count=0,
+                requires_run_count=2,
+                satisfied_count=0,
+                unmet_count=1,
+                unknown_count=1,
+                unmet=(UnmetRequirement("requires_run", "cap", ">= 2", ("liba (= 1)",)),),
+                unknown=(
+                    UnknownRequirement(
+                        "requires_run",
+                        "(opt if extra)",
+                        None,
+                        "boolean or rich RPM dependency requires solver evaluation",
+                    ),
+                ),
+            ),
+        },
+    )
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite("creek", "app", spec_commit="old-c1", packaged_version="1.0"),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="app",
+                    domain=REQUIRES_DOMAIN_ID,
+                    fact_state="unmet",
+                    fact_json=encode_requires_fact(req_fact),
+                    input_fingerprint="fp-req-1",
+                    stale_after_sec=3600,
+                    next_due_at=900,
+                ),
+            ),
+            now=100,
+        )
+
+
+def test_requires_listing_facet_and_detail_evidence_panel(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog
+) -> None:
+    db_path = tmp_path / "requires-web.sqlite3"
+    _seed_unmet_dependency(db_path, fixture_catalog)
+    now = 899
+    app = create_app(db_path=db_path, catalog=fixture_catalog, clock=lambda: now)
+    with TestClient(app) as client:
+        filtered = client.get("/api/v1/packages?select=requires=unmet").raise_for_status().json()
+        assert [p["name"] for p in filtered["items"]] == ["app"]
+        url = "/api/v1/packages/app"
+        response = client.get(url).raise_for_status()
+        detail = response.json()
+        assert detail["item"]["requires_state"] == "unmet"
+        assert not detail["requires_pending"]
+        assert detail["requires"]["targets"]["rva23"]["status"] == "satisfied"
+        assert detail["requires"]["targets"]["x86_64"]["unmet"][0]["candidate_providers"] == [
+            "liba (= 1)"
+        ]
+        html_list = client.get("/").raise_for_status().text
+        html_detail = client.get("/packages/app").raise_for_status().text
+        _assert_valid_html(html_list)
+        _assert_valid_html(html_detail)
+        assert "Direct RPM Dependency Evidence" in html_detail
+        assert "Last dependency check" in html_list
+        assert "liba (= 1)" in html_detail
+
+        headers = {"If-None-Match": response.headers["etag"]}
+        assert client.get(url, headers=headers).status_code == 304
+        now = 900
+        due = client.get(url, headers=headers)
+        assert due.status_code == 200 and due.json()["requires_pending"]
+        assert not due.json()["item"]["is_stale"]
+
+        with closing(open_writer(db_path)) as writer:
+            commit_package_batch(
+                writer,
+                sources=[PackageSourceWrite("creek", "app", spec_commit="new-c2")],
+                now=now,
+            )
+        assert client.get("/api/v1/packages?select=requires=unmet").json()["total"] == 0
+        history = client.get(url).raise_for_status().json()
+        assert history["item"]["requires_state"] == "unknown"
+        assert history["requires"]["fact_state"] == "unmet"
+        page = client.get("/packages/app").raise_for_status().text
+        _assert_valid_html(page)
+        assert "Previous assessment:" in page and "old-c1" in page
+
+
+def test_requires_disable_and_reenable_keep_prior_evidence_historical(
+    tmp_path: Path, fixture_catalog_dir: Path
+) -> None:
+    db = tmp_path / "disabled.sqlite3"
+    overlay = tmp_path / "lookout.toml"
+    runtime = f'[runtime]\ndb_path="{db}"\n'
+    overlay.write_text(runtime, encoding="utf-8")
+    manager = CatalogManager(fixture_catalog_dir, overlay)
+    _seed_unmet_dependency(db, manager.current)
+    with TestClient(create_app(manager=manager, clock=lambda: 200)) as client:
+        url = "/api/v1/packages/app"
+        overlay.write_text(runtime + "[packages.app]\nmonitors.requires=false\n", encoding="utf-8")
+        assert client.get(url).json()["requires_disabled"]
+        with closing(open_writer(db)) as writer:
+            commit_package_batch(
+                writer,
+                observations=[
+                    ObservationWrite.inactive(
+                        stream_id="creek",
+                        name="app",
+                        domain=REQUIRES_DOMAIN_ID,
+                        state="untracked",
+                        input_fingerprint="untracked",
+                        next_due_at=0,
+                        retain_prior_fact=True,
+                    )
+                ],
+                now=200,
+            )
+        page = client.get("/packages/app").raise_for_status().text
+        assert "Disabled by policy" in page and "Previous assessment:" in page
+        assert client.get("/api/v1/packages?select=requires=unmet").json()["total"] == 0
+        overlay.write_text(runtime, encoding="utf-8")
+        pending = client.get(url).raise_for_status().json()
+        assert not pending["requires_disabled"] and pending["requires_pending"]
+        assert pending["requires"]["fact_state"] == "unmet"

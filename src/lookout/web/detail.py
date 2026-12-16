@@ -22,6 +22,11 @@ from lookout.domains.obs_build.models import (
     obs_status_label,
 )
 from lookout.domains.obs_build.view import read_source_match
+from lookout.domains.requires.models import (
+    REQUIRES_DOMAIN_ID,
+    RequiresFact,
+    decode_requires_fact,
+)
 from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact
 from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
@@ -124,11 +129,18 @@ class PackageDetailView:
     spec: SpecFact | None
     obs_build: ObsDossierView | None
     upstream_version: UpstreamVersionFact | None
+    requires: RequiresFact | None
+    requires_disabled: bool
+    requires_pending: bool
     rule_proposal: RuleProposalView
 
     @property
     def version_check(self) -> ObservationStatusView | None:
         return next((s for s in self.observations if s.domain == VERSION_DOMAIN_ID), None)
+
+    @property
+    def requires_check(self) -> ObservationStatusView | None:
+        return next((s for s in self.observations if s.domain == REQUIRES_DOMAIN_ID), None)
 
 
 def _to_obs_flavor_view(flavor: ObsFlavorBuild) -> ObsFlavorView:
@@ -208,7 +220,7 @@ def _obs_evidence(
 
 def _decode_detail_facts(
     name: str, facts: dict[str, str]
-) -> tuple[SpecFact | None, UpstreamVersionFact | None]:
+) -> tuple[SpecFact | None, UpstreamVersionFact | None, RequiresFact | None]:
     try:
         spec = decode_spec_fact(facts["rpm_spec"]) if "rpm_spec" in facts else None
     except ValueError as exc:
@@ -221,7 +233,21 @@ def _decode_detail_facts(
         )
     except ValueError as exc:
         raise StorageError(f"invalid upstream_version evidence for {name!r}") from exc
-    return spec, version
+    try:
+        requires = (
+            decode_requires_fact(facts[REQUIRES_DOMAIN_ID], expected_name=name)
+            if REQUIRES_DOMAIN_ID in facts
+            else None
+        )
+    except ValueError as exc:
+        raise StorageError(f"invalid requires evidence for {name!r}") from exc
+    return spec, version, requires
+
+
+def _requires_due(check: sqlite3.Row | None, ts: int) -> bool:
+    if check is None or check["check_state"] == "not_applicable":
+        return False
+    return check["check_state"] == "untracked" or check["next_due_at"] <= ts
 
 
 def detail_snapshot(
@@ -247,7 +273,7 @@ def detail_snapshot(
             for r in conn.execute(
                 """
                 SELECT c.domain, c.fact_state, c.check_state, c.observed_at, c.checked_at,
-                       c.stale_at, c.failure_count, c.last_error,
+                       c.stale_at, c.next_due_at, c.failure_count, c.last_error,
                        c.attempt_fingerprint = c.input_fingerprint AS current_input, f.fact_json
                 FROM observation_checks AS c
                 LEFT JOIN observation_facts AS f ON f.pkg_id = c.pkg_id AND f.domain = c.domain
@@ -259,6 +285,9 @@ def detail_snapshot(
         }
         obs, match = _obs_evidence(conn, stream, name, checks.get("obs_build"), ts)
         statuses = tuple(_status(r, ts) for r in checks.values())
+        # A dependency can become due before its previous evidence expires.
+        disabled = REQUIRES_DOMAIN_ID in policy.disabled_monitors
+        requires_due = not disabled and _requires_due(checks.get(REQUIRES_DOMAIN_ID), ts)
         # Host overrides can mask edits to the public declaration in catalog_digest.
         etag = entity_tag(
             meta.revision,
@@ -270,6 +299,7 @@ def detail_snapshot(
             row.is_stale,
             tuple(s.domain for s in statuses if s.is_stale),
             match,
+            requires_due,
             policy.notes,
             catalog.declarations.package_json.get(name),
             name in catalog.declarations.track_ids,
@@ -282,13 +312,18 @@ def detail_snapshot(
         facts: dict[str, str] = dict(
             conn.execute(
                 "SELECT domain, fact_json FROM observation_facts "
-                "WHERE pkg_id = ? AND domain IN ('rpm_spec', 'upstream_version')",
+                "WHERE pkg_id = ? AND domain IN ('rpm_spec', 'upstream_version', 'requires')",
                 (row.pkg_id,),
             )
         )
 
-    spec, version = _decode_detail_facts(name, facts)
+    spec, version, requires = _decode_detail_facts(name, facts)
     item = public_item(row, stream, bound)
+    different_inputs = requires is not None and (
+        requires.fact_state != item.requires_state
+        or requires.spec_commit != item.spec_commit
+        or requires.targets.keys() != stream.targets.keys()
+    )
     proposal = build_rule_proposal(
         catalog,
         stream_id=stream.stream_id,
@@ -313,5 +348,8 @@ def detail_snapshot(
         spec=replace(spec, targets=dict(spec.targets)) if spec else None,
         obs_build=_obs_view(obs, match) if obs is not None else None,
         upstream_version=version,
+        requires=requires,
+        requires_disabled=disabled,
+        requires_pending=not disabled and (requires_due or different_inputs),
         rule_proposal=proposal,
     )

@@ -175,11 +175,12 @@ lookout serve --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
   all active streams. Selection limits network and SPEC work, not catalog sync or
   draining the database-wide dependency queue. Unknown IDs fail before opening
   the database.
-* A pass publishes each SPEC inventory before polling OBS, then probes due
-  upstream version tracks once across authorized streams and evaluates per-stream
-  package version states. A reader can see the new SPEC and the previous build or
-  upstream version evidence together. Rerun `collect` after an interruption. Do
-  not assume the entire pass committed or rolled back as a unit.
+* A pass publishes each SPEC inventory before polling OBS, probes due upstream
+  version tracks once across authorized streams, drains queued capability
+  invalidations, and evaluates per-target direct RPM dependencies. A reader can
+  see the new SPEC and the previous build, version, or dependency evidence
+  together. Rerun `collect` after an interruption. Do not assume the entire pass
+  committed or rolled back as a unit.
 * If Git is offline, OBS and upstream version checks may still run against a
   previously published inventory for the same repository and branch. A new source
   has no such authority. Its first successful inventory must establish its own
@@ -220,6 +221,33 @@ different filters and are not interchangeable.
   matching old evidence can remain visible, but it does not become fresh.
 * If another writer changes the database during a probe, Lookout rejects the
   batch. Rerun `collect`. Do not replay its output as a new observation.
+
+### Direct RPM dependency checks
+
+Each stream evaluates parser-visible `BuildRequires` and `Requires` edges from
+SPEC evaluation against `Provides` declarations on the same `(stream_id, target_id)`.
+Distinct targets sharing an architecture (such as `rva23` and `rva20`) remain
+isolated. The check runs locally against SQLite without external network requests.
+
+* `satisfied` means every applicable target evaluated cleanly and every declared
+  direct requirement matched at least one SPEC provider under `librpm` EVR range
+  rules. It does not certify binary repository availability or full package-manager
+  installability, because subpackage capabilities aggregate at the source package.
+* `unmet` means at least one direct requirement has no compatible SPEC provider on
+  that target.
+* `unknown` marks inputs that SPEC header evidence cannot prove or falsify,
+  including failed or partial SPEC target parses, RPM boolean or rich expressions
+  such as `(foo if bar)`, unexpanded macros, and unmatched file-path requirements
+  such as `/bin/sh` that depend on built `%files` payloads.
+* An excluded target or a successfully parsed target with no direct requirements
+  is `not_applicable`. A failed parse is `unknown`, even when no edges survived.
+  Package precedence is `unmet`, `unknown`, `satisfied`, then `not_applicable`.
+* A retained provider declaration on a failed target cannot prove a match or a
+  conflict. A current matching alternative still suffices. Without one, the result
+  for that requirement is `unknown`. Expired SPEC evidence is treated the same way.
+* Setting `monitors.requires = false` marks the package `untracked` and retains
+  its previous verdict as history. Its own `Provides` remain available to other
+  packages. Re-enabling the rule triggers a fresh evaluation.
 
 ### Audit or convert v0.6 rules offline
 

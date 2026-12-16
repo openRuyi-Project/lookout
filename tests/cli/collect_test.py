@@ -177,6 +177,7 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     assert stage.rpm_spec.commit_result is not None
     assert stage.obs_build and stage.obs_build.updated_packages == 1
     assert stage.upstream_version and stage.upstream_version.updated_packages == 1
+    assert stage.requires and stage.requires.updated_packages == 1
 
     obs.requests.clear()
     ver_runner.calls.clear()
@@ -187,6 +188,7 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     assert stage.rpm_spec.commit_result is None
     assert stage.obs_build and stage.obs_build.commit_result is None
     assert stage.upstream_version and stage.upstream_version.commit_result is None
+    assert stage.requires and stage.requires.commit_result is None
     assert obs.requests == ["/build/openruyi/_result"]
     assert ver_runner.calls == []
 
@@ -228,6 +230,8 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
         page = query_packages(reader, stream_id="creek", q="openssl", filters=EMPTY_FILTERS)
         assert page.items[0].source_state == "ok"
         assert page.items[0].build_state == "failed"
+        curl_page = query_packages(reader, stream_id="creek", q="curl", filters=EMPTY_FILTERS)
+        assert curl_page.items[0].requires_state == "unmet"
 
     # Same rows, different source: an offline branch has not authorized these names.
     obs.requests.clear()
@@ -238,6 +242,7 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     stage = run(CatalogManager(fixture_catalog_dir, overlay)).streams[0]
     assert stage.rpm_spec_error and stage.obs_build is None and stage.obs_build_error
     assert stage.upstream_version is None and stage.upstream_version_error
+    assert stage.requires is None and stage.requires_error
     assert obs.requests == [] and ver_runner.calls == []
 
 
@@ -281,6 +286,7 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
     assert cold["upstream_version"] is None and cold["upstream_version_error"].startswith(
         "skipped:"
     )
+    assert cold["requires"] is None and cold["requires_error"].startswith("skipped:")
     assert cold["obs_build_error"].startswith("skipped:") and obs.requests == []
 
     _seed_origin(origin)

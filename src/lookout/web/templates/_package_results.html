@@ -73,6 +73,7 @@ SPDX-License-Identifier: MulanPSL-2.0
             <th scope="col">SPEC Version</th>
             <th scope="col">Last upstream comparison</th>
             <th scope="col">Source</th>
+            <th scope="col">Last dependency check</th>
             <th scope="col">Last build</th>
             {% for target in view.targets %}
               <th scope="col">{{ target.label }}</th>
@@ -106,6 +107,8 @@ SPDX-License-Identifier: MulanPSL-2.0
                 {% if pkg.upstream_version %}<code>{{ pkg.upstream_version }}</code>{% endif %}
               </td>
               <td><span class="badge">{{ pkg.source_state }}</span></td>
+              {% set req = pkg.requires_state | requires_status %}
+              <td><span class="badge badge-{{ req.kind }}">{{ req.text }}</span></td>
               {% set build = pkg.build_state | obs_status %}
               <td><span class="badge badge-{{ build.kind }}">{{ build.text }}</span></td>
               {% for target in view.targets %}

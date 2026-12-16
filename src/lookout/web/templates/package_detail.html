@@ -226,6 +226,96 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% endif %}
     {% endif %}
   </section>
+  <section class="panel" aria-labelledby="requires-heading">
+    <h2 id="requires-heading">Direct RPM Dependency Evidence</h2>
+    {% set req_fact = detail.requires %}
+    {% set req_check = detail.requires_check %}
+    {% set historical = detail.requires_disabled or detail.requires_pending or (req_check and req_check.is_stale) %}
+    {% set req_badge = detail.item.requires_state | requires_status %}
+    <p>
+      {% if historical %}
+        {% if detail.requires_disabled %}<span class="badge">Disabled by policy</span>{% endif %}
+        {% if req_fact %}
+          Previous assessment: <span class="badge">{{ (req_fact.fact_state | requires_status).text }}</span>
+          {% if req_fact.spec_commit %}for SPEC <code>{{ req_fact.spec_commit }}</code>{% endif %}
+        {% endif %}
+        {% if detail.requires_pending %}<span class="badge badge-warn">Dependency evaluation pending.</span>{% endif %}
+        {% if req_check and req_check.is_stale %}<span class="badge badge-warn">Stale evidence</span>{% endif %}
+      {% else %}
+        Assessment: <span class="badge badge-{{ req_badge.kind }}">{{ req_badge.text }}</span>
+      {% endif %}
+    </p>
+    <p class="meta-text">
+      Checks cover declared SPEC BuildRequires and Requires per target, not binary installability.
+    </p>
+    {% if req_fact %}
+      {% if req_fact.reason %}<p class="meta-text">Note: {{ req_fact.reason }}</p>{% endif %}
+      <table aria-label="Per-target direct RPM dependency outcomes">
+        <thead>
+          <tr>
+            <th scope="col">Target</th>
+            <th scope="col">Architecture</th>
+            <th scope="col">Status</th>
+            <th scope="col">Declared &amp; Satisfied</th>
+            <th scope="col">Unmet / Unknown Details</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t_req in req_fact.targets.values() %}
+            {% set t_badge = t_req.status | requires_status %}
+            <tr>
+              <th scope="row">{{ t_req.target_id }}</th>
+              <td><code>{{ t_req.architecture }}</code></td>
+              <td><span class="badge{% if not historical %} badge-{{ t_badge.kind }}{% endif %}">{{ t_badge.text }}</span></td>
+              <td>
+                {% if t_req.status == "not_applicable" %}
+                  <span class="meta-text">Not applicable</span>
+                {% else %}
+                  build {{ t_req.requires_build_count }}, run {{ t_req.requires_run_count }}, satisfied {{ t_req.satisfied_count }}
+                {% endif %}
+              </td>
+              <td>
+                {% if t_req.reason %}<div>{{ t_req.reason }}</div>{% endif %}
+                {% if t_req.unmet_count > t_req.unmet | length %}
+                  <p>Showing {{ t_req.unmet | length }} of {{ t_req.unmet_count }} unmet requirements.</p>
+                {% endif %}
+                {% for gap in t_req.unmet %}
+                  <div>
+                    <span class="badge badge-error">unmet</span>
+                    <code>{{ gap.relation }}: {{ gap.capability_name }}{% if gap.version_constraint %} {{ gap.version_constraint }}{% endif %}</code>
+                    {% if gap.candidate_providers %}
+                      (incompatible: <code>{{ gap.candidate_providers | join(", ") }}</code>)
+                    {% else %}
+                      (no SPEC provider)
+                    {% endif %}
+                  </div>
+                {% endfor %}
+                {% if t_req.unknown_count > t_req.unknown | length %}
+                  <p>Showing {{ t_req.unknown | length }} of {{ t_req.unknown_count }} unknown requirements.</p>
+                {% endif %}
+                {% for unk in t_req.unknown %}
+                  <div>
+                    <span class="badge badge-warn">unknown</span>
+                    <code>{{ unk.relation }}: {{ unk.capability_name }}{% if unk.version_constraint %} {{ unk.version_constraint }}{% endif %}</code>
+                    · {{ unk.reason }}
+                  </div>
+                {% endfor %}
+                {% if not t_req.reason and not t_req.unmet and not t_req.unknown %}
+                  <span class="meta-text">None</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="5">No target dependency evaluations recorded.</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="meta-text">No direct RPM dependency fact recorded.</p>
+    {% endif %}
+  </section>
   {% set rule = detail.rule_proposal %}
   <section class="panel" aria-labelledby="rule-heading">
     <h2 id="rule-heading">Catalog Rule &amp; Contribution</h2>
