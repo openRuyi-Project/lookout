@@ -888,25 +888,14 @@ def test_obs_build_target_scoped_invalidation_covers_paired_observations_and_sna
             StorageError, match="duplicate target_id after normalization in PackageBuildWrite"
         ):
             PackageBuildWrite("creek", "hub", colliding_map)
-    with pytest.raises(StorageError, match="duplicate target_id in PackageBuildWrite batch"):
+    with pytest.raises(StorageError, match="duplicate build"):
         commit_package_batch(
             writer,
             builds=(
                 PackageBuildWrite("creek", "hub", {"x86_64": "succeeded"}),
-                PackageBuildWrite("creek", "hub", {" x86_64": "failed"}),
+                PackageBuildWrite("creek", "hub", {"rva23": "failed"}),
             ),
             now=225,
-        )
-    with pytest.raises(
-        StorageError, match="duplicate stream_id after normalization in prune_stream_packages"
-    ):
-        commit_package_batch(
-            writer,
-            prune_stream_packages={
-                "creek": frozenset({"hub"}),
-                " creek": frozenset({"consumer-rv"}),
-            },
-            now=226,
         )
     assert read_meta_state(writer).revision == rev_before
 

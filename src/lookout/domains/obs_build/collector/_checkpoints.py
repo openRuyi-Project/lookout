@@ -6,23 +6,25 @@
 
 """Upstream OBS project metadata and target job-history checkpoint scheduling."""
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
 from urllib.parse import quote
 
-from lookout.config import StreamConfig, canonical_digest
-from lookout.config.streams import BuildTarget
-from lookout.domains.obs_build.collector._assembly import (
-    OBS_COLLECTOR_VERSION,
+from lookout.config import StreamConfig
+from lookout.domains.obs_build._evidence import (
     ProjectMetadataSnapshot,
+    StoredUpstreamCheckpoint,
+    compute_history_fingerprint,
+    compute_meta_fingerprint,
+    decode_metadata,
+    encode_metadata,
+    history_subject_key,
+    meta_subject_key,
 )
+from lookout.domains.obs_build.collector._assembly import TargetHistory
 from lookout.domains.obs_build.collector._client import ObsTransport, ObsTransportError
 from lookout.domains.obs_build.collector._xml import (
-    ObsJobHistoryOutcome,
     ObsParseError,
-    ObsSourceEntry,
     parse_obs_inventory,
     parse_obs_last_successes,
     parse_obs_source_index,
@@ -60,63 +62,10 @@ class ObsScheduleConfig:
             raise ValueError("ObsScheduleConfig.history_version_batch_size must be >= 0")
 
 
-@dataclass(frozen=True, slots=True)
-class StoredUpstreamCheckpoint:
-    """Lightweight upstream_evidence row state for OBS metadata or target job history."""
-
-    check_state: str
-    input_fingerprint: str
-    checked_at: int | None
-    failure_count: int
-    next_due_at: int
-    last_error: str | None
-    evidence_json: str | None
-
-
 def backoff_sec(schedule: ObsScheduleConfig, prior_failures: int) -> int:
     """Compute bounded exponential retry delay from prior consecutive failure count."""
     exponent = min(max(prior_failures, 0), 16)
     return min(schedule.retry_max_sec, schedule.retry_base_sec * (2**exponent))
-
-
-def _normalized_api(stream: StreamConfig) -> str:
-    return stream.obs_api_url.strip().rstrip("/")
-
-
-def meta_subject_key(stream: StreamConfig) -> str:
-    return f"meta:{stream.stream_id}|{_normalized_api(stream)}|{stream.obs_project}"
-
-
-def history_subject_key(stream: StreamConfig, target: BuildTarget) -> str:
-    return (
-        f"history:{stream.stream_id}|{_normalized_api(stream)}|{stream.obs_project}"
-        f"|{target.repository}|{target.architecture}"
-    )
-
-
-def compute_meta_fingerprint(stream: StreamConfig) -> str:
-    return canonical_digest(
-        {
-            "v": OBS_COLLECTOR_VERSION,
-            "api": _normalized_api(stream),
-            "project": stream.obs_project,
-            "targets": [
-                [t.target_id, t.repository, t.architecture] for t in stream.targets.values()
-            ],
-        }
-    )[:32]
-
-
-def compute_history_fingerprint(stream: StreamConfig, target: BuildTarget) -> str:
-    return canonical_digest(
-        {
-            "v": OBS_COLLECTOR_VERSION,
-            "api": _normalized_api(stream),
-            "project": stream.obs_project,
-            "repo": target.repository,
-            "arch": target.architecture,
-        }
-    )[:32]
 
 
 def _make_failed_upstream(
@@ -140,179 +89,21 @@ def _make_failed_upstream(
     )
 
 
-def _encode_cached_metadata(meta: ProjectMetadataSnapshot) -> str:
-    payload = {
-        "inventory": {owner: list(flavors) for owner, flavors in meta.inventory.items()},
-        "source_index": {
-            pkg: [entry.rev, entry.srcmd5] for pkg, entry in meta.source_index.items()
-        },
-        "source_index_checked_at": meta.source_index_checked_at,
-        "source_index_error": meta.source_index_error,
-    }
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-
-
-def _decode_cached_source_entry(entry_raw: object) -> ObsSourceEntry | None:
-    if not isinstance(entry_raw, list) or len(cast(list[object], entry_raw)) != 2:
-        return None
-    rev, md5 = cast(list[object], entry_raw)
-    return ObsSourceEntry(
-        rev=rev if isinstance(rev, str) else None,
-        srcmd5=md5 if isinstance(md5, str) else None,
-    )
-
-
-def _decode_cached_metadata(raw_json: str | None) -> ProjectMetadataSnapshot | None:
-    if not raw_json:
-        return None
-    try:
-        parsed = json.loads(raw_json)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(parsed, dict):
-        return None
-    d = cast(dict[str, Any], parsed)
-    raw_inv = d.get("inventory")
-    raw_idx = d.get("source_index")
-    if not isinstance(raw_inv, dict) or not isinstance(raw_idx, dict):
-        return None
-    inv = {
-        str(owner): tuple(str(x) for x in cast(list[object], fl))
-        for owner, fl in cast(dict[str, object], raw_inv).items()
-        if isinstance(fl, list) and fl
-    }
-    idx: dict[str, ObsSourceEntry] = {}
-    for pkg, entry_raw in cast(dict[str, object], raw_idx).items():
-        decoded = _decode_cached_source_entry(entry_raw)
-        if decoded is not None:
-            idx[str(pkg)] = decoded
-    checked_raw = d.get("source_index_checked_at")
-    err_raw = d.get("source_index_error")
-    return ProjectMetadataSnapshot(
-        inventory=inv,
-        source_index=idx,
-        source_index_checked_at=checked_raw if isinstance(checked_raw, int) else None,
-        source_index_error=err_raw if isinstance(err_raw, str) else None,
-        targets_verified=True,
-        refreshed=False,
-    )
-
-
 def _usable_cached_metadata(
-    same_cp: StoredUpstreamCheckpoint | None,
+    checkpoint: StoredUpstreamCheckpoint | None,
 ) -> ProjectMetadataSnapshot | None:
-    # Refuted project/target identity or malformed inventory evicts evidence_json in SQLite,
-    # so only verified checkpoints (or transient outages preserving evidence_json) decode here.
-    if same_cp is None:
+    if checkpoint is None:
         return None
-    cached = _decode_cached_metadata(same_cp.evidence_json)
-    if cached is None:
-        return None
-    if same_cp.check_state != "ok":
-        reason = cached.source_index_error or same_cp.last_error or "OBS project metadata degraded"
-        return replace(cached, targets_verified=False, source_index_error=reason)
+    cached = decode_metadata(checkpoint.evidence_json)
+    if cached is not None and checkpoint.last_error is not None:
+        return replace(cached, targets_verified=False, source_index_error=checkpoint.last_error)
     return cached
 
 
-def _fetch_fresh_project_metadata(
-    stream: StreamConfig,
-    client: ObsTransport,
-    schedule: ObsScheduleConfig,
-    cached: ProjectMetadataSnapshot | None,
-    *,
-    meta_key: str,
-    meta_fp: str,
-    prior_failures: int,
-    ts: int,
-    upstream_writes: list[UpstreamEvidenceWrite],
-) -> tuple[ProjectMetadataSnapshot | None, str | None]:
-    encoded_proj = quote(stream.obs_project, safe="")
-    try:
-        validate_obs_project_targets(
-            client.get_bytes(f"/source/{encoded_proj}/_meta"),
-            stream.obs_project,
-            stream.targets.values(),
-        )
-    except ObsParseError as err:
-        reason = f"OBS target verification failed: {err}"
-        upstream_writes.append(
-            _make_failed_upstream(
-                meta_key,
-                meta_fp,
-                schedule,
-                prior_failures,
-                ts,
-                reason,
-                retain_prior_evidence=False,
-            )
-        )
-        return None, reason
-    except ObsTransportError as err:
-        reason = f"OBS project metadata unavailable: {err}"
-        upstream_writes.append(
-            _make_failed_upstream(meta_key, meta_fp, schedule, prior_failures, ts, reason)
-        )
-        if cached is not None:
-            return replace(cached, targets_verified=False, source_index_error=reason), None
-        return None, reason
-
-    try:
-        inventory = parse_obs_inventory(client.get_bytes(f"/source/{encoded_proj}"))
-    except ObsParseError as err:
-        reason = f"OBS source inventory invalid: {err}"
-        upstream_writes.append(
-            _make_failed_upstream(
-                meta_key,
-                meta_fp,
-                schedule,
-                prior_failures,
-                ts,
-                reason,
-                retain_prior_evidence=False,
-            )
-        )
-        return None, reason
-    except ObsTransportError as err:
-        reason = f"OBS source inventory unavailable: {err}"
-        upstream_writes.append(
-            _make_failed_upstream(meta_key, meta_fp, schedule, prior_failures, ts, reason)
-        )
-        if cached is not None:
-            return replace(cached, targets_verified=False, source_index_error=reason), None
-        return None, reason
-
-    src_index: Mapping[str, ObsSourceEntry] = cached.source_index if cached is not None else {}
-    src_checked = cached.source_index_checked_at if cached is not None else None
-    src_error: str | None = None
-    try:
-        src_index = parse_obs_source_index(
-            client.get_bytes(f"/source/{encoded_proj}?view=info&parse=1")
-        )
-        src_checked = ts
-    except (ObsTransportError, ObsParseError) as err:
-        src_error = f"OBS source index unavailable: {err}"
-
-    fresh_meta = ProjectMetadataSnapshot(
-        inventory=inventory,
-        source_index=src_index,
-        source_index_checked_at=src_checked,
-        source_index_error=src_error,
-        targets_verified=True,
-        refreshed=True,
-    )
-    retry_step = min(schedule.metadata_interval_sec, schedule.retry_base_sec)
-    next_due = ts + (schedule.metadata_interval_sec if src_error is None else retry_step)
-    upstream_writes.append(
-        UpstreamEvidenceWrite.fresh(
-            domain=OBS_DOMAIN_ID,
-            subject_key=meta_key,
-            evidence_json=_encode_cached_metadata(fresh_meta),
-            input_fingerprint=meta_fp,
-            stale_after_sec=schedule.stale_after_sec,
-            next_due_at=next_due,
-        )
-    )
-    return fresh_meta, None
+@dataclass(frozen=True, slots=True)
+class MetadataFailure:
+    reason: str
+    attempted: bool
 
 
 def resolve_project_metadata(
@@ -324,32 +115,85 @@ def resolve_project_metadata(
     status_only: bool,
     ts: int,
     upstream_writes: list[UpstreamEvidenceWrite],
-) -> tuple[ProjectMetadataSnapshot | None, str | None, bool]:
-    """Return usable metadata snapshot, fatal metadata error, and whether network probe ran."""
+) -> ProjectMetadataSnapshot | MetadataFailure | None:
+    """A status poll without verified inventory must wait for a full poll."""
+    cached = _usable_cached_metadata(checkpoint)
+    if status_only:
+        return cached
+    if checkpoint is not None and ts < checkpoint.next_due_at:
+        if cached is not None:
+            return cached
+        assert checkpoint.last_error is not None
+        return MetadataFailure(checkpoint.last_error, attempted=False)
     meta_key = meta_subject_key(stream)
     meta_fp = compute_meta_fingerprint(stream)
-    same_cp = (
-        checkpoint if (checkpoint is not None and checkpoint.input_fingerprint == meta_fp) else None
+    prior_failures = checkpoint.failure_count if checkpoint else 0
+    encoded_proj = quote(stream.obs_project, safe="")
+    stage = "target verification"
+    try:
+        validate_obs_project_targets(
+            client.get_bytes(f"/source/{encoded_proj}/_meta"),
+            stream.obs_project,
+            stream.targets.values(),
+        )
+        stage = "source inventory"
+        inventory = parse_obs_inventory(client.get_bytes(f"/source/{encoded_proj}"))
+    except (ObsTransportError, ObsParseError) as err:
+        # An outage does not invalidate a previously verified scope. A refutation does.
+        transient = isinstance(err, ObsTransportError)
+        reason = f"OBS {stage} failed: {err}"
+        upstream_writes.append(
+            _make_failed_upstream(
+                meta_key,
+                meta_fp,
+                schedule,
+                prior_failures,
+                ts,
+                reason,
+                retain_prior_evidence=transient,
+            )
+        )
+        if transient and cached is not None:
+            return replace(cached, targets_verified=False, source_index_error=reason)
+        return MetadataFailure(reason, attempted=True)
+
+    fresh_meta = _with_source_index(client, encoded_proj, inventory, cached, ts)
+    interval = schedule.metadata_interval_sec
+    if fresh_meta.source_index_error:
+        interval = min(interval, schedule.retry_base_sec)
+    upstream_writes.append(
+        UpstreamEvidenceWrite.fresh(
+            domain=OBS_DOMAIN_ID,
+            subject_key=meta_key,
+            evidence_json=encode_metadata(fresh_meta),
+            input_fingerprint=meta_fp,
+            stale_after_sec=schedule.stale_after_sec,
+            next_due_at=ts + interval,
+        )
     )
-    cached = _usable_cached_metadata(same_cp)
-    if status_only:
-        return cached, None, False
-    if same_cp is not None and ts < same_cp.next_due_at:
-        if cached is not None:
-            return cached, None, False
-        return None, same_cp.last_error or "OBS project metadata unavailable", False
-    meta, err = _fetch_fresh_project_metadata(
-        stream,
-        client,
-        schedule,
-        cached,
-        meta_key=meta_key,
-        meta_fp=meta_fp,
-        prior_failures=same_cp.failure_count if same_cp is not None else 0,
-        ts=ts,
-        upstream_writes=upstream_writes,
-    )
-    return meta, err, True
+    return fresh_meta
+
+
+def _with_source_index(
+    client: ObsTransport,
+    encoded_proj: str,
+    inventory: Mapping[str, tuple[str, ...]],
+    cached: ProjectMetadataSnapshot | None,
+    ts: int,
+) -> ProjectMetadataSnapshot:
+    try:
+        index = parse_obs_source_index(
+            client.get_bytes(f"/source/{encoded_proj}?view=info&parse=1")
+        )
+    except (ObsTransportError, ObsParseError) as err:
+        return ProjectMetadataSnapshot(
+            inventory,
+            cached.source_index if cached else {},
+            cached.source_index_checked_at if cached else None,
+            f"OBS source index unavailable: {err}",
+            targets_verified=True,
+        )
+    return ProjectMetadataSnapshot(inventory, index, ts, None, targets_verified=True)
 
 
 def poll_target_histories(
@@ -361,39 +205,27 @@ def poll_target_histories(
     enabled: bool,
     ts: int,
     upstream_writes: list[UpstreamEvidenceWrite],
-) -> tuple[
-    dict[str, Mapping[str, ObsJobHistoryOutcome]],
-    dict[str, int | None],
-    dict[str, str | None],
-]:
-    """Poll due per-target _jobhistory endpoints when target verification is healthy."""
-    histories: dict[str, Mapping[str, ObsJobHistoryOutcome]] = {}
-    checked_at_by_tid: dict[str, int | None] = {}
-    errors_by_tid: dict[str, str | None] = {}
+) -> dict[str, TargetHistory]:
+    """Return only refreshed or degraded histories, not empty success markers."""
+    histories: dict[str, TargetHistory] = {}
+    if not enabled:
+        return histories
     encoded_proj = quote(stream.obs_project, safe="")
-
     for tid, target in stream.targets.items():
         h_key = history_subject_key(stream, target)
-        h_fp = compute_history_fingerprint(stream, target)
         cp = checkpoints.get(h_key)
-        same_cp = cp if (cp is not None and cp.input_fingerprint == h_fp) else None
-        checked_at_by_tid[tid] = same_cp.checked_at if same_cp is not None else None
-
-        if not enabled:
-            errors_by_tid[tid] = None
-            continue
-        if same_cp is not None and ts < same_cp.next_due_at:
-            errors_by_tid[tid] = None if same_cp.check_state == "ok" else same_cp.last_error
+        if cp is not None and ts < cp.next_due_at:
+            if cp.check_state != "ok":
+                histories[tid] = TargetHistory(error=cp.last_error)
             continue
 
-        prior_failures = same_cp.failure_count if same_cp is not None else 0
+        h_fp = compute_history_fingerprint(stream, target)
+        prior_failures = cp.failure_count if cp is not None else 0
         repo_q = quote(target.repository, safe="")
         arch_q = quote(target.architecture, safe="")
         path = f"/build/{encoded_proj}/{repo_q}/{arch_q}/_jobhistory?code=lastfailures"
         try:
-            histories[tid] = parse_obs_last_successes(client.get_bytes(path))
-            checked_at_by_tid[tid] = ts
-            errors_by_tid[tid] = None
+            histories[tid] = TargetHistory(entries=parse_obs_last_successes(client.get_bytes(path)))
             upstream_writes.append(
                 UpstreamEvidenceWrite.fresh(
                     domain=OBS_DOMAIN_ID,
@@ -406,8 +238,8 @@ def poll_target_histories(
             )
         except (ObsTransportError, ObsParseError) as err:
             reason = f"OBS job history unavailable: {err}"
-            errors_by_tid[tid] = reason
+            histories[tid] = TargetHistory(error=reason)
             upstream_writes.append(
                 _make_failed_upstream(h_key, h_fp, schedule, prior_failures, ts, reason)
             )
-    return histories, checked_at_by_tid, errors_by_tid
+    return histories

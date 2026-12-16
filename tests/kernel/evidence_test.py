@@ -7,6 +7,8 @@
 """Contract tests for upstream evidence retention and stale in-flight task isolation."""
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ from lookout.config import ResolvedCatalog
 from lookout.kernel import (
     ObservationWrite,
     PackageSourceWrite,
+    SpecInventory,
     StorageError,
     UpstreamEvidenceWrite,
     commit_package_batch,
@@ -23,6 +26,73 @@ from lookout.kernel import (
     read_meta_state,
     sync_catalog_streams,
 )
+
+
+def test_duplicate_upstream_subjects_are_rejected_before_publication(tmp_path: Path) -> None:
+    update = UpstreamEvidenceWrite.fresh(
+        domain="upstream_version",
+        subject_key="github:openssl/openssl",
+        input_fingerprint="fp",
+        evidence_json="{}",
+        stale_after_sec=60,
+        next_due_at=200,
+    )
+    with closing(open_writer(tmp_path / "duplicates.sqlite3")) as writer:
+        with pytest.raises(StorageError, match="duplicate UpstreamEvidenceWrite"):
+            commit_upstream_evidence(writer, (update, update))
+        assert read_meta_state(writer).revision == 0
+        assert writer.execute("SELECT 1 FROM upstream_evidence").fetchone() is None
+
+
+def test_heartbeat_checks_for_a_fact_without_touching_its_payload(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog
+) -> None:
+    def guard(action: int, table: str | None, column: str | None, *_: str | None) -> int:
+        if table == "observation_facts" and (
+            column == "fact_json" or action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_DELETE)
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    fresh = ObservationWrite.fresh(
+        stream_id="creek",
+        name="openssl",
+        domain="obs_build",
+        fact_state="succeeded",
+        fact_json='{"id":1}',
+        input_fingerprint="fp",
+        stale_after_sec=60,
+        next_due_at=160,
+    )
+    renew = ObservationWrite.revalidated(
+        stream_id="creek",
+        name="openssl",
+        domain="obs_build",
+        input_fingerprint="fp",
+        stale_after_sec=60,
+        next_due_at=220,
+    )
+    with closing(open_writer(tmp_path / "heartbeat.sqlite3")) as writer:
+        sync_catalog_streams(writer, shipped_catalog)
+        commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite(stream_id="creek", name="openssl"),),
+            observations=(fresh,),
+            now=100,
+        )
+        writer.set_authorizer(guard)
+        commit_package_batch(writer, observations=(renew,), now=160)
+        writer.set_authorizer(None)
+        row = writer.execute(
+            "SELECT observed_at, checked_at, stale_at, fact_json FROM observations"
+        ).fetchone()
+        assert tuple(row) == (100, 160, 220, fresh.fact_json)
+
+        writer.execute("DELETE FROM observation_facts")
+        before = read_meta_state(writer)
+        with pytest.raises(StorageError, match="cannot revalidate"):
+            commit_package_batch(writer, observations=(renew,), now=220)
+        assert read_meta_state(writer) == before
 
 
 def test_upstream_evidence_retains_last_known_good_only_for_matching_fingerprint(
@@ -251,7 +321,7 @@ def test_rowid_reuse_and_stale_in_flight_tasks_never_pollute_other_or_newer_pack
 
         second = commit_package_batch(
             writer,
-            prune_stream_packages={"creek": frozenset()},
+            publication=SpecInventory("creek", shipped_catalog, None, "h1", frozenset({"y"})),
             sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-1"),),
             now=210,
         )
@@ -358,7 +428,13 @@ def test_rowid_reuse_and_stale_in_flight_tasks_never_pollute_other_or_newer_pack
         # 5. Re-creating 'y' at identical spec_commit='cy-2' still accepts matching cy-2 evidence.
         commit_package_batch(
             writer,
-            prune_stream_packages={"creek": frozenset()},
+            publication=SpecInventory("creek", shipped_catalog, "h1", "h2", frozenset()),
+            now=249,
+        )
+        assert writer.execute("SELECT 1 FROM packages WHERE name='y'").fetchone() is None
+        commit_package_batch(
+            writer,
+            publication=SpecInventory("creek", shipped_catalog, "h2", "h3", frozenset({"y"})),
             sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-2"),),
             now=250,
         )

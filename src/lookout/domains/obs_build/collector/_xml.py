@@ -16,6 +16,12 @@ from urllib.parse import unquote, urlsplit
 from xml.parsers import expat
 
 from lookout.config.streams import BuildTarget
+from lookout.domains.obs_build._evidence import (
+    ObsSourceEntry,
+    has_control_or_surrogate,
+    is_obs_name,
+    validate_inventory,
+)
 from lookout.domains.obs_build.models import (
     MAX_UTC_EPOCH_SEC,
     ObsBinaryProvenance,
@@ -33,14 +39,6 @@ _DIGITS_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9]+$")
 
 class ObsParseError(ValueError):
     """Raised when an OBS XML document violates structural, security, or provenance rules."""
-
-
-@dataclass(frozen=True, slots=True)
-class ObsSourceEntry:
-    """OBS sourceinfolist revision metadata for one OBS package entry."""
-
-    rev: str | None
-    srcmd5: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,26 +73,10 @@ class ObsJobHistoryOutcome:
     history_unresolved: bool = False
 
 
-def _has_control_or_surrogate(text: str) -> bool:
-    for ch in text:
-        code = ord(ch)
-        if code < 32 or code == 127 or 0xD800 <= code <= 0xDFFF:
-            return True
-    return False
-
-
-def _is_valid_obs_name(value: str | None) -> bool:
-    if not value or value != value.strip() or value in (".", ".."):
-        return False
-    if "/" in value or "\\" in value or "=" in value:
-        return False
-    return not _has_control_or_surrogate(value) and not any(ch.isspace() for ch in value)
-
-
 def _is_valid_status_code(value: str | None) -> bool:
     if not value or len(value) > 64 or value != value.strip():
         return False
-    if "=" in value or _has_control_or_surrogate(value):
+    if "=" in value or has_control_or_surrogate(value):
         return False
     return not any(ch.isspace() for ch in value)
 
@@ -181,28 +163,17 @@ def validate_obs_project_targets(
 def parse_obs_inventory(data: bytes) -> dict[str, tuple[str, ...]]:
     """Parse /source/<project> directory entries into owner -> ordered multibuild flavors."""
     root = parse_obs_xml(data, "directory")
-    owner_by_entry: dict[str, str] = {}
+    grouped: dict[str, list[str]] = {}
     for entry in root:
         name = entry.get("name")
-        origin = entry.get("originpackage")
-        owner = origin if origin else name
-        if (
-            entry.tag != "entry"
-            or not _is_valid_obs_name(name)
-            or not _is_valid_obs_name(owner)
-            or name in owner_by_entry
-        ):
-            raise ObsParseError("invalid or duplicate OBS inventory entry")
-        assert name is not None and owner is not None
-        owner_by_entry[name] = owner
-
-    if any(owner not in owner_by_entry for owner in owner_by_entry.values()):
-        raise ObsParseError("multibuild flavor owner absent from OBS inventory")
-
-    grouped: dict[str, list[str]] = {}
-    for name, owner in owner_by_entry.items():
+        if entry.tag != "entry" or not name:
+            raise ObsParseError("invalid OBS inventory entry")
+        owner = entry.get("originpackage") or name
         grouped.setdefault(owner, []).append(name)
-    return {owner: tuple(flavors) for owner, flavors in grouped.items()}
+    try:
+        return validate_inventory(grouped)
+    except ValueError as err:
+        raise ObsParseError(str(err)) from err
 
 
 def parse_obs_source_index(data: bytes) -> dict[str, ObsSourceEntry]:
@@ -211,9 +182,8 @@ def parse_obs_source_index(data: bytes) -> dict[str, ObsSourceEntry]:
     result: dict[str, ObsSourceEntry] = {}
     for entry in root:
         name = entry.get("package")
-        if entry.tag != "sourceinfo" or not _is_valid_obs_name(name) or name in result:
+        if entry.tag != "sourceinfo" or not is_obs_name(name) or name in result:
             raise ObsParseError("invalid or duplicate OBS source index entry")
-        assert name is not None
         rev = (entry.get("rev") or "").strip() or None
         srcmd5 = (entry.get("srcmd5") or "").strip() or None
         result[name] = ObsSourceEntry(rev=rev, srcmd5=srcmd5)
@@ -227,13 +197,9 @@ def _parse_target_result_statuses(
     for st_el in res_el.findall("status"):
         pkg_name = st_el.get("package")
         code = st_el.get("code")
-        if (
-            not _is_valid_obs_name(pkg_name)
-            or not _is_valid_status_code(code)
-            or pkg_name in packages
-        ):
+        if not is_obs_name(pkg_name) or not _is_valid_status_code(code) or pkg_name in packages:
             return None, "invalid or duplicate OBS build status entry"
-        assert pkg_name is not None and code is not None
+        assert code is not None
         raw_details = (st_el.findtext("details") or "")[:MAX_OBS_DETAILS_CHARS]
         details = raw_details if raw_details.strip() else None
         packages[pkg_name] = ObsRawStatus(code=code, details=details)
@@ -310,9 +276,8 @@ def parse_obs_last_successes(data: bytes) -> dict[str, ObsJobHistoryOutcome]:
 
     for entry in root:
         pkg_name = entry.get("package")
-        if entry.tag != "jobhist" or not _is_valid_obs_name(pkg_name):
+        if entry.tag != "jobhist" or not is_obs_name(pkg_name):
             raise ObsParseError("invalid OBS job history entry")
-        assert pkg_name is not None
         code = entry.get("code")
         if code == "unchanged":
             reused_pkgs.add(pkg_name)
@@ -341,9 +306,8 @@ def select_obs_success_binary(data: bytes, target_architecture: str) -> str:
     seen: set[str] = set()
     for entry in root:
         name = entry.get("name")
-        if entry.tag != "binary" or not _is_valid_obs_name(name) or name in seen:
+        if entry.tag != "binary" or not is_obs_name(name) or name in seen:
             raise ObsParseError("invalid or duplicate OBS binaryversionlist entry")
-        assert name is not None
         seen.add(name)
         names.append(name)
 

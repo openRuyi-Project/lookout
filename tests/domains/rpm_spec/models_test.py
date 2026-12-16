@@ -11,7 +11,8 @@ from types import MappingProxyType
 
 import pytest
 
-from lookout.domains.rpm_spec import (
+from lookout.domains.rpm_spec.collector._git import parse_git_log_stream
+from lookout.domains.rpm_spec.models import (
     SpecChangelogEntry,
     SpecFact,
     SpecFileRef,
@@ -24,7 +25,6 @@ from lookout.domains.rpm_spec import (
     extract_spec_changelog_cves,
     is_usable_rpm_version,
 )
-from lookout.domains.rpm_spec.collector import parse_git_log_stream
 from lookout.kernel import StorageError
 
 

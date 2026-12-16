@@ -12,13 +12,14 @@ from dataclasses import replace
 import pytest
 
 from lookout.config.catalog import assemble_resolved_catalog
-from lookout.domains.obs_build import decode_obs_build_fact
 from lookout.domains.obs_build.collector import ObsCollectError, collect_stream_obs
+from lookout.domains.obs_build.models import decode_obs_build_fact
 from lookout.kernel import (
     CapabilitySpec,
     FilterQuery,
     ObservationWrite,
     PackageSourceWrite,
+    SpecInventory,
     commit_package_batch,
     query_packages,
     read_meta_state,
@@ -45,9 +46,7 @@ def test_empty_packages_and_status_only_awaiting_metadata_issue_zero_requests(
     assert obs_env.obs.requests == []
 
 
-def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
-    obs_env: ObsTestEnv,
-) -> None:
+def _seed_builds(obs_env: ObsTestEnv) -> None:
     obs_env.seed_spec_packages(
         [
             ("hub", "c1", "1.2.0"),
@@ -79,6 +78,48 @@ def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
                 }
             ]
         )
+
+
+def _schedule_dependencies(obs_env: ObsTestEnv) -> None:
+    commit_package_batch(
+        obs_env.writer,
+        observations=tuple(
+            ObservationWrite.fresh(
+                stream_id="creek",
+                name=name,
+                domain="requires",
+                fact_state="satisfied",
+                fact_json="{}",
+                input_fingerprint=f"req-{name}",
+                stale_after_sec=3600,
+                next_due_at=5000,
+            )
+            for name in ("consumer_rv", "consumer_x86")
+        ),
+        now=150,
+    )
+
+
+@pytest.mark.parametrize("change", ["source", "details"])
+def test_evidence_only_change_keeps_dependency_deadlines(obs_env: ObsTestEnv, change: str) -> None:
+    _seed_builds(obs_env)
+    obs_env.collect(now=100)
+    _schedule_dependencies(obs_env)
+    if change == "source":
+        obs_env.obs.source_index["hub"] = ("2", "md5-hub-v2")
+    else:
+        obs_env.obs.set_status("x86_64", "hub", "succeeded", "new message")
+
+    result = obs_env.collect(now=410)
+    assert result.updated_packages == 1
+    rows = obs_env.writer.execute("SELECT next_due_at FROM observations WHERE domain='requires'")
+    assert [row[0] for row in rows] == [5000, 5000]
+
+
+def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
+    obs_env: ObsTestEnv,
+) -> None:
+    _seed_builds(obs_env)
 
     # 1. Cold start syncs metadata, _result, and 3 target _jobhistory endpoints.
     first = obs_env.collect(now=100)
@@ -121,34 +162,8 @@ def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
     assert second.updated_packages == 0
     assert read_meta_state(obs_env.writer).revision == rev_before
 
-    # 3. Poll at due time (t=160, still within 300s metadata/history TTL) revalidates in O(1)
-    #    without re-fetching metadata/history, updating observed_at, or waking consumers.
-    commit_package_batch(
-        obs_env.writer,
-        observations=(
-            ObservationWrite.fresh(
-                stream_id="creek",
-                name="consumer_rv",
-                domain="requires",
-                fact_state="satisfied",
-                fact_json="{}",
-                input_fingerprint="req-rv",
-                stale_after_sec=3600,
-                next_due_at=5000,
-            ),
-            ObservationWrite.fresh(
-                stream_id="creek",
-                name="consumer_x86",
-                domain="requires",
-                fact_state="satisfied",
-                fact_json="{}",
-                input_fingerprint="req-x86",
-                stale_after_sec=3600,
-                next_due_at=5000,
-            ),
-        ),
-        now=150,
-    )
+    # The heartbeat renews status without reloading history or waking consumers.
+    _schedule_dependencies(obs_env)
     obs_env.obs.requests.clear()
     third = obs_env.collect(now=160)
     assert obs_env.obs.requests == ["/build/openruyi/_result"]
@@ -160,8 +175,7 @@ def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
     assert int(hub_row["observed_at"]) == 100
     assert int(hub_row["checked_at"]) == 160
 
-    # 4. New OBS source hash fails ONLY on x86_64 during status_only poll:
-    #    only consumer_x86 wakes, and hub retains its prior 1.2.0 last_success!
+    # Only x86_64 changed status. Other consumers should not wake.
     obs_env.obs.source_index["hub"] = ("2", "md5-hub-v2")
     obs_env.obs.set_status("x86_64", "hub", "failed", "linker error")
     obs_env.obs.requests.clear()
@@ -227,10 +241,7 @@ def test_multibuild_flavors_preserve_divergent_successes_and_worst_flavor_log(
     assert fact.targets["rva20"].flavors[1].last_success is not None
     assert fact.targets["rva20"].flavors[1].last_success.version == "3.9.0"
     assert (
-        fact.targets["rva20"]
-        .flavors[1]
-        .matches_source_at(status_ok=True, source_index_ok=True, history_ok=True)
-        is None
+        fact.targets["rva20"].flavors[1].matches_source_at(status_ok=True, history_ok=True) is None
     )
 
 
@@ -433,7 +444,7 @@ def test_fault_recovery_retired_target_cleanup_and_inflight_safety(
                 sources=(
                     PackageSourceWrite("creek", "hub", spec_commit="c2", packaged_version="2.0"),
                 ),
-                prune_stream_packages={"creek": frozenset({"hub"})},
+                publication=SpecInventory("creek", obs_env.catalog, None, "c2", frozenset({"hub"})),
                 now=505,
             )
 
@@ -463,13 +474,33 @@ def test_fault_recovery_retired_target_cleanup_and_inflight_safety(
         collect_stream_obs(obs_env.writer, stale_catalog, "creek", obs_env.obs, now=610)
 
 
+@pytest.mark.parametrize("outage", [False, True])
+def test_missing_service_is_not_an_origin_change(obs_env: ObsTestEnv, outage: bool) -> None:
+    obs_env.seed_successful_hub()
+    obs_env.collect(now=100)
+    raw = json.loads(obs_env.read_obs_row("hub")["fact_json"])
+    del raw["obs_api_url"]
+    obs_env.writer.execute(
+        "UPDATE observation_facts SET fact_json = ? WHERE domain = 'obs_build'", (json.dumps(raw),)
+    )
+    prior = read_meta_state(obs_env.writer)
+    builds = obs_env.read_target_builds("hub")
+    obs_env.obs.histories.clear()
+    if outage:
+        obs_env.obs.fail_substrings.add("/_result")
+    with pytest.raises(ValueError, match="ObsBuildFact.obs_api_url"):
+        obs_env.collect(now=410)
+    assert read_meta_state(obs_env.writer) == prior
+    assert obs_env.read_target_builds("hub") == builds
+    assert json.loads(obs_env.read_obs_row("hub")["fact_json"]) == raw
+
+
 @pytest.mark.parametrize(
     "origin_change",
     [
         "same_origin",
         "changed_web_url",
         "changed_api_url",
-        "unattributed_prior_fact",
         "repointed_target_repo",
     ],
 )
@@ -479,20 +510,7 @@ def test_provenance_and_failure_matrix_guards_facts_and_facets(
     origin_change: str,
     outcome: str,
 ) -> None:
-    obs_env.seed_spec_packages([("hub", "c1", "1.0")])
-    obs_env.obs.seed_package("hub", srcmd5="abc", status="succeeded")
-    for tid in obs_env.obs.targets:
-        obs_env.obs.histories[tid] = make_jobhist_xml(
-            [
-                {
-                    "package": "hub",
-                    "versrel": "1.0-1",
-                    "srcmd5": "abc",
-                    "code": "succeeded",
-                    "endtime": "95",
-                }
-            ]
-        )
+    obs_env.seed_successful_hub()
     obs_env.collect(now=100)
     assert obs_env.read_fact("hub").source_success is True
 
@@ -500,14 +518,6 @@ def test_provenance_and_failure_matrix_guards_facts_and_facets(
         obs_env.reconfigure_creek(obs_web_url="https://mirror-web.openruyi.cn", now=150)
     elif origin_change == "changed_api_url":
         obs_env.reconfigure_creek(obs_api_url="https://other-obs.invalid", now=150)
-    elif origin_change == "unattributed_prior_fact":
-        raw = json.loads(str(obs_env.read_obs_row("hub")["fact_json"]))
-        raw.pop("obs_api_url", None)
-        with obs_env.writer:
-            obs_env.writer.execute(
-                "UPDATE observations SET fact_json = ? WHERE domain = 'obs_build'",
-                (json.dumps(raw),),
-            )
     elif origin_change == "repointed_target_repo":
         targets = dict(obs_env.catalog.streams["creek"].targets)
         targets["rva23"] = replace(targets["rva23"], repository="new_repo")
@@ -533,7 +543,7 @@ def test_provenance_and_failure_matrix_guards_facts_and_facets(
             if origin_change == "changed_web_url":
                 assert fact.targets["rva23"].log_url is not None
                 assert fact.targets["rva23"].log_url.startswith("https://mirror-web.openruyi.cn/")
-        elif origin_change in ("changed_api_url", "unattributed_prior_fact"):
+        elif origin_change == "changed_api_url":
             assert fact.last_successful_version is None
             assert fact.source_success is None
         else:
@@ -544,7 +554,7 @@ def test_provenance_and_failure_matrix_guards_facts_and_facets(
             assert fact.targets["x86_64"].last_success.version == "1.0"
         return
 
-    if origin_change in ("changed_api_url", "unattributed_prior_fact"):
+    if origin_change == "changed_api_url":
         assert row["check_state"] == "error"
         assert row["fact_json"] is None
         assert rva23_hits == []
@@ -576,20 +586,7 @@ def test_poll_mode_respects_prior_metadata_checkpoint_health(
     prior_meta_state: str,
     status_only: bool,
 ) -> None:
-    obs_env.seed_spec_packages([("hub", "c1", "1.0")])
-    obs_env.obs.seed_package("hub", srcmd5="abc", status="succeeded")
-    for tid in obs_env.obs.targets:
-        obs_env.obs.histories[tid] = make_jobhist_xml(
-            [
-                {
-                    "package": "hub",
-                    "versrel": "1.0-1",
-                    "srcmd5": "abc",
-                    "code": "succeeded",
-                    "endtime": "95",
-                }
-            ]
-        )
+    obs_env.seed_successful_hub()
     obs_env.collect(now=100)
 
     if prior_meta_state in ("project_mismatch", "project_mismatch_then_outage"):
@@ -695,20 +692,7 @@ def test_shared_obs_project_streams_obtain_identical_history_independent_of_orde
     obs_env: ObsTestEnv,
     stream_order: tuple[str, str],
 ) -> None:
-    obs_env.seed_spec_packages([("hub", "c1", "1.0")])
-    obs_env.obs.seed_package("hub", srcmd5="abc", status="succeeded")
-    for tid in obs_env.obs.targets:
-        obs_env.obs.histories[tid] = make_jobhist_xml(
-            [
-                {
-                    "package": "hub",
-                    "versrel": "1.0-1",
-                    "srcmd5": "abc",
-                    "code": "succeeded",
-                    "endtime": "95",
-                }
-            ]
-        )
+    obs_env.seed_successful_hub()
 
     shared_2027 = replace(obs_env.catalog.streams["creek"], stream_id="2027")
     both_catalog = assemble_resolved_catalog(
@@ -746,3 +730,43 @@ def test_shared_obs_project_streams_obtain_identical_history_independent_of_orde
         fact = decode_obs_build_fact(str(row["fact_json"]))
         assert fact.last_successful_version == "1.0"
         assert fact.source_success is True
+
+
+def test_heartbeat_repairs_a_missing_projection_even_when_obs_is_unchanged(
+    obs_env: ObsTestEnv,
+) -> None:
+    obs_env.seed_successful_hub()
+    obs_env.collect(now=100)
+    with obs_env.writer:
+        obs_env.writer.execute("DELETE FROM package_builds WHERE target_id = 'rva23'")
+    assert "rva23" not in obs_env.read_target_builds("hub")
+
+    result = obs_env.collect(now=110, status_only=True)
+    assert result.updated_packages == 1
+    assert obs_env.read_target_builds("hub")["rva23"] == "succeeded"
+    assert obs_env.collect(now=111, status_only=True).commit_result is None
+
+
+def test_retired_stream_cannot_publish_or_start_poll(obs_env: ObsTestEnv) -> None:
+    obs_env.seed_successful_hub()
+    catalog = obs_env.catalog
+    retired = assemble_resolved_catalog(
+        {"2027": catalog.streams["2027"]}, catalog.packages, catalog.tracks, catalog.track_options
+    )
+
+    def retire(path: str) -> None:
+        if path.endswith("/_result"):
+            sync_catalog_streams(obs_env.writer, retired, now=101)
+
+    before = read_meta_state(obs_env.writer).revision
+    obs_env.obs.on_get = retire
+    with pytest.raises(ObsCollectError, match="changed"):
+        obs_env.collect(now=100)
+    assert read_meta_state(obs_env.writer).revision == before + 1
+    assert not obs_env.writer.execute("SELECT 1 FROM upstream_evidence").fetchone()
+    assert not obs_env.writer.execute("SELECT 1 FROM package_builds").fetchone()
+
+    obs_env.obs.requests.clear()
+    with pytest.raises(ObsCollectError, match="not synced"):
+        obs_env.collect(now=102)
+    assert not obs_env.obs.requests

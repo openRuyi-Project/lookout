@@ -7,6 +7,7 @@
 """Contract and invariant tests for projection, degree invariants, and capability cursor fan-out."""
 
 import json
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -15,8 +16,10 @@ from lookout.config import ResolvedCatalog
 from lookout.kernel import (
     CapabilitySpec,
     ObservationWrite,
+    ObsPoll,
     PackageBuildWrite,
     PackageSourceWrite,
+    SpecInventory,
     StorageError,
     UpstreamEvidenceWrite,
     commit_package_batch,
@@ -328,7 +331,13 @@ def test_reverse_dep_count_stays_invariant_across_insert_order_mutual_cycles_and
 
         commit_package_batch(
             writer,
-            prune_stream_packages={"creek": frozenset({"openssl", "x86-tool"})},
+            publication=SpecInventory(
+                "creek",
+                shipped_catalog,
+                None,
+                "h1",
+                frozenset({"openssl", "x86-tool"}),
+            ),
             now=230,
         )
         assert (
@@ -1173,3 +1182,106 @@ def test_identical_build_resubmit_revalidation_and_live_in_flight_batch(
         ]
     finally:
         writer.close()
+
+
+def test_heartbeat_preserves_sibling_clocks_and_rebuilds_missing_or_degraded_rows(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog
+) -> None:
+    names = ("healthy", "recovering", "missing")
+    with closing(open_writer(tmp_path / "clocks.sqlite3")) as conn:
+        sync_catalog_streams(conn, shipped_catalog)
+        commit_package_batch(
+            conn,
+            now=100,
+            sources=[PackageSourceWrite("creek", name) for name in names],
+            observations=[
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name=name,
+                    domain=domain,
+                    fact_state="current",
+                    input_fingerprint=domain,
+                    next_due_at=150,
+                    fact_json='{"latest_version":"1.2"}' if domain == "upstream_version" else "{}",
+                    stale_after_sec=250 if domain == "upstream_version" else 20,
+                    error="retry" if name == "recovering" and domain == "obs_build" else None,
+                )
+                for name in names
+                for domain in ("upstream_version", "obs_build")
+            ],
+        )
+        conn.execute("DELETE FROM package_projection WHERE name='missing'")
+        before = read_meta_state(conn).revision
+        result = commit_package_batch(
+            conn,
+            now=200,
+            observations=[
+                ObservationWrite.revalidated(
+                    stream_id="creek",
+                    name=name,
+                    domain="obs_build",
+                    input_fingerprint="obs_build",
+                    stale_after_sec=ttl,
+                    next_due_at=300,
+                )
+                for name, ttl in zip(names, (100, 200, 300), strict=True)
+            ],
+        )
+        assert result.inline_projected_count == 3
+        assert read_meta_state(conn).revision == before + 1
+        assert read_meta_state(conn).next_stale_at == 300
+        for name, deadline in zip(names, (300, 400, 500), strict=True):
+            row = conn.execute("SELECT * FROM package_projection WHERE name=?", (name,)).fetchone()
+            assert row["updated_at"] == 200
+            assert row["min_stale_at"] == min(deadline, 350)
+            assert not row["has_check_error"]
+            data = json.loads(row["summary_json"])
+            assert data["upstream_version"] == "1.2"
+            assert data["domains"]["upstream_version"]["stale_at"] == 350
+            assert data["domains"]["obs_build"] == {
+                "check_state": "ok",
+                "fact_state": "current",
+                "stale_at": deadline,
+            }
+
+
+def test_batch_is_not_an_ordered_edit_script(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog
+) -> None:
+    source = PackageSourceWrite("creek", "demo", spec_commit="c1")
+    fact = ObservationWrite.fresh(
+        stream_id="creek",
+        name="demo",
+        domain="obs_build",
+        fact_state="built",
+        fact_json="{}",
+        input_fingerprint="fp",
+        stale_after_sec=60,
+        next_due_at=100,
+    )
+    with closing(open_writer(tmp_path / "scope.db")) as conn:
+        sync_catalog_streams(conn, shipped_catalog)
+        before = read_meta_state(conn)
+        with pytest.raises(StorageError, match="duplicate source"):
+            commit_package_batch(conn, sources=(source, source))
+        with pytest.raises(StorageError, match="duplicate observation"):
+            commit_package_batch(conn, observations=(fact, fact))
+        poll = ObsPoll("creek", shipped_catalog)
+        with pytest.raises(StorageError, match="OBS poll"):
+            commit_package_batch(conn, sources=(source,), publication=poll)
+        with pytest.raises(StorageError, match="without target snapshot"):
+            commit_package_batch(conn, observations=(fact,), publication=poll)
+        with pytest.raises(StorageError, match="full target"):
+            commit_package_batch(
+                conn,
+                builds=(PackageBuildWrite("creek", "demo", {"rva23": "failed"}),),
+                publication=poll,
+            )
+        inventory = SpecInventory("creek", shipped_catalog, None, "h1", frozenset())
+        with pytest.raises(StorageError, match="outside declared"):
+            commit_package_batch(conn, sources=(source,), publication=inventory)
+        inventory = SpecInventory("creek", shipped_catalog, None, "h1", frozenset({"demo"}))
+        with pytest.raises(StorageError, match="rpm_spec"):
+            commit_package_batch(conn, observations=(fact,), publication=inventory)
+        assert read_meta_state(conn) == before
+        assert conn.execute("SELECT 1 FROM packages").fetchone() is None

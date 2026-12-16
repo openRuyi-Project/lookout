@@ -24,25 +24,23 @@ from lookout.config import ResolvedCatalog, StreamConfig
 SCHEMA_VERSION: Final[int] = 1
 SQL_CHUNK_SIZE: Final[int] = 500
 
-_REQUIRED_SCHEMA_TABLES: Final[frozenset[str]] = frozenset(
+_REQUIRED_SCHEMA: Final[frozenset[tuple[str, str]]] = frozenset(
     {
-        "meta_state",
-        "streams",
-        "packages",
-        "upstream_evidence",
-        "observations",
-        "package_capabilities",
-        "dirty_capabilities",
-        "package_projection",
-        "package_builds",
-        "package_fts",
-    }
-)
-_REQUIRED_SCHEMA_INDEXES: Final[frozenset[str]] = frozenset(
-    {
-        "idx_capabilities_providers",
-        "idx_capabilities_consumers",
-        "idx_capabilities_pkg",
+        ("table", "meta_state"),
+        ("table", "streams"),
+        ("table", "packages"),
+        ("table", "upstream_evidence"),
+        ("table", "observation_checks"),
+        ("table", "observation_facts"),
+        ("view", "observations"),
+        ("table", "package_capabilities"),
+        ("table", "dirty_capabilities"),
+        ("table", "package_projection"),
+        ("table", "package_builds"),
+        ("table", "package_fts"),
+        ("index", "idx_capabilities_providers"),
+        ("index", "idx_capabilities_consumers"),
+        ("index", "idx_capabilities_pkg"),
     }
 )
 
@@ -109,8 +107,9 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     )
     """,
     "CREATE INDEX idx_upstream_evidence_due ON upstream_evidence (domain, next_due_at)",
+    # Heartbeats advance deadlines without dirtying pages holding immutable fact payloads.
     """
-    CREATE TABLE observations (
+    CREATE TABLE observation_checks (
         pkg_id              INTEGER NOT NULL REFERENCES packages(pkg_id) ON DELETE CASCADE,
         domain              TEXT NOT NULL,
         fact_state          TEXT NOT NULL,
@@ -129,11 +128,24 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         failure_count       INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
         next_due_at         INTEGER NOT NULL,
         last_error          TEXT,
-        fact_json           TEXT,
         PRIMARY KEY (pkg_id, domain)
     )
     """,
-    "CREATE INDEX idx_observations_due ON observations (domain, next_due_at)",
+    "CREATE INDEX idx_observations_due ON observation_checks (domain, next_due_at)",
+    """
+    CREATE TABLE observation_facts (
+        pkg_id       INTEGER NOT NULL,
+        domain       TEXT NOT NULL,
+        fact_json    TEXT NOT NULL,
+        PRIMARY KEY (pkg_id, domain),
+        FOREIGN KEY (pkg_id, domain) REFERENCES observation_checks(pkg_id, domain) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE VIEW observations AS
+    SELECT c.*, f.fact_json FROM observation_checks AS c
+    LEFT JOIN observation_facts AS f USING (pkg_id, domain)
+    """,
     """
     CREATE TABLE package_capabilities (
         stream_id           TEXT NOT NULL REFERENCES streams(stream_id) ON DELETE CASCADE,
@@ -349,24 +361,22 @@ def _inspect_database_state(conn: sqlite3.Connection, db_path: Path) -> bool:
     meta = read_meta_state(conn)
     if meta.schema_version != SCHEMA_VERSION:
         raise StorageError(f"{db_path}: missing or mismatched meta_state singleton row")
-    present = {
-        str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-    }
-    missing = _REQUIRED_SCHEMA_TABLES - present
-    if missing:
+    present = {(row[0], row[1]) for row in conn.execute("SELECT type, name FROM sqlite_master")}
+    if missing := _REQUIRED_SCHEMA - present:
+        kind, name = min(missing)
         raise StorageError(
             f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
-            f"(missing table {sorted(missing)[0]!r}); recreate database"
+            f"(missing {kind} {name!r}); recreate database"
         )
     _verify_required_columns(conn, db_path)
-    _verify_required_indexes(conn, db_path)
     return True
 
 
 def _verify_required_columns(conn: sqlite3.Connection, db_path: Path) -> None:
     for table, column in (
         ("package_projection", "has_active_observation"),
-        ("observations", "attempt_fingerprint"),
+        ("observation_checks", "attempt_fingerprint"),
+        ("observation_facts", "fact_json"),
     ):
         present = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})")}
         if column not in present:
@@ -374,18 +384,6 @@ def _verify_required_columns(conn: sqlite3.Connection, db_path: Path) -> None:
                 f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
                 f"(missing column '{table}.{column}'); recreate database"
             )
-
-
-def _verify_required_indexes(conn: sqlite3.Connection, db_path: Path) -> None:
-    present_idx = {
-        str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
-    }
-    missing_idx = _REQUIRED_SCHEMA_INDEXES - present_idx
-    if missing_idx:
-        raise StorageError(
-            f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
-            f"(missing index {sorted(missing_idx)[0]!r}); recreate database"
-        )
 
 
 def _verify_initialized_schema(conn: sqlite3.Connection, db_path: Path) -> None:
@@ -422,6 +420,19 @@ def _stat_or_none(path: Path, *, follow_symlinks: bool = True) -> os.stat_result
         return None
 
 
+def _optimize_on_open(conn: sqlite3.Connection) -> None:
+    # Include tables this connection has not queried, with SQLite's temporary ANALYZE limit.
+    timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    conn.execute("PRAGMA busy_timeout = 0")
+    try:
+        conn.execute("PRAGMA optimize = 0x10012")
+    except sqlite3.OperationalError as err:
+        if (err.sqlite_errorcode & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
+    finally:
+        conn.execute(f"PRAGMA busy_timeout = {timeout}")
+
+
 def open_writer(db_path: Path, *, now: int | None = None) -> sqlite3.Connection:
     """Open or initialize the single-writer WAL SQLite connection."""
     clean_path = _validate_db_path(db_path)
@@ -436,6 +447,8 @@ def open_writer(db_path: Path, *, now: int | None = None) -> sqlite3.Connection:
         raise StorageError(f"{clean_path}: cannot open writer database: {err}") from err
 
     try:
+        # Clock-only projection writes require SQLite JSON; never change plans mid-batch.
+        conn.execute("SELECT json_extract(json_set('{}', '$.a', 1), '$.a')")
         # Verify ownership and schema compatibility before WAL mode mutates page 1 on disk.
         initialized = _inspect_database_state(conn, clean_path)
         mode_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
@@ -445,7 +458,9 @@ def open_writer(db_path: Path, *, now: int | None = None) -> sqlite3.Connection:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA wal_autocheckpoint = 1000")
         conn.execute("PRAGMA temp_store = MEMORY")
-        if not initialized:
+        if initialized:
+            _optimize_on_open(conn)
+        else:
             _bootstrap_schema(conn, clean_path, ts)
     except BaseException as err:
         conn.close()

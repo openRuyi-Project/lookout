@@ -16,7 +16,22 @@ from dataclasses import dataclass, replace
 import pytest
 
 from lookout.config.streams import BuildTarget
-from lookout.domains.obs_build import (
+from lookout.domains.obs_build.collector import ObsTransportError, UrllibObsClient
+from lookout.domains.obs_build.collector._assembly import resolve_obs_success_version
+from lookout.domains.obs_build.collector._client import OBS_USER_AGENT
+from lookout.domains.obs_build.collector._xml import (
+    MAX_OBS_XML_DEPTH,
+    ObsParseError,
+    parse_obs_binary_success_version,
+    parse_obs_build_results,
+    parse_obs_inventory,
+    parse_obs_last_successes,
+    parse_obs_source_index,
+    parse_obs_xml,
+    select_obs_success_binary,
+    validate_obs_project_targets,
+)
+from lookout.domains.obs_build.models import (
     ObsBinaryProvenance,
     ObsBuildFact,
     ObsBuildIdentity,
@@ -31,22 +46,6 @@ from lookout.domains.obs_build import (
     format_obs_log_url,
     obs_status_label,
     order_obs_statuses,
-)
-from lookout.domains.obs_build.collector import (
-    MAX_OBS_XML_DEPTH,
-    OBS_USER_AGENT,
-    ObsParseError,
-    ObsTransportError,
-    UrllibObsClient,
-    parse_obs_binary_success_version,
-    parse_obs_build_results,
-    parse_obs_inventory,
-    parse_obs_last_successes,
-    parse_obs_source_index,
-    parse_obs_xml,
-    resolve_obs_success_version,
-    select_obs_success_binary,
-    validate_obs_project_targets,
 )
 from tests.domains.obs_build.conftest import make_fileinfo_xml, make_jobhist_xml
 
@@ -167,11 +166,8 @@ def test_obs_build_fact_codec_round_trip_invariants_and_immutability() -> None:
         )
         is None
     )
-    # Legacy or unattributed facts lacking obs_api_url never certify service provenance.
-    unattributed = replace(fact, obs_api_url=None)
-    assert not unattributed.same_service(
-        obs_api_url="https://obs.openruyi.cn", obs_project="openruyi"
-    )
+    with pytest.raises(ValueError, match="obs_api_url"):
+        replace(fact, obs_api_url=" / ")
     assert fact.fact_state == "failed"
     assert fact.targets["rva23"].log_url is not None
     assert "foo3%3Atools" in fact.targets["rva23"].log_url
@@ -190,6 +186,7 @@ def test_obs_build_fact_codec_round_trip_invariants_and_immutability() -> None:
     with pytest.raises(ValueError, match="conflicts with target_id"):
         ObsBuildFact(
             name="foo3",
+            obs_api_url="https://obs.openruyi.cn",
             obs_project="openruyi",
             in_obs_inventory=True,
             targets={"wrong_key": t_rv},
@@ -205,6 +202,29 @@ def test_obs_build_fact_codec_round_trip_invariants_and_immutability() -> None:
         )
     with pytest.raises(ValueError, match="usable RPM version"):
         ObsLastSuccess(completed_at=100, version="0.7+MACRO")
+
+
+def test_obs_fact_requires_service_identity_and_strict_json_types() -> None:
+    legacy = (
+        '{"name":"demo","obs_project":"p","in_obs_inventory":true,'
+        '"source_index_confirmed":true,"targets":{"rv":{"label":"RV","repository":"r",'
+        '"architecture":"riscv64","history_confirmed":true,"flavors":[{"package":"demo",'
+        '"raw_status":"succeeded","history_unresolved":false,"last_success":{"completed_at":1}}]}}}'
+    )
+    with pytest.raises(ValueError, match="ObsBuildFact.obs_api_url"):
+        decode_obs_build_fact(legacy)
+    with pytest.raises(ValueError, match="ObsBuildFact.obs_api_url"):
+        decode_obs_build_fact('{"obs_api_url":null,' + legacy[1:])
+    current = '{"obs_api_url":"https://obs.example/",' + legacy[1:]
+    assert decode_obs_build_fact(current).targets["rv"].last_success == ObsLastSuccess(
+        completed_at=1
+    )
+    with pytest.raises(ValueError, match="ObsLastSuccess.completed_at"):
+        decode_obs_build_fact(current.replace('"completed_at":1', '"completed_at":true'))
+    with pytest.raises(ValueError, match="ObsFlavorBuild.history_unresolved"):
+        decode_obs_build_fact(
+            current.replace('"history_unresolved":false', '"history_unresolved":0')
+        )
 
 
 @pytest.mark.parametrize(

@@ -7,8 +7,8 @@
 """Shared in-memory OBS transport fake and SQLite harness for obs_build contract tests."""
 
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from urllib.parse import unquote
@@ -18,13 +18,13 @@ import pytest
 from lookout.config import ResolvedCatalog
 from lookout.config.catalog import assemble_resolved_catalog
 from lookout.config.streams import BuildTarget
-from lookout.domains.obs_build import OBS_DOMAIN_ID, ObsBuildFact, decode_obs_build_fact
 from lookout.domains.obs_build.collector import (
     ObsCollectionSummary,
     ObsScheduleConfig,
     ObsTransportError,
     collect_stream_obs,
 )
+from lookout.domains.obs_build.models import OBS_DOMAIN_ID, ObsBuildFact, decode_obs_build_fact
 from lookout.kernel import (
     CapabilitySpec,
     FilterQuery,
@@ -82,55 +82,23 @@ def make_fileinfo_xml(
     ).encode()
 
 
-def _new_inventory() -> dict[str, tuple[str, ...]]:
-    return {}
-
-
-def _new_source_index() -> dict[str, tuple[str, str]]:
-    return {}
-
-
-def _new_statuses() -> dict[str, dict[str, tuple[str, str | None]]]:
-    return {}
-
-
-def _new_bytes_map() -> dict[str, bytes]:
-    return {}
-
-
-def _new_binaries() -> dict[tuple[str, str], tuple[str, ...]]:
-    return {}
-
-
-def _new_fileinfos() -> dict[tuple[str, str, str], bytes]:
-    return {}
-
-
-def _new_str_set() -> set[str]:
-    return set()
-
-
-def _new_str_list() -> list[str]:
-    return []
-
-
-@dataclass
 class FakeObsServer:
-    """Deterministic in-memory OBS endpoint fake implementing ObsTransport."""
+    """Deterministic OBS responses and a request log for one test."""
 
-    project: str
-    targets: dict[str, BuildTarget]
-    inventory: dict[str, tuple[str, ...]] = field(default_factory=_new_inventory)
-    source_index: dict[str, tuple[str, str]] = field(default_factory=_new_source_index)
-    statuses: dict[str, dict[str, tuple[str, str | None]]] = field(default_factory=_new_statuses)
-    histories: dict[str, bytes] = field(default_factory=_new_bytes_map)
-    binaries: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=_new_binaries)
-    fileinfos: dict[tuple[str, str, str], bytes] = field(default_factory=_new_fileinfos)
-    fail_substrings: set[str] = field(default_factory=_new_str_set)
-    omit_result_targets: set[str] = field(default_factory=_new_str_set)
-    raw_overrides: dict[str, bytes] = field(default_factory=_new_bytes_map)
-    on_get: object = None
-    requests: list[str] = field(default_factory=_new_str_list)
+    def __init__(self, project: str, targets: dict[str, BuildTarget]) -> None:
+        self.project = project
+        self.targets = targets
+        self.inventory: dict[str, tuple[str, ...]] = {}
+        self.source_index: dict[str, tuple[str, str]] = {}
+        self.statuses: dict[str, dict[str, tuple[str, str | None]]] = {}
+        self.histories: dict[str, bytes] = {}
+        self.binaries: dict[tuple[str, str], tuple[str, ...]] = {}
+        self.fileinfos: dict[tuple[str, str, str], bytes] = {}
+        self.fail_substrings: set[str] = set()
+        self.omit_result_targets: set[str] = set()
+        self.raw_overrides: dict[str, bytes] = {}
+        self.on_get: Callable[[str], None] | None = None
+        self.requests: list[str] = []
 
     def seed_package(
         self,
@@ -162,7 +130,7 @@ class FakeObsServer:
 
     def get_bytes(self, path: str) -> bytes:
         self.requests.append(path)
-        if callable(self.on_get):
+        if self.on_get is not None:
             self.on_get(path)
         for token in self.fail_substrings:
             if token in path:
@@ -255,6 +223,15 @@ class ObsTestEnv:
     catalog: ResolvedCatalog
     obs: FakeObsServer
     schedule: ObsScheduleConfig = DEFAULT_OBS_SCHEDULE
+
+    def seed_successful_hub(self) -> None:
+        """One package whose source matches the last success on every target."""
+        self.seed_spec_packages([("hub", "c1", "1.0")])
+        self.obs.seed_package("hub", srcmd5="abc")
+        history = make_jobhist_xml(
+            [dict(package="hub", versrel="1.0-1", srcmd5="abc", code="succeeded", endtime="95")]
+        )
+        self.obs.histories.update(dict.fromkeys(self.obs.targets, history))
 
     def seed_spec_packages(
         self,

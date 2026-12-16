@@ -9,9 +9,11 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
+from unittest.mock import patch
 
 import pytest
 
@@ -79,6 +81,36 @@ def test_writer_bootstraps_wal_schema_idempotently_and_reader_enforces_query_onl
         assert read_meta_state(reopened).updated_at == 1_700_000_000
     finally:
         reopened.close()
+
+
+def test_writer_requires_sqlite_json_before_initializing_the_database(tmp_path: Path) -> None:
+    path = tmp_path / "no-json.sqlite3"
+    raw = sqlite3.connect(path, autocommit=True)
+    raw.create_function("json_set", -1, None)
+    with (
+        patch("lookout.kernel.db._connect_uri", return_value=raw),
+        pytest.raises(StorageError, match="writer initialization failed"),
+    ):
+        open_writer(path)
+    assert path.read_bytes() == b""
+
+
+def test_planner_maintenance_does_not_publish_or_require_an_idle_writer(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog
+) -> None:
+    path = tmp_path / "stats.sqlite3"
+    with closing(open_writer(path)) as writer:
+        sync_catalog_streams(writer, shipped_catalog)
+        published = read_meta_state(writer)
+        with write_tx(writer), closing(open_writer(path)) as other:
+            assert read_meta_state(other) == published
+            assert other.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        published = read_meta_state(writer)
+
+    with closing(open_writer(path)) as reopened:
+        assert read_meta_state(reopened) == published
+        assert not reopened.in_transaction
+        assert reopened.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
 
 
 def _assert_rejected_db_untouched(db_path: Path, expected_bytes: bytes) -> None:
@@ -155,77 +187,47 @@ def test_schema_guards_reject_corrupt_unversioned_or_future_databases_without_si
     _assert_rejected_db_untouched(corrupt_meta_db, corrupt_bytes)
     assert list(backup_dir.iterdir()) == []
 
-    # Pre-release v1 database with old dirty_projections table is rejected at open time
-    # without mutating journal_mode or file bytes.
-    prerelease_db = tmp_path / "prerelease_v1.sqlite3"
-    seed_pre = open_writer(prerelease_db, now=50)
-    seed_pre.close()
-    raw_pre = sqlite3.connect(prerelease_db, autocommit=True)
-    raw_pre.execute("PRAGMA journal_mode = DELETE")
-    raw_pre.execute("DROP TABLE dirty_capabilities")
-    raw_pre.execute("CREATE TABLE dirty_projections (pkg_id INTEGER PRIMARY KEY)")
-    raw_pre.close()
-    pre_bytes = prerelease_db.read_bytes()
-    for fn in (
-        lambda: open_writer(prerelease_db),
-        lambda: open_reader(prerelease_db),
-        lambda: backup_database(prerelease_db, backup_dir / "pre.sqlite3"),
-    ):
-        with pytest.raises(StorageError, match="missing table 'dirty_capabilities'"):
-            fn()
-    _assert_rejected_db_untouched(prerelease_db, pre_bytes)
-    assert list(backup_dir.iterdir()) == []
 
-    # Pre-release v1 database missing package_projection.has_active_observation is likewise
-    # rejected at open time without mutating journal_mode or file bytes.
-    old_proj_db = tmp_path / "old_proj_v1.sqlite3"
-    seed_proj = open_writer(old_proj_db, now=50)
-    seed_proj.close()
-    raw_proj = sqlite3.connect(old_proj_db, autocommit=True)
-    raw_proj.execute("PRAGMA journal_mode = DELETE")
-    raw_proj.execute("DROP TABLE package_projection")
-    raw_proj.execute(
-        """
-        CREATE TABLE package_projection (
-            pkg_id INTEGER PRIMARY KEY,
-            stream_id TEXT NOT NULL,
-            name TEXT NOT NULL
-        )
-        """
-    )
-    raw_proj.close()
-    old_proj_bytes = old_proj_db.read_bytes()
+@pytest.mark.parametrize(
+    ("ddl", "missing"),
+    [
+        (
+            "DROP TABLE dirty_capabilities; CREATE TABLE dirty_projections(pkg_id INTEGER)",
+            "table 'dirty_capabilities'",
+        ),
+        (
+            "DROP TABLE package_projection; CREATE TABLE package_projection(pkg_id INTEGER)",
+            r"column 'package_projection\.has_active_observation'",
+        ),
+        ("DROP INDEX idx_capabilities_consumers", "index 'idx_capabilities_consumers'"),
+        (
+            "DROP VIEW observations; DROP TABLE observation_facts; "
+            "ALTER TABLE observation_checks RENAME TO observations; "
+            "ALTER TABLE observations ADD COLUMN fact_json TEXT",
+            "table 'observation_checks'",
+        ),
+        ("DROP VIEW observations", "view 'observations'"),
+    ],
+)
+def test_incompatible_prerelease_layout_is_rejected_before_any_write(
+    tmp_path: Path, ddl: str, missing: str
+) -> None:
+    db = tmp_path / "prerelease.sqlite3"
+    backup = tmp_path / "backup.sqlite3"
+    open_writer(db, now=50).close()
+    with closing(sqlite3.connect(db, autocommit=True)) as raw:
+        raw.execute("PRAGMA journal_mode = DELETE")
+        raw.executescript(ddl)
+    pristine = db.read_bytes()
     for fn in (
-        lambda: open_writer(old_proj_db),
-        lambda: open_reader(old_proj_db),
-        lambda: backup_database(old_proj_db, backup_dir / "old_proj.sqlite3"),
+        lambda: open_writer(db),
+        lambda: open_reader(db),
+        lambda: backup_database(db, backup),
     ):
-        with pytest.raises(
-            StorageError,
-            match=r"missing column 'package_projection\.has_active_observation'",
-        ):
+        with pytest.raises(StorageError, match=f"missing {missing}"):
             fn()
-    _assert_rejected_db_untouched(old_proj_db, old_proj_bytes)
-    assert list(backup_dir.iterdir()) == []
-
-    # Pre-release v1 database lacking split capability partial indexes fails closed at open time.
-    old_idx_db = tmp_path / "old_idx_v1.sqlite3"
-    seed_idx = open_writer(old_idx_db, now=50)
-    seed_idx.close()
-    raw_idx = sqlite3.connect(old_idx_db, autocommit=True)
-    raw_idx.execute("PRAGMA journal_mode = DELETE")
-    raw_idx.execute("DROP INDEX idx_capabilities_consumers")
-    raw_idx.close()
-    old_idx_bytes = old_idx_db.read_bytes()
-    for fn in (
-        lambda: open_writer(old_idx_db),
-        lambda: open_reader(old_idx_db),
-        lambda: backup_database(old_idx_db, backup_dir / "old_idx.sqlite3"),
-    ):
-        with pytest.raises(StorageError, match="missing index 'idx_capabilities_consumers'"):
-            fn()
-    _assert_rejected_db_untouched(old_idx_db, old_idx_bytes)
-    assert list(backup_dir.iterdir()) == []
+    _assert_rejected_db_untouched(db, pristine)
+    assert not backup.exists()
 
 
 def test_write_tx_advances_revision_atomically_and_read_tx_holds_wal_snapshot(
@@ -335,12 +337,13 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
             )
             writer.execute(
                 """
-                INSERT INTO observations (
+                INSERT INTO observation_checks (
                     pkg_id, domain, fact_state, check_state, input_fingerprint,
-                    attempt_fingerprint, stale_after_sec, last_attempt_at, next_due_at, fact_json
-                ) VALUES (10, 'security', 'clean', 'ok', 'fp1', 'fp1', 3600, 220, 3820, '{}')
+                    attempt_fingerprint, stale_after_sec, last_attempt_at, next_due_at, observed_at
+                ) VALUES (10, 'security', 'clean', 'ok', 'fp1', 'fp1', 3600, 220, 3820, 220)
                 """
             )
+            writer.execute("INSERT INTO observation_facts VALUES (10, 'security', '{}')")
             writer.execute(
                 "INSERT INTO package_builds (pkg_id, stream_id, target_id, build_state) "
                 "VALUES (10, '2027', 'rva23', 'succeeded')"
@@ -427,7 +430,7 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
         # Explicit prune_missing=True cascades deletion across relational tables and package_fts,
         # and reconciles derived meta_state(dirty_count, next_stale_at) with surviving creek rows.
         sync_catalog_streams(writer, rebranched_catalog, now=240, prune_missing=True)
-        for table in ("observations", "package_builds", "package_fts"):
+        for table in ("observation_checks", "observation_facts", "package_builds", "package_fts"):
             remaining = writer.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             assert remaining == 0, f"expected {table} to be empty after cascade"
         for table in ("packages", "package_projection"):

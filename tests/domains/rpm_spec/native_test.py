@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 
 from lookout.config import ResolvedCatalog
-from lookout.domains.rpm_spec import decode_spec_fact
 from lookout.domains.rpm_spec.collector import collect_stream_specs
+from lookout.domains.rpm_spec.models import decode_spec_fact
 from lookout.kernel import EMPTY_FILTERS, open_writer, query_packages, sync_catalog_streams
 from lookout.kernel.sandbox import SandboxConfig, SandboxPool
 from tests.domains.rpm_spec.conftest import (

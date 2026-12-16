@@ -12,17 +12,18 @@ from types import MappingProxyType
 import pytest
 
 from lookout.config import PackagePolicy
-from lookout.domains.rpm_spec import decode_spec_fact
-from lookout.domains.rpm_spec.collector import (
-    SpecCollectError,
+from lookout.domains.rpm_spec.collector import SpecCollectError, collect_stream_specs
+from lookout.domains.rpm_spec.collector._git import (
     batch_read_blobs,
-    collect_stream_specs,
     fetch_stream_repo,
+    resolve_branch_commit,
 )
+from lookout.domains.rpm_spec.models import decode_spec_fact
 from lookout.kernel import (
     FilterQuery,
     ObservationWrite,
     PackageSourceWrite,
+    SpecInventory,
     StorageError,
     commit_package_batch,
     open_writer,
@@ -30,8 +31,67 @@ from lookout.kernel import (
     read_meta_state,
     sync_catalog_streams,
 )
-from lookout.kernel.sandbox import MAX_SPEC_BYTES
-from tests.domains.rpm_spec.conftest import SpecTestEnv
+from lookout.kernel.sandbox import MAX_SPEC_BYTES, SpecEvalRequest, SpecEvalResult
+from tests.domains.rpm_spec.conftest import SpecTestEnv, fixture_spec_bytes, run_git
+
+
+def test_fetch_and_inventory_share_one_literal_branch(spec_env: SpecTestEnv) -> None:
+    old = spec_env.commit("Empty inventory")
+    spec_env.write_spec("pkg", {"default": {"name": "pkg", "version": "1", "release": "1"}})
+    current = spec_env.commit("Add pkg")
+    spec_env.collect(now=100, use_bare=True, fetch_remote=True)
+    run_git(spec_env.bare_repo, "update-ref", "refs/remotes/origin/main", old)
+
+    run = spec_env.collect(now=110, use_bare=True, fetch_remote=True)
+    assert run.head_commit == current
+    assert run.pruned_packages == 0
+    assert spec_env.pkg_row("pkg")["spec_commit"] == current
+    with pytest.raises(SpecCollectError, match="cannot resolve branch"):
+        resolve_branch_commit(spec_env.origin, "main~1")
+    with pytest.raises(SpecCollectError, match="cannot resolve branch"):
+        resolve_branch_commit(spec_env.origin / "SPECS", "main")
+    run_git(spec_env.bare_repo, "update-ref", "-d", "refs/heads/main")
+    with pytest.raises(SpecCollectError, match="cannot resolve branch"):
+        spec_env.collect(now=120, use_bare=True)
+
+
+def test_fetch_rejects_unmanaged_directories_and_wildcards(spec_env: SpecTestEnv) -> None:
+    stream = spec_env.catalog.streams["creek"]
+    for path in (spec_env.origin, spec_env.tmp_path):
+        with pytest.raises(SpecCollectError, match="bare Git repository"):
+            fetch_stream_repo(path, stream)
+        assert not (path / "HEAD").exists()
+    with pytest.raises(SpecCollectError, match="cannot validate Git branch"):
+        fetch_stream_repo(spec_env.bare_repo, replace(stream, git_branch="*"))
+    assert not spec_env.bare_repo.exists()
+
+    head = spec_env.commit("Seed nested branch")
+    spec_env.git("branch", "feat/release")
+    fetch_stream_repo(spec_env.bare_repo, replace(stream, git_branch="feat/release"))
+    assert resolve_branch_commit(spec_env.bare_repo, "feat/release") == head
+
+
+def test_ambiguous_spec_degrades_only_its_package_until_named(spec_env: SpecTestEnv) -> None:
+    old = fixture_spec_bytes({"default": {"name": "pkg", "version": "1", "release": "1"}})
+    spec_env.write_files({"SPECS/pkg/b.spec": old})
+    previous = spec_env.commit("Single noncanonical entry")
+    spec_env.collect(now=100)
+    new = fixture_spec_bytes({"default": {"name": "pkg", "version": "2", "release": "1"}})
+    spec_env.write_files({"SPECS/pkg/a.spec": new})
+    spec_env.write_spec("other", {"default": {"name": "other", "version": "3", "release": "1"}})
+    spec_env.commit("Add competing entry and another package")
+
+    run = spec_env.collect(now=110)
+    assert run.authoritative_packages == 2
+    assert run.failed_packages == 1
+    assert "ambiguous SPEC" in spec_env.obs_row("pkg")["last_error"]
+    assert spec_env.pkg_row("pkg")["spec_commit"] == previous
+    assert spec_env.pkg_row("other")["packaged_version"] == "3"
+
+    spec_env.write_files({"SPECS/pkg/pkg.spec": new})
+    spec_env.commit("Identify the primary entry")
+    assert spec_env.collect(now=120).failed_packages == 0
+    assert spec_env.pkg_row("pkg")["packaged_version"] == "2"
 
 
 def test_partial_target_isolation_security_admissions_and_atomic_head_rollback(
@@ -55,6 +115,7 @@ def test_partial_target_isolation_security_admissions_and_atomic_head_rollback(
     sym_dir = spec_env.origin / "SPECS" / "sympkg"
     sym_dir.mkdir(parents=True, exist_ok=True)
     (sym_dir / "sympkg.spec").symlink_to("../archpkg/archpkg.spec")
+    (sym_dir / "other.spec").write_bytes(fixture_spec_bytes({"default": {"name": "sympkg"}}))
     c1 = spec_env.commit("Seed partial, oversized, and symlink SPEC entries")
 
     # Oversized blob is rejected at --batch-check without loading >1 MiB content.
@@ -87,20 +148,20 @@ def test_partial_target_isolation_security_admissions_and_atomic_head_rollback(
     assert "secret-org" not in str(exc_info.value)
     assert "127.0.0.1" not in str(exc_info.value)
 
-    # Colliding or unknown stream_git_heads fail closed and roll back earlier stream updates.
+    # A complete snapshot cannot change a second stream or publish into an unknown one.
     rev_before = read_meta_state(spec_env.writer).revision
-    with pytest.raises(
-        StorageError, match="duplicate stream_id after normalization in stream_git_heads"
-    ):
+    inventory = SpecInventory("creek", spec_env.catalog, c1, "next", frozenset())
+    with pytest.raises(StorageError, match="cross-stream"):
         commit_package_batch(
             spec_env.writer,
-            stream_git_heads={"creek": c1, " creek": c1},
+            publication=inventory,
+            sources=(PackageSourceWrite("2027", "archpkg"),),
             now=120,
         )
-    with pytest.raises(StorageError, match="unknown stream_id 'missing'"):
+    with pytest.raises(StorageError, match="missing"):
         commit_package_batch(
             spec_env.writer,
-            stream_git_heads={"creek": "0" * 40, "missing": c1},
+            publication=replace(inventory, stream_id="missing"),
             now=121,
         )
     assert read_meta_state(spec_env.writer).revision == rev_before
@@ -608,3 +669,74 @@ def test_revocation_cannot_create_unknown_package(spec_env: SpecTestEnv) -> None
     assert read_meta_state(spec_env.writer).revision == rev_before
     assert spec_env.writer.execute("SELECT COUNT(*) FROM packages").fetchone()[0] == 0
     assert spec_env.writer.execute("SELECT COUNT(*) FROM package_projection").fetchone()[0] == 0
+
+
+def test_old_branch_cannot_prune_the_active_inventory(spec_env: SpecTestEnv) -> None:
+    old = spec_env.catalog
+    spec_env.commit("Empty main")
+    spec_env.git("checkout", "-q", "-b", "release")
+    spec_env.write_spec("newpkg", {"default": {"name": "newpkg", "version": "1", "release": "1"}})
+    release = spec_env.commit("Add release-only package")
+    spec_env.configure(streams={"creek": replace(old.streams["creek"], git_branch="release")})
+    spec_env.collect(now=110)
+
+    before = read_meta_state(spec_env.writer)
+    with pytest.raises(SpecCollectError, match="not synced"):
+        collect_stream_specs(spec_env.writer, old, "creek", spec_env.origin, spec_env.pool, now=120)
+    assert read_meta_state(spec_env.writer) == before
+    assert spec_env.pkg_row("newpkg")["spec_commit"] == release
+
+
+@pytest.mark.parametrize("invalidate", ["catalog", "head"])
+def test_stale_inventory_rejected_as_a_unit(
+    spec_env: SpecTestEnv, monkeypatch: pytest.MonkeyPatch, invalidate: str
+) -> None:
+    spec_env.write_spec("keep", {"default": {"name": "keep", "version": "1", "release": "1"}})
+    prior = spec_env.commit("Original inventory")
+    spec_env.collect(now=100)
+    spec_env.git("rm", "-rq", "SPECS/keep")
+    spec_env.write_spec("newpkg", {"default": {"name": "newpkg", "version": "1", "release": "1"}})
+    spec_env.commit("Replace the inventory")
+    revision = read_meta_state(spec_env.writer).revision
+    evaluate = spec_env.pool.evaluate
+
+    def overtake(request: SpecEvalRequest) -> SpecEvalResult:
+        if invalidate == "catalog":
+            # A disabled stream keeps its rows and HEAD, not its authority to prune.
+            spec_env.configure(streams={"2027": spec_env.catalog.streams["2027"]}, now=111)
+        else:
+            commit_package_batch(
+                spec_env.writer,
+                publication=SpecInventory(
+                    "creek", spec_env.catalog, prior, "f" * 40, frozenset({"keep"})
+                ),
+                now=111,
+            )
+        return evaluate(request)
+
+    monkeypatch.setattr(spec_env.pool, "evaluate", overtake)
+    with pytest.raises(SpecCollectError, match="changed"):
+        spec_env.collect(now=110)
+    assert read_meta_state(spec_env.writer).revision == revision + 1
+    row = spec_env.writer.execute(
+        "SELECT git_head_commit FROM streams WHERE stream_id = 'creek'"
+    ).fetchone()
+    assert row[0] == (prior if invalidate == "catalog" else "f" * 40)
+    assert [item.name for item in query_packages(spec_env.writer, stream_id="creek").items] == [
+        "keep"
+    ]
+
+
+def test_unrelated_git_tree_cannot_clear_a_stream(spec_env: SpecTestEnv) -> None:
+    spec_env.write_spec("pkg", {"default": {"name": "pkg", "version": "1", "release": "1"}})
+    prior = spec_env.commit("Seed inventory")
+    spec_env.collect(now=100)
+    before = read_meta_state(spec_env.writer)
+    spec_env.git("rm", "-rq", "SPECS")
+    spec_env.write_files({"README": b"No distribution tree"})
+    spec_env.commit("Wrong branch contents")
+
+    with pytest.raises(SpecCollectError, match="empty SPEC inventory"):
+        spec_env.collect(now=110)
+    assert read_meta_state(spec_env.writer) == before
+    assert spec_env.pkg_row("pkg")["spec_commit"] == prior

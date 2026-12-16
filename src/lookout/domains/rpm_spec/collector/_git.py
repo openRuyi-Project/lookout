@@ -12,7 +12,7 @@ import re
 import subprocess
 import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
@@ -21,7 +21,6 @@ from typing import Final
 
 from lookout.config import StreamConfig
 from lookout.domains.rpm_spec.models import SpecChangelogEntry
-from lookout.kernel.db import require_token
 from lookout.kernel.sandbox import MAX_SPEC_BYTES
 
 REGULAR_GIT_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
@@ -33,7 +32,7 @@ _RS: Final[str] = "\x1e"
 _COMMIT_OID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _PKG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
 _SAFE_GIT_OPS: Final[frozenset[str]] = frozenset(
-    {"init", "fetch", "rev-parse", "merge-base", "ls-tree", "diff", "log", "cat-file"}
+    {"init", "fetch", "rev-parse", "show-ref", "check-ref-format", "merge-base", "ls-tree", "log"}
 )
 _TRANSIENT_FETCH_SUFFIXES: Final[tuple[str, ...]] = (
     " (dns)",
@@ -85,12 +84,14 @@ class PackageTree:
     invalid_spec_reason: str | None
 
 
-def _git_env() -> dict[str, str]:
+def _git_env(repo_dir: Path) -> dict[str, str]:
     return {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": "/nonexistent",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
+        # An empty subdirectory is not permission to publish the parent inventory.
+        "GIT_CEILING_DIRECTORIES": str(repo_dir.resolve().parent),
         "LANG": "C.UTF-8",
         "LC_ALL": "C.UTF-8",
     }
@@ -123,11 +124,10 @@ def _run_git_text(
 ) -> tuple[str | None, str | None]:
     """Run git and return (stdout, sanitized_error) without exposing URLs or raw stderr."""
     operation = _git_op_label(args)
-    base_cmd = [git_bin, "-c", "core.quotePath=false"]
-    cmd = [*base_cmd, *args] if args[:1] == ["init"] else [*base_cmd, "-C", str(repo_dir), *args]
+    cmd = [git_bin, "-c", "core.quotePath=false", "-C", str(repo_dir), *args]
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, env=_git_env(), timeout=timeout, check=False
+            cmd, capture_output=True, env=_git_env(repo_dir), timeout=timeout, check=False
         )
     except subprocess.TimeoutExpired:
         return None, f"git {operation} timeout"
@@ -141,23 +141,22 @@ def _run_git_text(
         return None, f"git {operation} returned invalid UTF-8"
 
 
-def _ensure_git_repo_initialized(repo_dir: Path, *, git_bin: str) -> bool:
-    if not (repo_dir / "HEAD").is_file() and not (repo_dir / ".git" / "HEAD").is_file():
+def _ensure_bare_cache(repo_dir: Path, *, git_bin: str) -> None:
+    try:
         repo_dir.mkdir(parents=True, exist_ok=True)
-        _, init_err = _run_git_text(
-            repo_dir,
-            ["init", "--bare", "--quiet", "--", str(repo_dir)],
-            git_bin=git_bin,
-            timeout=30.0,
-        )
-        if init_err is not None:
-            raise SpecCollectError(init_err)
-    bare_out, bare_err = _run_git_text(
-        repo_dir, ["rev-parse", "--is-bare-repository"], git_bin=git_bin, timeout=15.0
+        empty = not any(repo_dir.iterdir())
+    except OSError as err:
+        raise SpecCollectError("cannot open Git cache directory") from err
+    if empty:
+        _, err = _run_git_text(repo_dir, ["init", "--bare", "--quiet"], git_bin=git_bin)
+        if err is not None:
+            raise SpecCollectError(err)
+        return
+    bare, _ = _run_git_text(
+        repo_dir, ["--git-dir=.", "rev-parse", "--is-bare-repository"], git_bin=git_bin
     )
-    if bare_err is not None or bare_out is None:
-        raise SpecCollectError(bare_err or "git rev-parse failed")
-    return bare_out.strip() == "true"
+    if bare is None or bare.strip() != "true":
+        raise SpecCollectError("fetch requires an empty directory or a bare Git repository")
 
 
 def fetch_stream_repo(
@@ -169,11 +168,12 @@ def fetch_stream_repo(
     retries: int = 2,
 ) -> None:
     """Initialize a managed bare clone if missing and fetch the configured stream branch."""
-    is_bare = _ensure_git_repo_initialized(repo_dir, git_bin=git_bin)
-    dst_ref = (
-        f"refs/heads/{stream.git_branch}" if is_bare else f"refs/remotes/origin/{stream.git_branch}"
-    )
-    refspec = f"+refs/heads/{stream.git_branch}:{dst_ref}"
+    ref = f"refs/heads/{stream.git_branch}"
+    _, err = _run_git_text(Path("."), ["check-ref-format", ref], git_bin=git_bin)
+    if err is not None:
+        raise SpecCollectError(f"cannot validate Git branch {stream.git_branch!r}: {err}")
+    _ensure_bare_cache(repo_dir, git_bin=git_bin)
+    refspec = f"+{ref}:{ref}"
 
     deadline = time.monotonic() + timeout
     last_err = "git fetch timeout"
@@ -197,18 +197,16 @@ def fetch_stream_repo(
 
 
 def resolve_branch_commit(repo_dir: Path, branch: str, *, git_bin: str = "git") -> str:
-    """Resolve stream branch tip commit from remote-tracking or bare/local branch refs."""
-    clean_branch = require_token(branch, "git_branch")
-    for ref in (
-        f"refs/remotes/origin/{clean_branch}^{{commit}}",
-        f"refs/heads/{clean_branch}^{{commit}}",
-    ):
-        out, err = _run_git_text(
-            repo_dir, ["rev-parse", "--verify", "--quiet", ref], git_bin=git_bin, timeout=15.0
-        )
-        if err is None and out is not None and _COMMIT_OID_RE.fullmatch(out.strip()):
-            return out.strip()
-    raise SpecCollectError(f"cannot resolve branch {clean_branch!r} commit in local Git clone")
+    """Read exactly the branch that fetch updates, never a tracking ref or revision."""
+    out, _ = _run_git_text(
+        repo_dir,
+        ["show-ref", "--verify", "--hash", f"refs/heads/{branch}"],
+        git_bin=git_bin,
+        timeout=15.0,
+    )
+    if out is None or not _COMMIT_OID_RE.fullmatch(out.strip()):
+        raise SpecCollectError(f"cannot resolve branch {branch!r} in local Git clone")
+    return out.strip()
 
 
 def is_commit_ancestor(
@@ -232,22 +230,19 @@ def is_commit_ancestor(
     return err is None
 
 
-def _classify_package_dir(name: str, entries: list[TreeEntry]) -> PackageTree | None:
-    ordered = tuple(sorted(entries, key=lambda item: item.rel_path))
-    by_rel = MappingProxyType({item.rel_path: item for item in ordered})
-    top_specs = [
-        item for item in ordered if "/" not in item.rel_path and item.rel_path.endswith(".spec")
-    ]
-    if not top_specs:
-        return None
-    regular_specs = [
-        item for item in top_specs if item.mode in REGULAR_GIT_MODES and item.obj_type == "blob"
-    ]
-    if not regular_specs:
-        return PackageTree(name, ordered, by_rel, None, "SPEC entry is not a regular Git blob")
-    preferred = f"{name}.spec"
-    chosen = next((item for item in regular_specs if item.rel_path == preferred), regular_specs[0])
-    return PackageTree(name, ordered, by_rel, chosen, None)
+def _classify_package_dir(name: str, entries: tuple[TreeEntry, ...]) -> PackageTree | None:
+    by_rel = MappingProxyType({item.rel_path: item for item in entries})
+    chosen = by_rel.get(f"{name}.spec")
+    if chosen is None:
+        specs = [e for e in entries if "/" not in e.rel_path and e.rel_path.endswith(".spec")]
+        if not specs:
+            return None
+        if len(specs) != 1:
+            return PackageTree(name, entries, by_rel, None, f"ambiguous SPEC: expected {name}.spec")
+        chosen = specs[0]
+    if chosen.mode not in REGULAR_GIT_MODES or chosen.obj_type != "blob":
+        return PackageTree(name, entries, by_rel, None, "SPEC entry is not a regular Git blob")
+    return PackageTree(name, entries, by_rel, chosen, None)
 
 
 def scan_specs_tree(
@@ -280,8 +275,8 @@ def scan_specs_tree(
     packages: dict[str, PackageTree] = {}
     all_dirs: dict[str, tuple[TreeEntry, ...]] = {}
     for dir_name in sorted(grouped):
-        entries = grouped[dir_name]
-        all_dirs[dir_name] = tuple(sorted(entries, key=lambda item: item.rel_path))
+        entries = tuple(sorted(grouped[dir_name], key=lambda item: item.rel_path))
+        all_dirs[dir_name] = entries
         pkg_tree = _classify_package_dir(dir_name, entries)
         if pkg_tree is not None:
             packages[dir_name] = pkg_tree
@@ -293,7 +288,7 @@ def _run_cat_file(repo_dir: Path, mode: str, oids: Sequence[bytes], *, git_bin: 
         [git_bin, "-C", str(repo_dir), "cat-file", mode],
         input=b"\n".join(oids) + b"\n",
         capture_output=True,
-        env=_git_env(),
+        env=_git_env(repo_dir),
         timeout=60.0,
         check=True,
     )
@@ -339,6 +334,22 @@ def _read_blob_group(
     return blobs, oversized
 
 
+def iter_blob_groups(
+    repo_dir: Path,
+    oids: Iterable[str],
+    *,
+    size_limit: int = MAX_SPEC_BYTES,
+    git_bin: str = "git",
+) -> Iterator[tuple[dict[str, bytes], set[str]]]:
+    """Yield admitted Git blobs and oversized OIDs one cat-file group at a time."""
+    unique = dict.fromkeys(oid for oid in oids if oid)
+    for group in batched(unique, _BATCH_BLOB_GROUP_SIZE, strict=False):
+        try:
+            yield _read_blob_group(repo_dir, group, size_limit=size_limit, git_bin=git_bin)
+        except (OSError, ValueError, subprocess.SubprocessError) as err:
+            raise SpecCollectError("git cat-file blob read failed") from err
+
+
 def batch_read_blobs(
     repo_dir: Path,
     oids: Sequence[str],
@@ -346,19 +357,12 @@ def batch_read_blobs(
     size_limit: int = MAX_SPEC_BYTES,
     git_bin: str = "git",
 ) -> tuple[dict[str, bytes], set[str]]:
-    """Read immutable Git blobs in bounded 16-object batches after size admission."""
-    unique_oids = tuple(dict.fromkeys(oid for oid in oids if oid))
-    if not unique_oids:
-        return {}, set()
+    """Collect immutable Git blobs for inputs that require random access by OID."""
     all_blobs: dict[str, bytes] = {}
     all_oversized: set[str] = set()
-    for group in batched(unique_oids, _BATCH_BLOB_GROUP_SIZE, strict=False):
-        try:
-            blobs, oversized = _read_blob_group(
-                repo_dir, group, size_limit=size_limit, git_bin=git_bin
-            )
-        except (OSError, ValueError, subprocess.SubprocessError) as err:
-            raise SpecCollectError("git cat-file blob read failed") from err
+    for blobs, oversized in iter_blob_groups(
+        repo_dir, oids, size_limit=size_limit, git_bin=git_bin
+    ):
         all_blobs.update(blobs)
         all_oversized.update(oversized)
     return all_blobs, all_oversized

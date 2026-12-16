@@ -9,53 +9,42 @@
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import batched
 from urllib.parse import quote
 
 from lookout.config import ResolvedCatalog, StreamConfig
-from lookout.domains.obs_build.collector._assembly import (
-    OBS_COLLECTOR_VERSION,
+from lookout.domains.obs_build._evidence import (
     ProjectMetadataSnapshot,
+    StoredUpstreamCheckpoint,
+    compute_meta_fingerprint,
+    meta_subject_key,
+    read_checkpoints,
+)
+from lookout.domains.obs_build.collector._assembly import (
+    TargetHistory,
     assemble_obs_package_fact,
-    compute_package_status_fp_and_builds,
     compute_stream_status_env_digest,
     encode_fact_and_fingerprint,
     resolve_missing_header_versions,
-    resolve_obs_success_version,
+    status_fingerprint,
 )
 from lookout.domains.obs_build.collector._checkpoints import (
+    MetadataFailure,
     ObsScheduleConfig,
-    StoredUpstreamCheckpoint,
     backoff_sec,
-    compute_meta_fingerprint,
-    history_subject_key,
-    meta_subject_key,
     poll_target_histories,
     resolve_project_metadata,
 )
 from lookout.domains.obs_build.collector._client import (
-    OBS_USER_AGENT,
     ObsTransport,
     ObsTransportError,
     UrllibObsClient,
 )
 from lookout.domains.obs_build.collector._xml import (
-    MAX_OBS_DETAILS_CHARS,
-    MAX_OBS_XML_BYTES,
-    MAX_OBS_XML_DEPTH,
     ObsBuildResultList,
-    ObsJobHistoryOutcome,
     ObsParseError,
-    ObsRawStatus,
-    ObsSourceEntry,
-    parse_obs_binary_success_version,
     parse_obs_build_results,
-    parse_obs_inventory,
-    parse_obs_last_successes,
-    parse_obs_source_index,
-    parse_obs_xml,
-    select_obs_success_binary,
-    validate_obs_project_targets,
 )
 from lookout.domains.obs_build.models import (
     OBS_DOMAIN_ID,
@@ -64,10 +53,13 @@ from lookout.domains.obs_build.models import (
 )
 from lookout.kernel import (
     ObservationWrite,
+    ObsPoll,
     PackageBuildWrite,
     ProjectionCommitResult,
+    StalePublicationError,
     UpstreamEvidenceWrite,
     commit_package_batch,
+    read_synced_head,
     read_tx,
 )
 from lookout.kernel.db import SQL_CHUNK_SIZE, now_sec
@@ -99,7 +91,6 @@ class _StoredObsPkg:
     name: str
     spec_commit: str | None
     check_state: str | None
-    fact_state: str | None
     input_fingerprint: str | None
     attempt_fingerprint: str | None
     observed_at: int | None
@@ -107,68 +98,35 @@ class _StoredObsPkg:
     next_due_at: int | None
     builds: Mapping[str, str]
 
+    def not_due(self, ts: int) -> bool:
+        return self.next_due_at is not None and ts < self.next_due_at
 
-def _opt_row_str(row: sqlite3.Row, col: str) -> str | None:
-    val = row[col]
-    return None if val is None else str(val)
-
-
-def _opt_row_int(row: sqlite3.Row, col: str) -> int | None:
-    val = row[col]
-    return None if val is None else int(val)
-
-
-def _row_to_stored_obs_pkg(
-    row: sqlite3.Row,
-    builds_by_pkg: Mapping[int, Mapping[str, str]],
-) -> _StoredObsPkg:
-    pkg_id = int(row["pkg_id"])
-    return _StoredObsPkg(
-        pkg_id=pkg_id,
-        name=str(row["name"]),
-        spec_commit=_opt_row_str(row, "spec_commit"),
-        check_state=_opt_row_str(row, "check_state"),
-        fact_state=_opt_row_str(row, "fact_state"),
-        input_fingerprint=_opt_row_str(row, "input_fingerprint"),
-        attempt_fingerprint=_opt_row_str(row, "attempt_fingerprint"),
-        observed_at=_opt_row_int(row, "observed_at"),
-        failure_count=_opt_row_int(row, "failure_count") or 0,
-        next_due_at=_opt_row_int(row, "next_due_at"),
-        builds=builds_by_pkg.get(pkg_id, {}),
-    )
-
-
-def _verify_stream_synced(conn: sqlite3.Connection, stream: StreamConfig, *, phase: str) -> None:
-    row = conn.execute(
-        "SELECT stream_fingerprint FROM streams WHERE stream_id = ?",
-        (stream.stream_id,),
-    ).fetchone()
-    if row is None or str(row["stream_fingerprint"]) != stream.fingerprint:
-        raise ObsCollectError(f"OBS stream {stream.stream_id!r} {phase}")
+    def reusable_status_key(self, *, status_only: bool) -> str | None:
+        fp = self.input_fingerprint
+        # Full polls must still visit builds awaiting RPM header resolution.
+        if self.check_state != "ok" or fp is None or len(fp) != 32:
+            return None
+        return fp[1:16] if status_only or fp.startswith("0") else None
 
 
 def _read_stream_obs_state(
     conn: sqlite3.Connection,
     stream: StreamConfig,
+    catalog: ResolvedCatalog,
 ) -> tuple[list[_StoredObsPkg], dict[str, StoredUpstreamCheckpoint]]:
     """Read lightweight OBS scheduling state and checkpoints without loading fact_json."""
-    subject_keys = [
-        meta_subject_key(stream),
-        *(history_subject_key(stream, t) for t in stream.targets.values()),
-    ]
-    placeholders = ",".join("?" for _ in subject_keys)
-
     with read_tx(conn):
-        _verify_stream_synced(
-            conn, stream, phase="is not synced in SQLite; call sync_catalog_streams first"
-        )
+        try:
+            read_synced_head(conn, catalog, stream.stream_id)
+        except StalePublicationError as err:
+            raise ObsCollectError(str(err)) from err
         pkg_rows = conn.execute(
             """
             SELECT p.pkg_id, p.name, p.spec_commit,
-                   o.check_state, o.fact_state, o.input_fingerprint, o.attempt_fingerprint,
-                   o.observed_at, o.failure_count, o.next_due_at
+                   o.check_state, o.input_fingerprint, o.attempt_fingerprint,
+                   o.observed_at, coalesce(o.failure_count, 0) AS failure_count, o.next_due_at
             FROM packages AS p
-            LEFT JOIN observations AS o
+            LEFT JOIN observation_checks AS o
               ON o.pkg_id = p.pkg_id AND o.domain = 'obs_build'
             WHERE p.stream_id = ?
             ORDER BY p.pkg_id
@@ -185,69 +143,39 @@ def _read_stream_obs_state(
         ):
             builds_by_pkg[int(b_row["pkg_id"])][str(b_row["target_id"])] = str(b_row["build_state"])
 
-        checkpoints = {
-            str(u_row["subject_key"]): StoredUpstreamCheckpoint(
-                check_state=str(u_row["check_state"]),
-                input_fingerprint=str(u_row["input_fingerprint"]),
-                checked_at=_opt_row_int(u_row, "checked_at"),
-                failure_count=int(u_row["failure_count"]),
-                next_due_at=int(u_row["next_due_at"]),
-                last_error=_opt_row_str(u_row, "last_error"),
-                evidence_json=_opt_row_str(u_row, "evidence_json"),
-            )
-            for u_row in conn.execute(
-                f"SELECT subject_key, check_state, input_fingerprint, checked_at, "
-                f"failure_count, next_due_at, last_error, evidence_json "
-                f"FROM upstream_evidence WHERE domain = 'obs_build' "
-                f"AND subject_key IN ({placeholders})",
-                tuple(subject_keys),
-            )
-        }
+        checkpoints = read_checkpoints(conn, stream)
 
-    return [_row_to_stored_obs_pkg(r, builds_by_pkg) for r in pkg_rows], checkpoints
-
-
-def _make_revalidated_obs(
-    stream: StreamConfig,
-    pkg: _StoredObsPkg,
-    fp: str,
-    schedule: ObsScheduleConfig,
-    ts: int,
-) -> ObservationWrite:
-    return ObservationWrite.revalidated(
-        stream_id=stream.stream_id,
-        name=pkg.name,
-        domain=OBS_DOMAIN_ID,
-        input_fingerprint=fp,
-        stale_after_sec=schedule.stale_after_sec,
-        next_due_at=ts + schedule.status_interval_sec,
-        in_flight=True,
-        expected_spec_commit=pkg.spec_commit,
-    )
+    packages = [
+        _StoredObsPkg(**row, builds=builds_by_pkg.get(row["pkg_id"], {})) for row in pkg_rows
+    ]
+    return packages, checkpoints
 
 
 def _read_prior_facts_by_pkg_id(
     conn: sqlite3.Connection,
-    pkg_ids: Sequence[int],
+    stream_id: str,
+    packages: Sequence[_StoredObsPkg],
 ) -> dict[int, ObsBuildFact]:
-    if not pkg_ids:
-        return {}
+    expected = {pkg.pkg_id: pkg.name for pkg in packages}
     loaded: dict[int, ObsBuildFact] = {}
     with read_tx(conn):
-        for start in range(0, len(pkg_ids), SQL_CHUNK_SIZE):
-            chunk = pkg_ids[start : start + SQL_CHUNK_SIZE]
+        for chunk in batched(expected, SQL_CHUNK_SIZE, strict=False):
             placeholders = ",".join("?" for _ in chunk)
             rows = conn.execute(
-                f"SELECT pkg_id, fact_json FROM observations "
-                f"WHERE domain = 'obs_build' AND fact_json IS NOT NULL "
-                f"AND pkg_id IN ({placeholders})",
-                tuple(chunk),
-            ).fetchall()
+                f"""
+                SELECT p.pkg_id, p.name, o.fact_json FROM packages p
+                JOIN observations o ON o.pkg_id = p.pkg_id
+                WHERE p.stream_id = ? AND o.domain = 'obs_build'
+                  AND o.fact_json IS NOT NULL AND p.pkg_id IN ({placeholders})
+                """,
+                (stream_id, *chunk),
+            )
             for row in rows:
-                try:
-                    loaded[int(row["pkg_id"])] = decode_obs_build_fact(str(row["fact_json"]))
-                except ValueError:
-                    continue
+                # A recycled row ID is a different task; a mislabelled fact is corrupt.
+                if expected[row["pkg_id"]] == row["name"]:
+                    loaded[row["pkg_id"]] = decode_obs_build_fact(
+                        row["fact_json"], expected_name=row["name"]
+                    )
     return loaded
 
 
@@ -279,332 +207,224 @@ def _is_backed_off_meta_failure(
     *,
     attempted_network: bool,
 ) -> bool:
-    # A prior _fail_all_stream_packages commit with this attempt_fp already reconciled
+    # A prior failure commit with this attempt_fp already reconciled
     # package_builds against (obs_api_url, obs_project, targets) in the same transaction.
     return (
         not attempted_network
         and pkg.check_state in ("degraded", "error")
         and pkg.attempt_fingerprint == attempt_fp
-        and pkg.next_due_at is not None
-        and ts < pkg.next_due_at
+        and pkg.not_due(ts)
     )
 
 
-def _fail_all_stream_packages(
-    conn: sqlite3.Connection,
-    stream: StreamConfig,
-    packages: Sequence[_StoredObsPkg],
-    schedule: ObsScheduleConfig,
-    reason: str,
-    upstream_writes: Sequence[UpstreamEvidenceWrite],
-    *,
-    attempted_network: bool,
-    ts: int,
-) -> ObsCollectionSummary:
-    attempt_fp = compute_meta_fingerprint(stream)
-    pending_pkgs = [
-        pkg
-        for pkg in packages
-        if not _is_backed_off_meta_failure(pkg, attempt_fp, ts, attempted_network=attempted_network)
-    ]
-    need_prior_ids = [
-        pkg.pkg_id for pkg in pending_pkgs if pkg.observed_at is not None or pkg.builds
-    ]
-    prior_facts = _read_prior_facts_by_pkg_id(conn, need_prior_ids)
-    build_writes: list[PackageBuildWrite] = []
-    obs_writes: list[ObservationWrite] = []
+@dataclass(slots=True)
+class _Batch:
+    """One stream poll. Nothing is published until the stream scope is checked again."""
 
-    for pkg in pending_pkgs:
-        prior_fact = prior_facts.get(pkg.pkg_id)
-        keep_fact = prior_fact is not None and prior_fact.same_service(
-            obs_api_url=stream.obs_api_url,
-            obs_project=stream.obs_project,
-        )
-        retained_builds = _retained_builds_for_failure(stream, pkg, prior_fact)
-        if dict(pkg.builds) != retained_builds:
-            build_writes.append(
-                PackageBuildWrite(
-                    stream_id=stream.stream_id,
-                    name=pkg.name,
-                    target_builds=retained_builds,
-                    replace_all_targets=True,
-                    in_flight=True,
-                    expected_spec_commit=pkg.spec_commit,
-                )
-            )
-        prior_failures = pkg.failure_count if pkg.attempt_fingerprint == attempt_fp else 0
-        obs_writes.append(
-            ObservationWrite.failed(
-                stream_id=stream.stream_id,
-                name=pkg.name,
-                domain=OBS_DOMAIN_ID,
-                input_fingerprint=attempt_fp,
-                stale_after_sec=schedule.stale_after_sec,
-                next_due_at=ts + backoff_sec(schedule, prior_failures),
-                error=reason,
-                fallback_state="unknown",
-                in_flight=True,
-                expected_spec_commit=pkg.spec_commit,
-                retain_prior_fact=keep_fact,
-            )
-        )
+    stream: StreamConfig
+    catalog: ResolvedCatalog
+    schedule: ObsScheduleConfig
+    ts: int
+    upstream: list[UpstreamEvidenceWrite] = field(default_factory=list[UpstreamEvidenceWrite])
+    builds: list[PackageBuildWrite] = field(default_factory=list[PackageBuildWrite])
+    observations: list[ObservationWrite] = field(default_factory=list[ObservationWrite])
 
-    commit_res: ProjectionCommitResult | None = None
-    if build_writes or obs_writes or upstream_writes:
-        _verify_stream_synced(
-            conn, stream, phase="configuration changed while requests were in flight"
-        )
-        commit_res = commit_package_batch(
-            conn,
-            builds=build_writes,
-            observations=obs_writes,
-            upstream_evidence=upstream_writes,
-            now=ts,
-        )
-    return ObsCollectionSummary(
-        stream_id=stream.stream_id,
-        total_packages=len(packages),
-        updated_packages=0,
-        revalidated_packages=0,
-        skipped_fresh_packages=0,
-        degraded_packages=0,
-        failed_packages=len(packages),
-        resolved_header_versions=0,
-        commit_result=commit_res,
-    )
-
-
-def _is_unchanged_assembled_pkg(
-    pkg: _StoredObsPkg,
-    full_fp: str,
-    desired_builds: Mapping[str, str],
-) -> bool:
-    return (
-        pkg.check_state in ("ok", "degraded")
-        and pkg.observed_at is not None
-        and pkg.input_fingerprint == full_fp
-        and dict(pkg.builds) == desired_builds
-    )
-
-
-def _build_writes_from_assembled(
-    stream: StreamConfig,
-    schedule: ObsScheduleConfig,
-    need_assembly: Sequence[tuple[_StoredObsPkg, str]],
-    facts_by_pkg_id: Mapping[int, ObsBuildFact],
-    *,
-    ts: int,
-) -> tuple[list[PackageBuildWrite], list[ObservationWrite], int, int, int, int]:
-    build_writes: list[PackageBuildWrite] = []
-    obs_writes: list[ObservationWrite] = []
-    updated = 0
-    revalidated = 0
-    skipped = 0
-    degraded = 0
-
-    for pkg, status_fp15 in need_assembly:
-        fact = facts_by_pkg_id[pkg.pkg_id]
-        fact_json, full_fp = encode_fact_and_fingerprint(status_fp15, fact)
-        deg_err = fact.degraded_error
-        desired_builds = dict(fact.target_builds)
-
-        if _is_unchanged_assembled_pkg(pkg, full_fp, desired_builds):
-            if deg_err is None:
-                if pkg.check_state == "ok" and pkg.next_due_at is not None and ts < pkg.next_due_at:
-                    skipped += 1
-                    continue
-                obs_writes.append(_make_revalidated_obs(stream, pkg, full_fp, schedule, ts))
-                revalidated += 1
-                continue
-            if (
-                pkg.attempt_fingerprint == full_fp
-                and pkg.next_due_at is not None
-                and ts < pkg.next_due_at
-            ):
-                skipped += 1
-                continue
-
-        next_due = (
-            ts + schedule.status_interval_sec
-            if deg_err is None
-            else ts + min(schedule.status_interval_sec, schedule.retry_base_sec)
-        )
-        build_writes.append(
+    def pair_builds(self, pkg: _StoredObsPkg, states: Mapping[str, str]) -> None:
+        self.builds.append(
             PackageBuildWrite(
-                stream_id=stream.stream_id,
+                stream_id=self.stream.stream_id,
                 name=pkg.name,
-                target_builds=desired_builds,
+                target_builds=states,
                 replace_all_targets=True,
                 in_flight=True,
                 expected_spec_commit=pkg.spec_commit,
             )
         )
-        obs_writes.append(
+
+    def confirm(self, pkg: _StoredObsPkg) -> None:
+        if pkg.check_state == "ok" and pkg.not_due(self.ts):
+            return
+        assert pkg.input_fingerprint is not None
+        self.observations.append(
+            ObservationWrite.revalidated(
+                stream_id=self.stream.stream_id,
+                name=pkg.name,
+                domain=OBS_DOMAIN_ID,
+                input_fingerprint=pkg.input_fingerprint,
+                stale_after_sec=self.schedule.stale_after_sec,
+                next_due_at=self.ts + self.schedule.status_interval_sec,
+                in_flight=True,
+                expected_spec_commit=pkg.spec_commit,
+            )
+        )
+
+    def observe(
+        self, pkg: _StoredObsPkg, status_fp: str, fact: ObsBuildFact, states: Mapping[str, str]
+    ) -> None:
+        payload, fingerprint = encode_fact_and_fingerprint(status_fp, fact)
+        error = fact.degraded_error
+        if (
+            pkg.observed_at is not None
+            and pkg.input_fingerprint == fingerprint
+            and pkg.builds == states
+        ):
+            if error is None:
+                self.confirm(pkg)
+                return
+            if pkg.attempt_fingerprint == fingerprint and pkg.not_due(self.ts):
+                return
+
+        # Even unchanged targets distinguish a checked snapshot from an unscoped observation.
+        self.pair_builds(pkg, states)
+        interval = self.schedule.status_interval_sec
+        if error is not None:
+            interval = min(interval, self.schedule.retry_base_sec)
+        self.observations.append(
             ObservationWrite.fresh(
-                stream_id=stream.stream_id,
+                stream_id=self.stream.stream_id,
                 name=pkg.name,
                 domain=OBS_DOMAIN_ID,
                 fact_state=fact.fact_state,
-                fact_json=fact_json,
-                input_fingerprint=full_fp,
-                stale_after_sec=schedule.stale_after_sec,
-                next_due_at=next_due,
+                fact_json=payload,
+                input_fingerprint=fingerprint,
+                stale_after_sec=self.schedule.stale_after_sec,
+                next_due_at=self.ts + interval,
                 in_flight=True,
                 expected_spec_commit=pkg.spec_commit,
-                error=deg_err,
+                error=error,
             )
         )
-        updated += 1
-        if deg_err is not None:
-            degraded += 1
 
-    return build_writes, obs_writes, updated, revalidated, skipped, degraded
-
-
-def _can_fast_skip_pkg(
-    pkg: _StoredObsPkg,
-    status_fp15: str,
-    expected_builds: Mapping[str, str],
-    *,
-    status_only: bool,
-) -> bool:
-    fp = pkg.input_fingerprint
-    if pkg.check_state != "ok" or pkg.observed_at is None or fp is None or len(fp) != 32:
-        return False
-    if not status_only and fp.startswith("1"):
-        return False
-    return fp[1:16] == status_fp15 and dict(pkg.builds) == expected_builds
-
-
-def _triage_packages_before_fact_read(
-    stream: StreamConfig,
-    schedule: ObsScheduleConfig,
-    packages: Sequence[_StoredObsPkg],
-    meta: ProjectMetadataSnapshot,
-    live_results: ObsBuildResultList,
-    *,
-    allow_fast_skip: bool,
-    status_only: bool,
-    ts: int,
-) -> tuple[list[ObservationWrite], int, list[tuple[_StoredObsPkg, str]]]:
-    stream_env_digest = compute_stream_status_env_digest(stream)
-    target_ids = tuple(stream.targets)
-    fast_revalidated: list[ObservationWrite] = []
-    fast_skipped = 0
-    need_assembly: list[tuple[_StoredObsPkg, str]] = []
-
-    for pkg in packages:
-        status_fp15, expected_builds, has_gap = compute_package_status_fp_and_builds(
-            stream_env_digest,
-            target_ids,
-            pkg.name,
-            meta.inventory.get(pkg.name),
-            live_results,
+    def fail(
+        self,
+        conn: sqlite3.Connection,
+        packages: Sequence[_StoredObsPkg],
+        reason: str,
+        *,
+        attempted_network: bool,
+    ) -> ObsCollectionSummary:
+        fp = compute_meta_fingerprint(self.stream)
+        pending = [
+            pkg
+            for pkg in packages
+            if not _is_backed_off_meta_failure(
+                pkg, fp, self.ts, attempted_network=attempted_network
+            )
+        ]
+        prior = _read_prior_facts_by_pkg_id(
+            conn,
+            self.stream.stream_id,
+            [pkg for pkg in pending if pkg.observed_at is not None or pkg.builds],
         )
-        if (
-            allow_fast_skip
-            and not has_gap
-            and _can_fast_skip_pkg(pkg, status_fp15, expected_builds, status_only=status_only)
-        ):
-            if pkg.next_due_at is not None and ts < pkg.next_due_at:
-                fast_skipped += 1
-            else:
-                assert pkg.input_fingerprint is not None
-                fast_revalidated.append(
-                    _make_revalidated_obs(stream, pkg, pkg.input_fingerprint, schedule, ts)
+        for pkg in pending:
+            fact = prior.get(pkg.pkg_id)
+            keep = fact is not None and fact.same_service(
+                obs_api_url=self.stream.obs_api_url, obs_project=self.stream.obs_project
+            )
+            retained = _retained_builds_for_failure(self.stream, pkg, fact)
+            if retained != pkg.builds:
+                self.pair_builds(pkg, retained)
+            failures = pkg.failure_count if pkg.attempt_fingerprint == fp else 0
+            self.observations.append(
+                ObservationWrite.failed(
+                    stream_id=self.stream.stream_id,
+                    name=pkg.name,
+                    domain=OBS_DOMAIN_ID,
+                    input_fingerprint=fp,
+                    stale_after_sec=self.schedule.stale_after_sec,
+                    next_due_at=self.ts + backoff_sec(self.schedule, failures),
+                    error=reason,
+                    fallback_state="unknown",
+                    in_flight=True,
+                    expected_spec_commit=pkg.spec_commit,
+                    retain_prior_fact=keep,
                 )
-            continue
-        need_assembly.append((pkg, status_fp15))
-    return fast_revalidated, fast_skipped, need_assembly
+            )
+        return self.publish(conn, len(packages), failed=len(packages))
+
+    def publish(
+        self, conn: sqlite3.Connection, total: int, *, failed: int = 0, resolved: int = 0
+    ) -> ObsCollectionSummary:
+        result = None
+        if self.builds or self.observations or self.upstream:
+            try:
+                result = commit_package_batch(
+                    conn,
+                    builds=self.builds,
+                    observations=self.observations,
+                    upstream_evidence=self.upstream,
+                    publication=ObsPoll(self.stream.stream_id, self.catalog),
+                    now=self.ts,
+                )
+            except StalePublicationError as err:
+                raise ObsCollectError(
+                    f"OBS stream {self.stream.stream_id!r} configuration changed "
+                    "while requests were in flight"
+                ) from err
+        updated = sum(w.kind == "fresh" for w in self.observations)
+        revalidated = sum(w.kind == "revalidated" for w in self.observations)
+        return ObsCollectionSummary(
+            stream_id=self.stream.stream_id,
+            total_packages=total,
+            updated_packages=updated,
+            revalidated_packages=revalidated,
+            skipped_fresh_packages=total - updated - revalidated - failed,
+            degraded_packages=sum(
+                w.kind == "fresh" and w.error is not None for w in self.observations
+            ),
+            failed_packages=failed,
+            resolved_header_versions=resolved,
+            commit_result=result,
+        )
 
 
-def _assemble_and_commit_live_obs(
+def _assemble_live_obs(
     conn: sqlite3.Connection,
-    stream: StreamConfig,
+    batch: _Batch,
     client: ObsTransport,
-    schedule: ObsScheduleConfig,
     packages: Sequence[_StoredObsPkg],
     meta: ProjectMetadataSnapshot,
     live_results: ObsBuildResultList,
-    histories: Mapping[str, Mapping[str, ObsJobHistoryOutcome]],
-    hist_checked: Mapping[str, int | None],
-    hist_errors: Mapping[str, str | None],
-    upstream_writes: Sequence[UpstreamEvidenceWrite],
+    histories: Mapping[str, TargetHistory],
     *,
     status_only: bool,
-    ts: int,
 ) -> ObsCollectionSummary:
-    allow_fast_skip = (
-        not meta.refreshed
-        and meta.source_index_error is None
-        and not live_results.target_errors
-        and not histories
-        and not any(hist_errors.values())
-    )
-    fast_revalidated, fast_skipped, need_assembly = _triage_packages_before_fact_read(
-        stream,
-        schedule,
-        packages,
-        meta,
-        live_results,
-        allow_fast_skip=allow_fast_skip,
-        status_only=status_only,
-        ts=ts,
-    )
-    prior_facts = _read_prior_facts_by_pkg_id(conn, [pkg.pkg_id for pkg, _ in need_assembly])
-    facts_by_pkg_id = {
-        pkg.pkg_id: assemble_obs_package_fact(
-            stream,
-            pkg.name,
-            meta,
-            live_results,
-            histories,
-            hist_checked,
-            hist_errors,
-            prior_facts.get(pkg.pkg_id),
-        )
-        for pkg, _ in need_assembly
-    }
+    stream = batch.stream
+    status_poll = not batch.upstream and not histories and meta.source_index_error is None
+    env = compute_stream_status_env_digest(stream)
 
-    resolved_headers = 0
-    if not status_only and meta.targets_verified and facts_by_pkg_id:
-        resolved_headers = resolve_missing_header_versions(
+    def fingerprint(pkg: _StoredObsPkg, states: Mapping[str, str]) -> str:
+        return status_fingerprint(env, meta.inventory.get(pkg.name), live_results, states)
+
+    pending: list[_StoredObsPkg] = []
+    for pkg in packages:
+        key = pkg.reusable_status_key(status_only=status_only) if status_poll else None
+        if key is not None and key == fingerprint(pkg, pkg.builds):
+            batch.confirm(pkg)
+        else:
+            pending.append(pkg)
+
+    facts = _read_prior_facts_by_pkg_id(conn, stream.stream_id, pending)
+    for pkg in pending:
+        facts[pkg.pkg_id] = assemble_obs_package_fact(
+            stream, pkg.name, meta, live_results, histories, facts.get(pkg.pkg_id)
+        )
+
+    resolved = 0
+    if not status_only and meta.targets_verified and facts:
+        resolved = resolve_missing_header_versions(
             stream,
             client,
-            facts_by_pkg_id,
-            batch_size=schedule.history_version_batch_size,
-            cooldown_sec=schedule.history_interval_sec,
-            ts=ts,
+            facts,
+            batch_size=batch.schedule.history_version_batch_size,
+            cooldown_sec=batch.schedule.history_interval_sec,
+            ts=batch.ts,
         )
-
-    build_writes, assembled_obs, updated, asm_reval, asm_skip, degraded = (
-        _build_writes_from_assembled(stream, schedule, need_assembly, facts_by_pkg_id, ts=ts)
-    )
-    all_obs = [*fast_revalidated, *assembled_obs]
-    commit_res: ProjectionCommitResult | None = None
-    if build_writes or all_obs or upstream_writes:
-        _verify_stream_synced(
-            conn, stream, phase="configuration changed while requests were in flight"
-        )
-        commit_res = commit_package_batch(
-            conn,
-            builds=build_writes,
-            observations=all_obs,
-            upstream_evidence=upstream_writes,
-            now=ts,
-        )
-
-    return ObsCollectionSummary(
-        stream_id=stream.stream_id,
-        total_packages=len(packages),
-        updated_packages=updated,
-        revalidated_packages=len(fast_revalidated) + asm_reval,
-        skipped_fresh_packages=fast_skipped + asm_skip,
-        degraded_packages=degraded,
-        failed_packages=0,
-        resolved_header_versions=resolved_headers,
-        commit_result=commit_res,
-    )
+    for pkg in pending:
+        fact = facts[pkg.pkg_id]
+        states = fact.target_builds
+        batch.observe(pkg, fingerprint(pkg, states), fact, states)
+    return batch.publish(conn, len(packages), resolved=resolved)
 
 
 _DEFAULT_OBS_SCHEDULE = ObsScheduleConfig()
@@ -626,31 +446,22 @@ def collect_stream_obs(
         raise ObsCollectError(f"unknown stream_id {stream_id!r} in catalog")
 
     ts = now_sec(now)
-    packages, checkpoints = _read_stream_obs_state(conn, stream)
+    packages, checkpoints = _read_stream_obs_state(conn, stream, catalog)
     if not packages:
         return ObsCollectionSummary(stream_id, 0, 0, 0, 0, 0, 0, 0)
 
-    upstream_writes: list[UpstreamEvidenceWrite] = []
-    meta, fatal_meta_err, meta_attempted = resolve_project_metadata(
+    batch = _Batch(stream, catalog, schedule, ts)
+    meta = resolve_project_metadata(
         stream,
         client,
         schedule,
         checkpoints.get(meta_subject_key(stream)),
         status_only=status_only,
         ts=ts,
-        upstream_writes=upstream_writes,
+        upstream_writes=batch.upstream,
     )
-    if fatal_meta_err is not None:
-        return _fail_all_stream_packages(
-            conn,
-            stream,
-            packages,
-            schedule,
-            fatal_meta_err,
-            upstream_writes,
-            attempted_network=meta_attempted,
-            ts=ts,
-        )
+    if isinstance(meta, MetadataFailure):
+        return batch.fail(conn, packages, meta.reason, attempted_network=meta.attempted)
     if meta is None:
         return ObsCollectionSummary(
             stream_id, len(packages), 0, 0, 0, 0, 0, 0, awaiting_metadata=True
@@ -664,68 +475,33 @@ def collect_stream_obs(
             stream.targets,
         )
     except (ObsTransportError, ObsParseError) as err:
-        return _fail_all_stream_packages(
+        return batch.fail(
             conn,
-            stream,
             packages,
-            schedule,
             f"OBS build results unavailable: {err}",
-            upstream_writes,
             attempted_network=True,
-            ts=ts,
         )
 
-    histories, hist_checked, hist_errors = poll_target_histories(
+    histories = poll_target_histories(
         stream,
         client,
         schedule,
         checkpoints,
         enabled=(not status_only and meta.targets_verified),
         ts=ts,
-        upstream_writes=upstream_writes,
+        upstream_writes=batch.upstream,
     )
-    return _assemble_and_commit_live_obs(
-        conn,
-        stream,
-        client,
-        schedule,
-        packages,
-        meta,
-        live_results,
-        histories,
-        hist_checked,
-        hist_errors,
-        upstream_writes,
-        status_only=status_only,
-        ts=ts,
+    return _assemble_live_obs(
+        conn, batch, client, packages, meta, live_results, histories, status_only=status_only
     )
 
 
 __all__ = [
-    "MAX_OBS_DETAILS_CHARS",
-    "MAX_OBS_XML_BYTES",
-    "MAX_OBS_XML_DEPTH",
-    "OBS_COLLECTOR_VERSION",
-    "OBS_USER_AGENT",
-    "ObsBuildResultList",
     "ObsCollectError",
     "ObsCollectionSummary",
-    "ObsJobHistoryOutcome",
-    "ObsParseError",
-    "ObsRawStatus",
     "ObsScheduleConfig",
-    "ObsSourceEntry",
     "ObsTransport",
     "ObsTransportError",
     "UrllibObsClient",
     "collect_stream_obs",
-    "parse_obs_binary_success_version",
-    "parse_obs_build_results",
-    "parse_obs_inventory",
-    "parse_obs_last_successes",
-    "parse_obs_source_index",
-    "parse_obs_xml",
-    "resolve_obs_success_version",
-    "select_obs_success_binary",
-    "validate_obs_project_targets",
 ]

@@ -134,7 +134,7 @@ def invalidate_downstream_requires(
         chunk = ordered[start : start + SQL_CHUNK_SIZE]
         placeholders = ",".join("?" for _ in chunk)
         cur = conn.execute(
-            f"UPDATE observations SET next_due_at = ? "
+            f"UPDATE observation_checks SET next_due_at = ? "
             f"WHERE domain = 'requires' AND check_state NOT IN ('untracked', 'not_applicable') "
             f"AND next_due_at > ? AND pkg_id IN ({placeholders})",
             (ts, ts, *chunk),
@@ -305,7 +305,7 @@ def query_due_dependency_checks(
             f"    SELECT 1 FROM package_capabilities AS c "
             f"    WHERE c.pkg_id = p.pkg_id AND c.relation IN ('requires_build', 'requires_run')"
             f") AND NOT EXISTS ("
-            f"    SELECT 1 FROM observations AS o "
+            f"    SELECT 1 FROM observation_checks AS o "
             f"    WHERE o.pkg_id = p.pkg_id AND o.domain = 'requires' "
             f"    AND o.check_state != 'untracked'"
             f") {stream_filter}ORDER BY p.pkg_id ASC LIMIT ?",
@@ -322,7 +322,7 @@ def query_due_dependency_checks(
     due.extend(
         (str(row[0]), str(row[1]))
         for row in conn.execute(
-            f"SELECT p.stream_id, p.name FROM observations AS o "
+            f"SELECT p.stream_id, p.name FROM observation_checks AS o "
             f"JOIN packages AS p ON p.pkg_id = o.pkg_id "
             f"WHERE o.domain = 'requires' AND o.next_due_at <= ? "
             f"AND o.check_state NOT IN ('untracked', 'not_applicable') "

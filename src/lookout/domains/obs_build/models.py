@@ -7,11 +7,11 @@
 """Pure immutable OBS build observation models, status rankings, and JSON codecs."""
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast
+from typing import Final, Literal, cast
 from urllib.parse import quote
 
 from lookout.config.streams import BuildTarget
@@ -64,7 +64,7 @@ _NON_FAILING_SOURCE_MATCH_STATUSES: Final[frozenset[str]] = frozenset(
 
 def describe_obs_status(code: str) -> ObsStatusMeta:
     """Return canonical status metadata, defaulting unknown OBS codes to muted rank 10."""
-    return OBS_STATUS_TABLE.get(code, ObsStatusMeta(code, "muted", 10))
+    return OBS_STATUS_TABLE.get(code) or ObsStatusMeta(code, "muted", 10)
 
 
 def obs_status_label(code: str) -> str:
@@ -82,10 +82,7 @@ def order_obs_statuses(codes: Iterable[str]) -> tuple[str, ...]:
 
 def aggregate_obs_build_state(codes: Iterable[str]) -> str:
     """Select the single worst status code across flavors or targets deterministically."""
-    items = list(codes)
-    if not items:
-        return "unknown"
-    return min(items, key=lambda code: (describe_obs_status(code).rank, code))
+    return min(codes, key=lambda code: (describe_obs_status(code).rank, code), default="unknown")
 
 
 def format_obs_log_url(
@@ -253,12 +250,12 @@ class ObsFlavorBuild:
         self,
         *,
         status_ok: bool,
-        source_index_ok: bool,
         history_ok: bool,
     ) -> bool | None:
         """Return whether the current OBS source hash has a confirmed succeeded build."""
-        if not self.srcmd5 or not status_ok or not source_index_ok:
+        if not self.srcmd5 or not status_ok:
             return None
+        # A matching success survives a history outage. A negative needs fresh history.
         if self.last_success is not None and self.last_success.srcmd5 == self.srcmd5:
             return True
         if (
@@ -270,15 +267,15 @@ class ObsFlavorBuild:
         return False
 
 
-def _combine_matches(values: Iterable[tuple[str, bool | None]]) -> bool | None:
-    relevant = [matched for status, matched in values if status not in _INACTIVE_BUILD_STATUSES]
-    if not relevant:
-        return None
-    if any(matched is False for matched in relevant):
-        return False
-    if all(matched is True for matched in relevant):
-        return True
-    return None
+def _combine_matches(values: Iterable[bool | None]) -> bool | None:
+    """False dominates unknown. True requires at least one active, unanimous match."""
+    seen = uncertain = False
+    for value in values:
+        if value is False:
+            return False
+        seen = True
+        uncertain |= value is None
+    return True if seen and not uncertain else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -341,35 +338,14 @@ class ObsTargetBuild:
         """Return whether target job history is confirmed without an active refresh error."""
         return self.history_confirmed and self.history_error is None
 
-    def matches_source_at(
-        self,
-        *,
-        source_index_ok: bool,
-        history_fresh: bool = True,
-    ) -> bool | None:
-        """Return target-level source build match across active flavors."""
-        status_ok = self.status_error is None
-        history_ok = self.is_history_ok and history_fresh
-        return _combine_matches(
-            (
-                item.raw_status,
-                item.matches_source_at(
-                    status_ok=status_ok,
-                    source_index_ok=source_index_ok,
-                    history_ok=history_ok,
-                ),
-            )
-            for item in self.flavors
-        )
-
-
-def _normalize_optional_api_url(value: str | None) -> str | None:
-    if value is None:
-        return None
-    cleaned = value.strip().rstrip("/")
-    if not cleaned:
-        raise ValueError("ObsBuildFact.obs_api_url must be non-empty when set")
-    return cleaned
+    def active_matches(self, *, history_fresh: bool) -> Iterator[bool | None]:
+        """Yield one vote per active flavor, none for a fully excluded target."""
+        for flavor in self.flavors:
+            if flavor.raw_status not in _INACTIVE_BUILD_STATUSES:
+                yield flavor.matches_source_at(
+                    status_ok=self.status_error is None,
+                    history_ok=self.is_history_ok and history_fresh,
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -377,17 +353,20 @@ class ObsBuildFact:
     """Structured obs_build observation evidence stored in observations.fact_json."""
 
     name: str
+    obs_api_url: str
     obs_project: str
     in_obs_inventory: bool
     targets: Mapping[str, ObsTargetBuild]
     source_index_confirmed: bool = False
     source_index_error: str | None = None
-    obs_api_url: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.obs_project:
             raise ValueError("ObsBuildFact requires non-empty name and obs_project")
-        object.__setattr__(self, "obs_api_url", _normalize_optional_api_url(self.obs_api_url))
+        api = self.obs_api_url.strip().rstrip("/")
+        if not api:
+            raise ValueError("ObsBuildFact.obs_api_url must be non-empty")
+        object.__setattr__(self, "obs_api_url", api)
         if not self.targets:
             raise ValueError("ObsBuildFact.targets cannot be empty")
         frozen: dict[str, ObsTargetBuild] = {}
@@ -401,12 +380,8 @@ class ObsBuildFact:
 
     def same_service(self, *, obs_api_url: str, obs_project: str) -> bool:
         """Return whether this fact originated from the same OBS API service and project."""
-        normalized_api = obs_api_url.strip().rstrip("/")
         return (
-            self.obs_api_url is not None
-            and bool(normalized_api)
-            and self.obs_api_url == normalized_api
-            and self.obs_project == obs_project
+            self.obs_api_url == obs_api_url.strip().rstrip("/") and self.obs_project == obs_project
         )
 
     def reusable_target(
@@ -439,50 +414,33 @@ class ObsBuildFact:
     @property
     def last_successful_version(self) -> str | None:
         """Return unanimous expanded version across all non-disabled/excluded target flavors."""
-        active_flavors = [
-            flavor
-            for target in self.targets.values()
-            for flavor in target.flavors
-            if flavor.raw_status not in _INACTIVE_BUILD_STATUSES
-        ]
-        if not active_flavors:
-            return None
-        versions: set[str] = set()
-        for flavor in active_flavors:
-            if flavor.last_success is None or flavor.last_success.version is None:
-                return None
-            versions.add(flavor.last_success.version)
-        return next(iter(versions)) if len(versions) == 1 else None
-
-    def source_success_at(
-        self,
-        *,
-        source_fresh: bool = True,
-        history_fresh: bool = True,
-    ) -> bool | None:
-        """Return package-level confirmation that current OBS sources succeeded across targets."""
-        src_ok = self.source_index_confirmed and self.source_index_error is None and source_fresh
-        pairs: list[tuple[str, bool | None]] = []
+        version = None
         for target in self.targets.values():
-            status_ok = target.status_error is None
-            hist_ok = target.is_history_ok and history_fresh
             for flavor in target.flavors:
-                pairs.append(
-                    (
-                        flavor.raw_status,
-                        flavor.matches_source_at(
-                            status_ok=status_ok,
-                            source_index_ok=src_ok,
-                            history_ok=hist_ok,
-                        ),
-                    )
-                )
-        return _combine_matches(pairs)
+                if flavor.raw_status in _INACTIVE_BUILD_STATUSES:
+                    continue
+                success = flavor.last_success
+                if success is None or success.version is None:
+                    return None
+                if version is not None and version != success.version:
+                    return None
+                version = success.version
+        return version
+
+    def source_success_at(self, *, history_fresh: Set[str]) -> bool | None:
+        """The reader checks source freshness. Only fresh target histories can prove a miss."""
+        if not self.source_index_confirmed or self.source_index_error:
+            return None
+        return _combine_matches(
+            match
+            for tid, target in self.targets.items()
+            for match in target.active_matches(history_fresh=tid in history_fresh)
+        )
 
     @property
     def source_success(self) -> bool | None:
         """Return static source build match using stored collection health outcomes."""
-        return self.source_success_at()
+        return self.source_success_at(history_fresh=self.targets.keys())
 
     @property
     def degraded_error(self) -> str | None:
@@ -561,6 +519,7 @@ def _target_to_dict(item: ObsTargetBuild) -> dict[str, object]:
 
 def encode_obs_build_fact(fact: ObsBuildFact) -> str:
     """Serialize ObsBuildFact to compact canonical JSON preserving target declaration order."""
+    # The collector hashes the encoded bytes, including field and target order.
     payload = {
         "name": fact.name,
         "obs_api_url": fact.obs_api_url,
@@ -573,149 +532,152 @@ def encode_obs_build_fact(fact: ObsBuildFact) -> str:
     return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def _req_str(obj: Mapping[str, Any], key: str, ctx: str) -> str:
-    val = obj.get(key)
-    if not isinstance(val, str) or not val:
-        raise ValueError(f"{ctx}.{key} must be a non-empty string")
-    return val
+class _Record:
+    """Typed reads from one persisted JSON object; models enforce domain constraints."""
 
+    __slots__ = ("_context", "data")
 
-def _opt_str(obj: Mapping[str, Any], key: str, ctx: str) -> str | None:
-    val = obj.get(key)
-    if val is not None and not isinstance(val, str):
-        raise ValueError(f"{ctx}.{key} must be a string or null")
-    return val
+    def __init__(self, raw: object, context: str, invalid: str) -> None:
+        if not isinstance(raw, dict):
+            raise ValueError(invalid)
+        self.data = cast(dict[str, object], raw)
+        self._context = context
 
+    def text(self, key: str) -> str:
+        value = self.data.get(key)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"{self._context}.{key} must be a non-empty string")
+        return value
 
-def _req_bool(obj: Mapping[str, Any], key: str, ctx: str) -> bool:
-    val = obj.get(key)
-    if not isinstance(val, bool):
-        raise ValueError(f"{ctx}.{key} must be a boolean")
-    return val
+    def optional_text(self, key: str) -> str | None:
+        value = self.data.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{self._context}.{key} must be a string or null")
+        return value
 
+    def boolean(self, key: str) -> bool:
+        value = self.data.get(key)
+        if not isinstance(value, bool):
+            raise ValueError(f"{self._context}.{key} must be a boolean")
+        return value
 
-def _opt_pos_int(obj: Mapping[str, Any], key: str, ctx: str) -> int | None:
-    val = obj.get(key)
-    if val is None:
-        return None
-    if not isinstance(val, int) or isinstance(val, bool):
-        raise ValueError(f"{ctx}.{key} must be an integer or null")
-    return _validate_positive_epoch(val, f"{ctx}.{key}")
+    def optional_int(self, key: str) -> int | None:
+        value = self.data.get(key)
+        if value is not None and type(value) is not int:
+            raise ValueError(f"{self._context}.{key} must be an integer or null")
+        return value
 
 
 def _decode_build_identity(raw: object) -> ObsBuildIdentity | None:
     if raw is None:
         return None
-    if not isinstance(raw, dict):
-        raise ValueError("ObsLastSuccess.build_identity must be an object or null")
-    d = cast(dict[str, Any], raw)
+    record = _Record(
+        raw, "ObsBuildIdentity", "ObsLastSuccess.build_identity must be an object or null"
+    )
     return ObsBuildIdentity(
-        rev=_req_str(d, "rev", "ObsBuildIdentity"),
-        bcnt=_req_str(d, "bcnt", "ObsBuildIdentity"),
-        versrel=_req_str(d, "versrel", "ObsBuildIdentity"),
+        rev=record.text("rev"),
+        bcnt=record.text("bcnt"),
+        versrel=record.text("versrel"),
     )
 
 
 def _decode_binary_provenance(raw: object) -> ObsBinaryProvenance | None:
     if raw is None:
         return None
-    if not isinstance(raw, dict):
-        raise ValueError("ObsLastSuccess.binary_provenance must be an object or null")
-    d = cast(dict[str, Any], raw)
+    record = _Record(
+        raw, "ObsBinaryProvenance", "ObsLastSuccess.binary_provenance must be an object or null"
+    )
     return ObsBinaryProvenance(
-        filename=_req_str(d, "filename", "ObsBinaryProvenance"),
-        release=_req_str(d, "release", "ObsBinaryProvenance"),
-        architecture=_req_str(d, "architecture", "ObsBinaryProvenance"),
-        repository=_req_str(d, "repository", "ObsBinaryProvenance"),
-        target_architecture=_req_str(d, "target_architecture", "ObsBinaryProvenance"),
-        srcmd5=_req_str(d, "srcmd5", "ObsBinaryProvenance"),
-        mtime=_opt_pos_int(d, "mtime", "ObsBinaryProvenance"),
+        filename=record.text("filename"),
+        release=record.text("release"),
+        architecture=record.text("architecture"),
+        repository=record.text("repository"),
+        target_architecture=record.text("target_architecture"),
+        srcmd5=record.text("srcmd5"),
+        mtime=record.optional_int("mtime"),
     )
 
 
 def _decode_last_success(raw: object) -> ObsLastSuccess | None:
     if raw is None:
         return None
-    if not isinstance(raw, dict):
-        raise ValueError("ObsFlavorBuild.last_success must be an object or null")
-    d = cast(dict[str, Any], raw)
-    completed_at = _opt_pos_int(d, "completed_at", "ObsLastSuccess")
+    record = _Record(raw, "ObsLastSuccess", "ObsFlavorBuild.last_success must be an object or null")
+    completed_at = record.optional_int("completed_at")
     if completed_at is None:
         raise ValueError("ObsLastSuccess.completed_at is required")
     return ObsLastSuccess(
         completed_at=completed_at,
-        version=_opt_str(d, "version", "ObsLastSuccess"),
-        srcmd5=_opt_str(d, "srcmd5", "ObsLastSuccess"),
-        version_basis=_opt_str(d, "version_basis", "ObsLastSuccess"),
-        build_identity=_decode_build_identity(d.get("build_identity")),
-        binary_provenance=_decode_binary_provenance(d.get("binary_provenance")),
-        version_error=_opt_str(d, "version_error", "ObsLastSuccess"),
-        version_attempted_at=_opt_pos_int(d, "version_attempted_at", "ObsLastSuccess"),
+        version=record.optional_text("version"),
+        srcmd5=record.optional_text("srcmd5"),
+        version_basis=record.optional_text("version_basis"),
+        build_identity=_decode_build_identity(record.data.get("build_identity")),
+        binary_provenance=_decode_binary_provenance(record.data.get("binary_provenance")),
+        version_error=record.optional_text("version_error"),
+        version_attempted_at=record.optional_int("version_attempted_at"),
     )
 
 
 def _decode_flavor_build(raw: object) -> ObsFlavorBuild:
-    if not isinstance(raw, dict):
-        raise ValueError("ObsTargetBuild.flavors entries must be objects")
-    d = cast(dict[str, Any], raw)
+    record = _Record(raw, "ObsFlavorBuild", "ObsTargetBuild.flavors entries must be objects")
     return ObsFlavorBuild(
-        package=_req_str(d, "package", "ObsFlavorBuild"),
-        raw_status=_req_str(d, "raw_status", "ObsFlavorBuild"),
-        details=_opt_str(d, "details", "ObsFlavorBuild"),
-        srcmd5=_opt_str(d, "srcmd5", "ObsFlavorBuild"),
-        last_success=_decode_last_success(d.get("last_success")),
-        history_unresolved=_req_bool(d, "history_unresolved", "ObsFlavorBuild"),
-        log_url=_opt_str(d, "log_url", "ObsFlavorBuild"),
+        package=record.text("package"),
+        raw_status=record.text("raw_status"),
+        details=record.optional_text("details"),
+        srcmd5=record.optional_text("srcmd5"),
+        last_success=_decode_last_success(record.data.get("last_success")),
+        history_unresolved=record.boolean("history_unresolved"),
+        log_url=record.optional_text("log_url"),
     )
 
 
 def _decode_target_build(tid: str, raw: object) -> ObsTargetBuild:
     if not tid:
         raise ValueError("ObsBuildFact.targets keys must be non-empty target_ids")
-    if not isinstance(raw, dict):
-        raise ValueError("ObsBuildFact.targets values must be objects")
-    d = cast(dict[str, Any], raw)
-    if "target_id" in d and _req_str(d, "target_id", "ObsTargetBuild") != tid:
-        raise ValueError(f"target_id {d['target_id']!r} conflicts with targets mapping key {tid!r}")
-    raw_flavors = d.get("flavors")
+    record = _Record(raw, "ObsTargetBuild", "ObsBuildFact.targets values must be objects")
+    if "target_id" in record.data and record.text("target_id") != tid:
+        raise ValueError(
+            f"target_id {record.data['target_id']!r} conflicts with targets mapping key {tid!r}"
+        )
+    raw_flavors = record.data.get("flavors")
     if not isinstance(raw_flavors, list) or not raw_flavors:
         raise ValueError("ObsTargetBuild.flavors must be a non-empty list")
     flavors = tuple(_decode_flavor_build(item) for item in cast(list[object], raw_flavors))
     return ObsTargetBuild(
         target_id=tid,
-        label=_req_str(d, "label", "ObsTargetBuild"),
-        repository=_req_str(d, "repository", "ObsTargetBuild"),
-        architecture=_req_str(d, "architecture", "ObsTargetBuild"),
+        label=record.text("label"),
+        repository=record.text("repository"),
+        architecture=record.text("architecture"),
         flavors=flavors,
-        history_confirmed=_req_bool(d, "history_confirmed", "ObsTargetBuild"),
-        history_error=_opt_str(d, "history_error", "ObsTargetBuild"),
-        status_error=_opt_str(d, "status_error", "ObsTargetBuild"),
+        history_confirmed=record.boolean("history_confirmed"),
+        history_error=record.optional_text("history_error"),
+        status_error=record.optional_text("status_error"),
     )
 
 
-def decode_obs_build_fact(raw: str) -> ObsBuildFact:
+def decode_obs_build_fact(raw: str, *, expected_name: str | None = None) -> ObsBuildFact:
     """Decode and validate ObsBuildFact from observations.fact_json."""
     parsed = json.loads(
         raw,
         parse_float=parse_finite_json_float,
         parse_constant=reject_nonfinite_json,
     )
-    if not isinstance(parsed, dict):
-        raise ValueError("ObsBuildFact JSON must decode to an object")
-    d = cast(dict[str, Any], parsed)
-    raw_targets = d.get("targets")
+    record = _Record(parsed, "ObsBuildFact", "ObsBuildFact JSON must decode to an object")
+    name = record.text("name")
+    if expected_name is not None and name != expected_name:
+        raise ValueError("ObsBuildFact.name conflicts with package identity")
+    raw_targets = record.data.get("targets")
     if not isinstance(raw_targets, dict) or not raw_targets:
         raise ValueError("ObsBuildFact.targets must be a non-empty object")
     targets = {
-        str(tid): _decode_target_build(str(tid), val)
+        tid: _decode_target_build(tid, val)
         for tid, val in cast(dict[str, object], raw_targets).items()
     }
     return ObsBuildFact(
-        name=_req_str(d, "name", "ObsBuildFact"),
-        obs_project=_req_str(d, "obs_project", "ObsBuildFact"),
-        in_obs_inventory=_req_bool(d, "in_obs_inventory", "ObsBuildFact"),
+        name=name,
+        obs_project=record.text("obs_project"),
+        in_obs_inventory=record.boolean("in_obs_inventory"),
         targets=targets,
-        source_index_confirmed=_req_bool(d, "source_index_confirmed", "ObsBuildFact"),
-        source_index_error=_opt_str(d, "source_index_error", "ObsBuildFact"),
-        obs_api_url=_opt_str(d, "obs_api_url", "ObsBuildFact"),
+        source_index_confirmed=record.boolean("source_index_confirmed"),
+        source_index_error=record.optional_text("source_index_error"),
+        obs_api_url=record.text("obs_api_url"),
     )

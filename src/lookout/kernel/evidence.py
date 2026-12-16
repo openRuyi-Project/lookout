@@ -7,11 +7,14 @@
 """Evidence retention, HTTP 304 revalidation, and stale in-flight observation guards."""
 
 import sqlite3
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from itertools import batched
 from typing import Final, Literal
 
 from lookout.kernel.db import (
+    SQL_CHUNK_SIZE,
     StorageError,
     clean_optional_text,
     now_sec,
@@ -23,7 +26,8 @@ from lookout.kernel.db import (
 type UpstreamWriteKind = Literal["fresh", "revalidated", "failed"]
 type ObservationWriteKind = Literal["fresh", "revalidated", "failed", "inactive"]
 type InactiveCheckState = Literal["untracked", "not_applicable"]
-type KnownPackageMap = dict[tuple[str, str], tuple[int, str | None]]
+type PackageKey = tuple[str, str]
+type KnownPackageMap = dict[PackageKey, tuple[int, str | None]]
 
 FTS_BEARING_DOMAINS: Final[frozenset[str]] = frozenset({"rpm_spec", "upstream_version", "security"})
 
@@ -49,11 +53,11 @@ ON CONFLICT(domain, subject_key) DO UPDATE SET
 """
 
 _UPSERT_OBSERVATION_SQL: Final[str] = """
-INSERT INTO observations (
+INSERT INTO observation_checks (
     pkg_id, domain, fact_state, check_state, input_fingerprint, attempt_fingerprint,
     observed_at, checked_at, stale_after_sec, stale_at, last_attempt_at,
-    failure_count, next_due_at, last_error, fact_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    failure_count, next_due_at, last_error
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(pkg_id, domain) DO UPDATE SET
     fact_state = excluded.fact_state, check_state = excluded.check_state,
     input_fingerprint = excluded.input_fingerprint,
@@ -63,12 +67,11 @@ ON CONFLICT(pkg_id, domain) DO UPDATE SET
     last_attempt_at = excluded.last_attempt_at,
     failure_count = CASE
         WHEN excluded.check_state = 'error'
-         AND observations.attempt_fingerprint = excluded.attempt_fingerprint
-        THEN observations.failure_count + 1
+         AND observation_checks.attempt_fingerprint = excluded.attempt_fingerprint
+        THEN observation_checks.failure_count + 1
         ELSE excluded.failure_count
     END,
-    next_due_at = excluded.next_due_at, last_error = excluded.last_error,
-    fact_json = excluded.fact_json
+    next_due_at = excluded.next_due_at, last_error = excluded.last_error
 """
 
 
@@ -380,42 +383,33 @@ class ObservationWrite:
         )
 
 
-def lookup_package_anchor(
-    conn: sqlite3.Connection,
-    stream_id: str,
-    name: str,
-    known_packages: KnownPackageMap,
-) -> tuple[int, str | None] | None:
-    """Resolve (stream_id, name) to (pkg_id, spec_commit) within the current write transaction."""
-    key = (stream_id, name)
-    if key in known_packages:
-        return known_packages[key]
-    row = conn.execute(
-        "SELECT pkg_id, spec_commit FROM packages WHERE stream_id = ? AND name = ?",
-        key,
-    ).fetchone()
-    if row is None:
-        return None
-    anchor = (int(row["pkg_id"]), None if row["spec_commit"] is None else str(row["spec_commit"]))
-    known_packages[key] = anchor
-    return anchor
+def load_package_anchors(
+    conn: sqlite3.Connection, keys: Iterable[PackageKey], known: KnownPackageMap
+) -> None:
+    """Fill only gaps left by this transaction's source writes, after inventory pruning."""
+    pending: dict[str, set[str]] = defaultdict(set)
+    for stream, name in keys:
+        if (stream, name) not in known:
+            pending[stream].add(name)
+    for stream, names in pending.items():
+        for group in batched(names, SQL_CHUNK_SIZE, strict=False):
+            for name, pkg_id, commit in conn.execute(
+                f"SELECT name, pkg_id, spec_commit FROM packages "
+                f"WHERE stream_id = ? AND name IN ({','.join('?' * len(group))})",
+                (stream, *group),
+            ):
+                known[stream, name] = (pkg_id, commit)
 
 
 def resolve_target_precondition(
-    conn: sqlite3.Connection,
-    stream_id: str,
-    name: str,
-    *,
-    in_flight: bool,
-    expected_spec_commit: str | None,
-    known_packages: KnownPackageMap,
+    known: KnownPackageMap, key: PackageKey, in_flight: bool, expected_spec_commit: str | None
 ) -> int | None:
-    """Return current pkg_id, None when an in-flight anchor is stale, or raise StorageError."""
-    anchor = lookup_package_anchor(conn, stream_id, name, known_packages)
+    """Return the live anchor, drop a late result, or reject a missing synchronous target."""
+    anchor = known.get(key)
     if anchor is None:
         if in_flight:
             return None
-        raise StorageError(f"unknown package ({stream_id!r}, {name!r})")
+        raise StorageError(f"unknown package {key!r}")
     pkg_id, current_commit = anchor
     if expected_spec_commit is not None and current_commit != expected_spec_commit:
         return None
@@ -521,6 +515,19 @@ def apply_upstream_write(
     )
 
 
+def require_unique[T](keys: Iterable[T], label: str) -> None:
+    """Reject ambiguous batches before opening a write transaction."""
+    seen: set[T] = set()
+    for key in keys:
+        if key in seen:
+            raise StorageError(f"duplicate {label} for {key!r}")
+        seen.add(key)
+
+
+def check_upstream_keys(writes: Sequence[UpstreamEvidenceWrite]) -> None:
+    require_unique(((w.domain, w.subject_key) for w in writes), "UpstreamEvidenceWrite")
+
+
 def commit_upstream_evidence(
     conn: sqlite3.Connection,
     writes: Sequence[UpstreamEvidenceWrite],
@@ -530,10 +537,40 @@ def commit_upstream_evidence(
     """Atomically record stream-independent upstream evidence outcomes."""
     if not writes:
         return
+    check_upstream_keys(writes)
     ts = now_sec(now)
     with write_tx(conn, now=ts):
         for item in writes:
             apply_upstream_write(conn, item, ts)
+
+
+def _retain_after_failure(
+    conn: sqlite3.Connection, pkg_id: int, write: ObservationWrite, ts: int
+) -> bool:
+    # A failed attempt never takes ownership of a previous successful fingerprint.
+    cur = conn.execute(
+        """
+        UPDATE observation_checks
+        SET check_state = 'degraded', last_attempt_at = ?, last_error = ?, next_due_at = ?,
+            failure_count = CASE WHEN attempt_fingerprint = ? THEN failure_count + 1 ELSE 1 END,
+            attempt_fingerprint = ?
+        WHERE pkg_id = ? AND domain = ? AND observed_at IS NOT NULL
+          AND (? OR input_fingerprint = ?)
+          AND (pkg_id, domain) IN (SELECT pkg_id, domain FROM observation_facts)
+        """,
+        (
+            ts,
+            write.error,
+            write.next_due_at,
+            write.input_fingerprint,
+            write.input_fingerprint,
+            pkg_id,
+            write.domain,
+            write.retain_prior_fact,
+            write.input_fingerprint,
+        ),
+    )
+    return cur.rowcount == 1
 
 
 def apply_observation_write(
@@ -543,50 +580,24 @@ def apply_observation_write(
     ts: int,
 ) -> bool:
     """Apply one ObservationWrite and return whether FTS5 search tokens may have changed."""
-    is_fts = write.domain in FTS_BEARING_DOMAINS
-    if write.kind == "fresh":
-        stale_at = ts + write.stale_after_sec if write.stale_after_sec > 0 else None
-        conn.execute(
-            _UPSERT_OBSERVATION_SQL,
-            (
-                pkg_id,
-                write.domain,
-                write.fact_state,
-                write.fresh_check_state,
-                write.input_fingerprint,
-                write.input_fingerprint,
-                ts,
-                ts,
-                write.stale_after_sec,
-                stale_at,
-                ts,
-                0,
-                write.next_due_at,
-                write.error,
-                write.fact_json,
-            ),
-        )
-        return is_fts
-
+    key = (pkg_id, write.domain)
     if write.kind == "revalidated":
         cur = conn.execute(
             """
-            UPDATE observations
-            SET check_state = 'ok', attempt_fingerprint = ?, checked_at = ?,
+            UPDATE observation_checks
+            SET check_state = 'ok', attempt_fingerprint = input_fingerprint, checked_at = ?,
                 stale_after_sec = ?, stale_at = ?, last_attempt_at = ?,
                 failure_count = 0, next_due_at = ?, last_error = NULL
-            WHERE pkg_id = ? AND domain = ?
-              AND observed_at IS NOT NULL AND fact_json IS NOT NULL AND input_fingerprint = ?
+            WHERE pkg_id = ? AND domain = ? AND input_fingerprint = ? AND observed_at IS NOT NULL
+              AND (pkg_id, domain) IN (SELECT pkg_id, domain FROM observation_facts)
             """,
             (
-                write.input_fingerprint,
                 ts,
                 write.stale_after_sec,
                 ts + write.stale_after_sec,
                 ts,
                 write.next_due_at,
-                pkg_id,
-                write.domain,
+                *key,
                 write.input_fingerprint,
             ),
         )
@@ -597,77 +608,41 @@ def apply_observation_write(
             )
         return False
 
-    if write.kind == "inactive":
-        conn.execute(
-            _UPSERT_OBSERVATION_SQL,
-            (
-                pkg_id,
-                write.domain,
-                write.fact_state,
-                write.inactive_state,
-                write.input_fingerprint,
-                write.input_fingerprint,
-                None,
-                None,
-                0,
-                None,
-                ts,
-                0,
-                write.next_due_at,
-                None,
-                None,
-            ),
-        )
-        return is_fts
+    if write.kind == "failed":
+        if _retain_after_failure(conn, pkg_id, write, ts):
+            return False
+        state = "error"
+    elif write.kind == "inactive":
+        state = write.inactive_state
+    else:
+        state = write.fresh_check_state
 
-    retained = conn.execute(
-        """
-        UPDATE observations
-        SET check_state = 'degraded',
-            attempt_fingerprint = ?,
-            last_attempt_at = ?,
-            failure_count = CASE
-                WHEN attempt_fingerprint = ? THEN failure_count + 1
-                ELSE 1
-            END,
-            next_due_at = ?,
-            last_error = ?
-        WHERE pkg_id = ? AND domain = ? AND fact_json IS NOT NULL
-          AND (? OR input_fingerprint = ?)
-        """,
-        (
-            write.input_fingerprint,
-            ts,
-            write.input_fingerprint,
-            write.next_due_at,
-            write.error,
-            pkg_id,
-            write.domain,
-            int(write.retain_prior_fact),
-            write.input_fingerprint,
-        ),
-    )
-    if retained.rowcount == 1:
-        return False
-
+    observed_at = ts if write.kind == "fresh" else None
+    ttl = 0 if write.kind == "inactive" else write.stale_after_sec
     conn.execute(
         _UPSERT_OBSERVATION_SQL,
         (
-            pkg_id,
-            write.domain,
+            *key,
             write.fact_state,
-            "error",
+            state,
             write.input_fingerprint,
             write.input_fingerprint,
-            None,
-            None,
-            write.stale_after_sec,
-            None,
+            observed_at,
+            observed_at,
+            ttl,
+            ts + ttl if observed_at is not None and ttl else None,
             ts,
-            1,
+            int(state == "error"),
             write.next_due_at,
             write.error,
-            None,
         ),
     )
-    return is_fts
+    if write.fact_json is None:
+        conn.execute("DELETE FROM observation_facts WHERE pkg_id = ? AND domain = ?", key)
+    else:
+        conn.execute(
+            "INSERT INTO observation_facts (pkg_id, domain, fact_json) VALUES (?, ?, ?) "
+            "ON CONFLICT(pkg_id, domain) DO UPDATE SET fact_json = excluded.fact_json",
+            (*key, write.fact_json),
+        )
+    return write.domain in FTS_BEARING_DOMAINS

@@ -38,8 +38,12 @@ from lookout.kernel.inventory import (
 )
 from lookout.kernel.projection import (
     PROJECTION_DOMAIN_COLUMNS,
+    ObsPoll,
     ProjectionCommitResult,
+    SpecInventory,
+    StalePublicationError,
     commit_package_batch,
+    read_synced_head,
 )
 from lookout.kernel.query import (
     EMPTY_FILTERS,
@@ -69,6 +73,7 @@ __all__ = [
     "MAX_SEARCH_LEN",
     "MAX_TARGET_FACETS",
     "MetaState",
+    "ObsPoll",
     "ObservationWrite",
     "PROJECTION_DOMAIN_COLUMNS",
     "PROJECTION_FACET_COLUMNS",
@@ -80,6 +85,8 @@ __all__ = [
     "QueryError",
     "SCHEMA_VERSION",
     "SortOrder",
+    "SpecInventory",
+    "StalePublicationError",
     "StorageError",
     "UpstreamEvidenceWrite",
     "backup_database",
@@ -92,6 +99,7 @@ __all__ = [
     "query_due_dependency_checks",
     "query_packages",
     "read_meta_state",
+    "read_synced_head",
     "read_tx",
     "reconcile_meta_watermarks",
     "sync_catalog_streams",

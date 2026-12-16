@@ -21,12 +21,12 @@ import pytest
 
 from lookout.config import PackagePolicy, PackageRules, ResolvedCatalog, StreamConfig
 from lookout.config.catalog import assemble_resolved_catalog
-from lookout.domains.rpm_spec import SpecFact, decode_spec_fact
 from lookout.domains.rpm_spec.collector import (
     SpecCollectionSummary,
     SpecScheduleConfig,
     collect_stream_specs,
 )
+from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact
 from lookout.kernel import open_writer, sync_catalog_streams
 from lookout.kernel._sandbox_linux import MIN_LANDLOCK_ABI
 from lookout.kernel.sandbox import SandboxConfig, SandboxPool

@@ -7,9 +7,11 @@
 """Lifecycle-isolated SPEC package source inventory and OBS per-target build writes."""
 
 import sqlite3
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from itertools import batched
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -240,39 +242,20 @@ class SourceMutationEffects:
 
 def prune_removed_packages(
     conn: sqlite3.Connection,
-    prune_map: Mapping[str, frozenset[str]],
+    stream_id: str,
+    names: frozenset[str],
     effects: SourceMutationEffects,
-    known_packages: KnownPackageMap,
 ) -> None:
-    """Delete packages absent from authoritative stream SPEC inventories and record lost edges."""
-    cleaned_prune = {
-        require_token(sid, "prune_stream_packages.stream_id"): {
-            require_token(name, "package.name") for name in keep_names
-        }
-        for sid, keep_names in prune_map.items()
-    }
-    if len(cleaned_prune) != len(prune_map):
-        raise StorageError("duplicate stream_id after normalization in prune_stream_packages")
-    for clean_stream, clean_keep in cleaned_prune.items():
-        existing_rows = conn.execute(
-            "SELECT pkg_id, name FROM packages WHERE stream_id = ?",
-            (clean_stream,),
-        ).fetchall()
-        remove_ids: list[int] = []
-        for row in existing_rows:
-            pkg_name = str(row["name"])
-            if pkg_name not in clean_keep:
-                remove_ids.append(int(row["pkg_id"]))
-                known_packages.pop((clean_stream, pkg_name), None)
-        if not remove_ids:
-            continue
-        collect_package_capabilities(
-            conn, remove_ids, effects.changed_provides, effects.changed_requires_topo
-        )
-        for start in range(0, len(remove_ids), SQL_CHUNK_SIZE):
-            chunk = remove_ids[start : start + SQL_CHUNK_SIZE]
-            placeholders = ",".join("?" for _ in chunk)
-            conn.execute(f"DELETE FROM packages WHERE pkg_id IN ({placeholders})", tuple(chunk))
+    """Only the stream's complete SPEC inventory can retire a package."""
+    rows = conn.execute("SELECT pkg_id, name FROM packages WHERE stream_id = ?", (stream_id,))
+    removed = [pid for pid, name in rows if name not in names]
+    if not removed:
+        return
+    collect_package_capabilities(
+        conn, removed, effects.changed_provides, effects.changed_requires_topo
+    )
+    for group in batched(removed, SQL_CHUNK_SIZE, strict=False):
+        conn.execute(f"DELETE FROM packages WHERE pkg_id IN ({','.join('?' * len(group))})", group)
 
 
 def _retain_untouched_capabilities(
@@ -476,39 +459,43 @@ def apply_package_source_write(
     return pkg_id
 
 
+def read_package_builds(
+    conn: sqlite3.Connection, pkg_ids: Iterable[int]
+) -> dict[int, dict[str, str]]:
+    builds: dict[int, dict[str, str]] = defaultdict(dict)
+    for group in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
+        for pkg_id, target, state in conn.execute(
+            f"SELECT pkg_id, target_id, build_state FROM package_builds "
+            f"WHERE pkg_id IN ({','.join('?' * len(group))}) ORDER BY pkg_id, target_id",
+            group,
+        ):
+            builds[pkg_id][target] = state
+    return builds
+
+
 def write_package_build_rows(
     conn: sqlite3.Connection,
     pkg_id: int,
     build: PackageBuildWrite,
+    prior: Mapping[str, str],
 ) -> set[str]:
-    """Persist per-target build rows and return the exact target_ids whose state changed."""
-    changed_targets: set[str] = set()
-    if build.replace_all_targets:
-        if build.target_builds:
-            placeholders = ",".join("?" for _ in build.target_builds)
-            del_rows = conn.execute(
-                f"DELETE FROM package_builds "
-                f"WHERE pkg_id = ? AND target_id NOT IN ({placeholders}) "
-                f"RETURNING target_id",
-                (pkg_id, *build.target_builds.keys()),
-            ).fetchall()
-        else:
-            del_rows = conn.execute(
-                "DELETE FROM package_builds WHERE pkg_id = ? RETURNING target_id",
-                (pkg_id,),
-            ).fetchall()
-        changed_targets.update(str(row[0]) for row in del_rows)
-
-    for target_id, state in build.target_builds.items():
-        cur = conn.execute(
+    """Compare one package update with its snapshot under the write lock."""
+    removed: set[str] = (
+        prior.keys() - build.target_builds.keys() if build.replace_all_targets else set()
+    )
+    if removed:
+        conn.executemany(
+            "DELETE FROM package_builds WHERE pkg_id = ? AND target_id = ?",
+            ((pkg_id, tid) for tid in removed),
+        )
+    changed = {tid for tid, state in build.target_builds.items() if prior.get(tid) != state}
+    if changed:
+        conn.executemany(
             """
             INSERT INTO package_builds (pkg_id, stream_id, target_id, build_state)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(pkg_id, target_id) DO UPDATE SET build_state = excluded.build_state
-            WHERE package_builds.build_state != excluded.build_state
             """,
-            (pkg_id, build.stream_id, target_id, state),
+            ((pkg_id, build.stream_id, tid, build.target_builds[tid]) for tid in changed),
         )
-        if cur.rowcount:
-            changed_targets.add(target_id)
-    return changed_targets
+    return removed | changed

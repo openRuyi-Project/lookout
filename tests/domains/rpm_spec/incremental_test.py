@@ -249,7 +249,7 @@ def test_disagreeing_target_versions_are_order_independent(spec_env: SpecTestEnv
 
 
 def test_non_ascii_patch_commits_survive_git_quotepath_true(spec_env: SpecTestEnv) -> None:
-    from lookout.domains.rpm_spec.collector import query_git_changelogs
+    from lookout.domains.rpm_spec.collector._git import query_git_changelogs
 
     spec_env.git("config", "core.quotePath", "true")
     spec_env.write_spec("pkg0", {"default": {"name": "pkg0", "version": "1.0", "release": "1"}})
@@ -259,3 +259,31 @@ def test_non_ascii_patch_commits_survive_git_quotepath_true(spec_env: SpecTestEn
 
     logs = query_git_changelogs(spec_env.origin, c2, 10, names=["pkg0"])
     assert [entry.commit for entry in logs["pkg0"]] == [c2, c1]
+
+
+def test_patch_evidence_follows_declared_paths_not_shared_git_blobs(spec_env: SpecTestEnv) -> None:
+    shared = b"Subject: Fix CVE-2026-1234\n"
+    spec_env.write_files(
+        {
+            "SPECS/a/CVE-2026-2001.patch": shared,
+            "SPECS/b/fix.patch": shared,
+            "SPECS/b/inactive.patch": b"Subject: CVE-2026-3001\n",
+        }
+    )
+    for name, location in (("a", "CVE-2026-2001.patch"), ("b", "fix.patch")):
+        spec_env.write_spec(
+            name,
+            {
+                "default": {
+                    "name": name,
+                    "version": "1.0",
+                    "release": "1",
+                    "patches": [{"number": 0, "location": location}],
+                }
+            },
+        )
+    spec_env.commit("Share a patch body under distinct filenames")
+    spec_env.collect(now=100)
+
+    assert spec_env.fact("a").patch_cves == ("CVE-2026-1234", "CVE-2026-2001")
+    assert spec_env.fact("b").patch_cves == ("CVE-2026-1234",)

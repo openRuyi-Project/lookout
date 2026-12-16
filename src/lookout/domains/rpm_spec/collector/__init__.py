@@ -9,7 +9,8 @@
 import concurrent.futures
 import re
 import sqlite3
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -25,7 +26,7 @@ from lookout.domains.rpm_spec.collector._git import (
     batch_read_blobs,
     fetch_stream_repo,
     is_commit_ancestor,
-    parse_git_log_stream,
+    iter_blob_groups,
     query_git_changelogs,
     resolve_branch_commit,
     scan_specs_tree,
@@ -48,7 +49,13 @@ from lookout.domains.rpm_spec.models import (
 from lookout.kernel.db import now_sec, read_tx
 from lookout.kernel.evidence import ObservationWrite
 from lookout.kernel.inventory import CapabilitySpec, PackageSourceWrite
-from lookout.kernel.projection import ProjectionCommitResult, commit_package_batch
+from lookout.kernel.projection import (
+    ProjectionCommitResult,
+    SpecInventory,
+    StalePublicationError,
+    commit_package_batch,
+    read_synced_head,
+)
 from lookout.kernel.sandbox import (
     MAX_LOCAL_SOURCES,
     MAX_MACRO_FILES,
@@ -164,8 +171,8 @@ class _TargetOutcomes:
 @dataclass(frozen=True, slots=True)
 class _SucceededEval:
     cand: _EvalCandidate
-    spec_bytes: bytes
-    eval_res: SpecEvalResult
+    spec_sha256: str
+    changelog_cves: tuple[str, ...]
     outcomes: _TargetOutcomes
 
 
@@ -322,31 +329,26 @@ def _compute_pkg_fingerprint(
 
 def _read_existing_stream_state(
     conn: sqlite3.Connection,
-    stream_id: str,
+    stream: StreamConfig,
+    catalog: ResolvedCatalog,
 ) -> tuple[str | None, dict[str, _StoredPkgState]]:
-    """Read lightweight scheduling state without loading multi-KB fact_json overflow pages."""
+    """Capture the publication anchor before resolving the Git branch."""
     with read_tx(conn):
-        stream_row = conn.execute(
-            "SELECT git_head_commit FROM streams WHERE stream_id = ?", (stream_id,)
-        ).fetchone()
-        if stream_row is None:
-            raise SpecCollectError(
-                f"stream {stream_id!r} is not synced in SQLite; call sync_catalog_streams first"
-            )
-        prior_head = (
-            None if stream_row["git_head_commit"] is None else str(stream_row["git_head_commit"])
-        )
+        try:
+            prior_head = read_synced_head(conn, catalog, stream.stream_id)
+        except StalePublicationError as err:
+            raise SpecCollectError(str(err)) from err
         rows = conn.execute(
             """
             SELECT p.name, p.spec_commit,
                    o.check_state, o.fact_state, o.attempt_fingerprint,
                    o.failure_count, o.next_due_at
             FROM packages AS p
-            LEFT JOIN observations AS o
+            LEFT JOIN observation_checks AS o
               ON o.pkg_id = p.pkg_id AND o.domain = 'rpm_spec'
             WHERE p.stream_id = ?
             """,
-            (stream_id,),
+            (stream.stream_id,),
         ).fetchall()
 
     stored = {
@@ -405,9 +407,9 @@ def _plan_stream_candidates(
     skipped_fresh = 0
 
     for pkg_name, pkg_tree in pkg_trees.items():
-        policy = catalog.policy_for(pkg_name, run.stream.stream_id)
+        policy = catalog.declared_policy_for(pkg_name, run.stream.stream_id)
         local_sources, cfg_err = _extract_configured_local_sources(
-            policy.monitors.get(SPEC_DOMAIN_ID)
+            policy.monitors.get(SPEC_DOMAIN_ID) if policy is not None else None
         )
         pkg_fp = _compute_pkg_fingerprint(run.env_digest, pkg_tree, local_sources, cfg_err)
         existing = stored.get(pkg_name)
@@ -469,91 +471,6 @@ def _resolve_succeeded_changelogs(
         return None, str(err)
 
 
-def _build_eval_request_for_candidate(
-    run: _SyncRun,
-    cand: _EvalCandidate,
-    blobs: Mapping[str, bytes],
-    oversized: set[str],
-) -> tuple[SpecEvalRequest | None, str | None]:
-    if cand.config_error is not None:
-        return None, cand.config_error
-    if cand.tree.invalid_spec_reason is not None or cand.tree.spec_entry is None:
-        return None, cand.tree.invalid_spec_reason or "SPEC not found in clone"
-    spec_oid = cand.tree.spec_entry.oid
-    if spec_oid in oversized:
-        return None, "SPEC file exceeds MAX_SPEC_BYTES"
-    spec_bytes = blobs.get(spec_oid)
-    if spec_bytes is None:
-        return None, "SPEC blob unavailable"
-
-    local_inputs: list[LocalSourceInput] = []
-    for filename in cand.local_sources:
-        entry = cand.tree.by_rel_path.get(filename)
-        if entry is None or entry.mode not in REGULAR_GIT_MODES or entry.obj_type != "blob":
-            return None, "configured local SPEC source is not a regular Git file"
-        if entry.oid in oversized or entry.oid not in blobs:
-            return None, "configured local SPEC source unavailable or exceeds MAX_SPEC_BYTES"
-        local_inputs.append(LocalSourceInput(filename=filename, content=blobs[entry.oid]))
-
-    try:
-        req = SpecEvalRequest(
-            spec_bytes, run.sandbox_targets, run.stream_macros, tuple(local_inputs)
-        )
-    except SandboxInputError as err:
-        return None, str(err)
-    return req, None
-
-
-def _prepare_candidate_requests(
-    run: _SyncRun,
-    candidates: Sequence[_EvalCandidate],
-) -> tuple[list[tuple[_EvalCandidate, SpecEvalRequest]], list[tuple[_EvalCandidate, str]]]:
-    needed_oids: list[str] = []
-    for cand in candidates:
-        if cand.config_error is None and cand.tree.spec_entry is not None:
-            needed_oids.append(cand.tree.spec_entry.oid)
-            for fname in cand.local_sources:
-                loc = cand.tree.by_rel_path.get(fname)
-                if loc is not None and loc.obj_type == "blob":
-                    needed_oids.append(loc.oid)
-
-    blobs, oversized = batch_read_blobs(run.repo_dir, needed_oids, git_bin=run.git_bin)
-    prepared: list[tuple[_EvalCandidate, SpecEvalRequest]] = []
-    pre_failed: list[tuple[_EvalCandidate, str]] = []
-    for cand in candidates:
-        req, err = _build_eval_request_for_candidate(run, cand, blobs, oversized)
-        if req is not None:
-            prepared.append((cand, req))
-        else:
-            pre_failed.append((cand, err or "SPEC input validation failed"))
-    return prepared, pre_failed
-
-
-def _evaluate_requests(
-    sandbox: SandboxPool,
-    prepared: Sequence[tuple[_EvalCandidate, SpecEvalRequest]],
-) -> list[tuple[_EvalCandidate, SpecEvalRequest, SpecEvalResult | str]]:
-    if not prepared:
-        return []
-
-    def _run_one(req: SpecEvalRequest) -> SpecEvalResult | str:
-        try:
-            return sandbox.evaluate(req)
-        except SandboxInputError as err:
-            return str(err)
-        except SandboxError as err:
-            raise SpecCollectError(str(err)) from err
-
-    workers = min(sandbox.config.max_workers, len(prepared))
-    if workers <= 1:
-        return [(cand, req, _run_one(req)) for cand, req in prepared]
-    with concurrent.futures.ThreadPoolExecutor(
-        max_workers=workers, thread_name_prefix="rpm-spec-eval"
-    ) as pool:
-        futs = [(cand, req, pool.submit(_run_one, req)) for cand, req in prepared]
-        return [(cand, req, fut.result()) for cand, req, fut in futs]
-
-
 def _regular_blob_entry(tree: PackageTree, filename: str) -> TreeEntry | None:
     entry = tree.by_rel_path.get(filename)
     if entry is not None and entry.mode in REGULAR_GIT_MODES and entry.obj_type == "blob":
@@ -561,22 +478,99 @@ def _regular_blob_entry(tree: PackageTree, filename: str) -> TreeEntry | None:
     return None
 
 
-def _collect_succeeded_patch_oids(succeeded_items: Sequence[_SucceededEval]) -> list[str]:
-    oids: list[str] = []
-    for item in succeeded_items:
-        for out in item.outcomes.succeeded.values():
-            for patch in out.patches:
-                entry = _regular_blob_entry(item.cand.tree, location_basename(patch.location))
-                if entry is not None:
-                    oids.append(entry.oid)
-    return oids
+def _build_eval_request_for_candidate(
+    run: _SyncRun,
+    cand: _EvalCandidate,
+    blobs: Mapping[str, bytes],
+    oversized: set[str],
+) -> SpecEvalRequest:
+    if cand.config_error is not None:
+        raise SandboxInputError(cand.config_error)
+    if cand.tree.invalid_spec_reason is not None or cand.tree.spec_entry is None:
+        raise SandboxInputError(cand.tree.invalid_spec_reason or "SPEC not found in clone")
+    spec_oid = cand.tree.spec_entry.oid
+    if spec_oid in oversized:
+        raise SandboxInputError("SPEC file exceeds MAX_SPEC_BYTES")
+    spec_bytes = blobs.get(spec_oid)
+    if spec_bytes is None:
+        raise SandboxInputError("SPEC blob unavailable")
+
+    local_inputs: list[LocalSourceInput] = []
+    for filename in cand.local_sources:
+        entry = _regular_blob_entry(cand.tree, filename)
+        if entry is None:
+            raise SandboxInputError("configured local SPEC source is not a regular Git file")
+        if entry.oid in oversized or entry.oid not in blobs:
+            raise SandboxInputError(
+                "configured local SPEC source unavailable or exceeds MAX_SPEC_BYTES"
+            )
+        local_inputs.append(LocalSourceInput(filename=filename, content=blobs[entry.oid]))
+
+    return SpecEvalRequest(spec_bytes, run.sandbox_targets, run.stream_macros, tuple(local_inputs))
 
 
-def _count_relations(eval_out: TargetSpecEvaluation) -> tuple[int, int, int]:
-    counts = {"provides": 0, "requires_build": 0, "requires_run": 0}
-    for cap in eval_out.capabilities:
-        counts[cap.relation] += 1
-    return counts["provides"], counts["requires_build"], counts["requires_run"]
+type _Evaluation = tuple[bytes, SpecEvalResult] | str
+
+
+def _evaluate_requests(
+    run: _SyncRun,
+    candidates: Sequence[_EvalCandidate],
+    sandbox: SandboxPool,
+) -> Iterator[tuple[_EvalCandidate, _Evaluation]]:
+    needed_oids: list[str] = []
+    for cand in candidates:
+        if cand.config_error is None and cand.tree.spec_entry is not None:
+            needed_oids.append(cand.tree.spec_entry.oid)
+            for fname in cand.local_sources:
+                loc = _regular_blob_entry(cand.tree, fname)
+                if loc is not None:
+                    needed_oids.append(loc.oid)
+
+    blobs, oversized = batch_read_blobs(run.repo_dir, needed_oids, git_bin=run.git_bin)
+
+    def _run_one(cand: _EvalCandidate) -> _Evaluation:
+        try:
+            req = _build_eval_request_for_candidate(run, cand, blobs, oversized)
+            return req.spec_bytes, sandbox.evaluate(req)
+        except SandboxInputError as err:
+            return str(err)
+        except SandboxError as err:
+            raise SpecCollectError(str(err)) from err
+
+    workers = min(sandbox.config.max_workers, len(candidates))
+    if workers <= 1:
+        for cand in candidates:
+            yield cand, _run_one(cand)
+        return
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="rpm-spec-eval"
+    ) as pool:
+        results = pool.map(_run_one, candidates, buffersize=2 * workers)
+        yield from zip(candidates, results, strict=True)
+
+
+def _collect_patch_cves(
+    run: _SyncRun, succeeded: Sequence[_SucceededEval]
+) -> dict[str, tuple[str, ...]]:
+    # Filenames are package-local evidence; identical Git blobs share only their header.
+    owners: dict[str, set[str]] = defaultdict(set)
+    cves: dict[str, set[str]] = defaultdict(set)
+    for item in succeeded:
+        locations = {
+            patch.location for out in item.outcomes.succeeded.values() for patch in out.patches
+        }
+        for location in locations:
+            cves[item.cand.name].update(extract_cve_ids(location))
+            entry = _regular_blob_entry(item.cand.tree, location_basename(location))
+            if entry is not None:
+                owners[entry.oid].add(item.cand.name)
+
+    for blobs, _ in iter_blob_groups(run.repo_dir, owners, git_bin=run.git_bin):
+        for oid, blob in blobs.items():
+            header_cves = extract_patch_header_cves(blob)
+            for name in owners[oid]:
+                cves[name].update(header_cves)
+    return {name: tuple(sorted(ids)) for name, ids in cves.items()}
 
 
 def _summarize_target_outcomes(
@@ -600,7 +594,7 @@ def _summarize_target_outcomes(
             and is_usable_rpm_version(outcome.version)
         ):
             succeeded[tid] = outcome
-            prov_c, req_b_c, req_r_c = _count_relations(outcome)
+            counts = Counter(cap.relation for cap in outcome.capabilities)
             summaries[tid] = TargetSpecSummary(
                 target_id=tid,
                 architecture=outcome.architecture,
@@ -612,9 +606,9 @@ def _summarize_target_outcomes(
                 check_excerpt=outcome.check_excerpt,
                 patches=tuple(SpecFileRef(p.number, p.location) for p in outcome.patches),
                 subpackages=outcome.subpackages,
-                provides_count=prov_c,
-                requires_build_count=req_b_c,
-                requires_run_count=req_r_c,
+                provides_count=counts["provides"],
+                requires_build_count=counts["requires_build"],
+                requires_run_count=counts["requires_run"],
             )
         else:
             err_text = (
@@ -628,24 +622,10 @@ def _summarize_target_outcomes(
     return _TargetOutcomes(MappingProxyType(succeeded), MappingProxyType(summaries))
 
 
-def _extract_active_patch_cves(
-    tree: PackageTree,
-    succeeded: Mapping[str, TargetSpecEvaluation],
-    patch_blobs: Mapping[str, bytes],
-) -> set[str]:
-    found: set[str] = set()
-    for out in succeeded.values():
-        for patch in out.patches:
-            found.update(extract_cve_ids(patch.location))
-            p_entry = _regular_blob_entry(tree, location_basename(patch.location))
-            if p_entry is not None and p_entry.oid in patch_blobs:
-                found.update(extract_patch_header_cves(patch_blobs[p_entry.oid]))
-    return found
-
-
 def _collect_target_artifacts(
     succeeded: Mapping[str, TargetSpecEvaluation],
 ) -> tuple[tuple[CapabilitySpec, ...], tuple[str, ...], tuple[SpecFileRef, ...]]:
+    # Only the package display is a union. Dependency edges retain the evaluated target.
     all_caps: list[CapabilitySpec] = []
     subpackages_union: set[str] = set()
     sources_union: set[tuple[int, str]] = set()
@@ -672,18 +652,17 @@ def _consensus_str(
 def _build_spec_fact_and_caps(
     run: _SyncRun,
     item: _SucceededEval,
-    patch_blobs: Mapping[str, bytes],
+    patch_cves: tuple[str, ...],
     changelog: tuple[SpecChangelogEntry, ...] | None,
 ) -> tuple[SpecFact, tuple[CapabilitySpec, ...]]:
     succeeded = item.outcomes.succeeded
-    evals = tuple(succeeded.values())
+    evals = succeeded.values()
     all_caps, subpackages, sources = _collect_target_artifacts(succeeded)
-    patch_cves_set = _extract_active_patch_cves(item.cand.tree, succeeded, patch_blobs)
-    regular_paths = [
+    regular_paths = (
         e.rel_path
         for e in item.cand.tree.entries
         if e.mode in REGULAR_GIT_MODES and e.obj_type == "blob"
-    ]
+    )
     lockfiles, vendor_artifacts, bundled_provides = detect_bundling_signals(
         item.cand.name,
         regular_paths,
@@ -693,7 +672,7 @@ def _build_spec_fact_and_caps(
     assert item.cand.tree.spec_entry is not None
     fact = SpecFact(
         spec_path=f"SPECS/{item.cand.name}/{item.cand.tree.spec_entry.rel_path}",
-        spec_sha256=item.eval_res.spec_sha256,
+        spec_sha256=item.spec_sha256,
         spec_commit=run.head_commit,
         name=_consensus_str(evals, lambda o: o.name) or item.cand.name,
         version=_consensus_str(evals, lambda o: o.version),
@@ -706,8 +685,8 @@ def _build_spec_fact_and_caps(
         go_module=_consensus_str(evals, lambda o: o.go_module),
         sources=sources,
         subpackages=subpackages,
-        patch_cves=tuple(sorted(patch_cves_set)),
-        changelog_cves=extract_spec_changelog_cves(item.spec_bytes),
+        patch_cves=patch_cves,
+        changelog_cves=item.changelog_cves,
         lockfiles=lockfiles,
         vendor_artifacts=vendor_artifacts,
         bundled_provides=bundled_provides,
@@ -734,9 +713,7 @@ def _make_failed_writes(
     if existing is None:
         src_write: PackageSourceWrite | None = PackageSourceWrite(run.stream.stream_id, cand.name)
     elif prior_failures == 0 or excluded_targets:
-        # First failure under a new input/target digest prunes retired stream targets and
-        # revokes excluded targets; repeated retries of that identical digest skip rescanning
-        # unless a newly returned target summary explicitly excludes a target.
+        # A failed parse cannot revoke a target; explicit exclusions and removals can.
         src_write = PackageSourceWrite.revoke_targets(
             stream_id=run.stream.stream_id,
             name=cand.name,
@@ -785,11 +762,11 @@ def _make_not_applicable_writes(
 def _assemble_succeeded_package(
     run: _SyncRun,
     item: _SucceededEval,
-    patch_blobs: Mapping[str, bytes],
+    patch_cves: tuple[str, ...],
     changelog: tuple[SpecChangelogEntry, ...] | None,
     history_error: str | None,
-) -> tuple[PackageSourceWrite, ObservationWrite, SpecFactState]:
-    fact, caps = _build_spec_fact_and_caps(run, item, patch_blobs, changelog)
+) -> tuple[PackageSourceWrite, ObservationWrite]:
+    fact, caps = _build_spec_fact_and_caps(run, item, patch_cves, changelog)
     is_complete = item.outcomes.first_error is None
     fact_state: SpecFactState = "ok" if is_complete else "partial"
     next_due = (
@@ -820,55 +797,7 @@ def _assemble_succeeded_package(
         next_due_at=next_due,
         error=history_error,
     )
-    return src_write, obs_write, fact_state
-
-
-def _record_failed_candidate(
-    run: _SyncRun,
-    cand: _EvalCandidate,
-    reason: str,
-    excluded_targets: frozenset[str],
-    sources_out: list[PackageSourceWrite],
-    obs_out: list[ObservationWrite],
-) -> None:
-    src_w, obs_w = _make_failed_writes(run, cand, reason, excluded_targets)
-    if src_w is not None:
-        sources_out.append(src_w)
-    obs_out.append(obs_w)
-
-
-def _triage_evaluated_batch(
-    run: _SyncRun,
-    pre_failed: Sequence[tuple[_EvalCandidate, str]],
-    evaluated: Sequence[tuple[_EvalCandidate, SpecEvalRequest, SpecEvalResult | str]],
-    sources_out: list[PackageSourceWrite],
-    obs_out: list[ObservationWrite],
-) -> tuple[list[_SucceededEval], int]:
-    succeeded_items: list[_SucceededEval] = []
-    failed_count = 0
-    for cand, reason in pre_failed:
-        _record_failed_candidate(run, cand, reason, frozenset(), sources_out, obs_out)
-        failed_count += 1
-
-    for cand, req, res_or_err in evaluated:
-        if isinstance(res_or_err, str) or res_or_err.worker_error is not None:
-            err = res_or_err if isinstance(res_or_err, str) else (res_or_err.worker_error or "")
-            _record_failed_candidate(run, cand, err, frozenset(), sources_out, obs_out)
-            failed_count += 1
-            continue
-        outcomes = _summarize_target_outcomes(run.stream, res_or_err)
-        if outcomes.succeeded:
-            succeeded_items.append(_SucceededEval(cand, req.spec_bytes, res_or_err, outcomes))
-        elif outcomes.first_error is None:
-            na_src, na_obs = _make_not_applicable_writes(run, cand)
-            sources_out.append(na_src)
-            obs_out.append(na_obs)
-        else:
-            _record_failed_candidate(
-                run, cand, outcomes.first_error, outcomes.resolved_targets, sources_out, obs_out
-            )
-            failed_count += 1
-    return succeeded_items, failed_count
+    return src_write, obs_write
 
 
 def _execute_evaluations(
@@ -880,30 +809,53 @@ def _execute_evaluations(
 ) -> tuple[list[PackageSourceWrite], list[ObservationWrite], int, int]:
     if not candidates:
         return [], [], 0, 0
-    prepared, pre_failed = _prepare_candidate_requests(run, candidates)
-    evaluated = _evaluate_requests(sandbox, prepared)
-
     sources_out: list[PackageSourceWrite] = []
     obs_out: list[ObservationWrite] = []
-    succeeded_items, failed_count = _triage_evaluated_batch(
-        run, pre_failed, evaluated, sources_out, obs_out
-    )
+    succeeded: list[_SucceededEval] = []
 
-    partial_count = 0
-    if succeeded_items:
-        patch_oids = _collect_succeeded_patch_oids(succeeded_items)
-        patch_blobs, _ = batch_read_blobs(run.repo_dir, patch_oids, git_bin=run.git_bin)
-        changelogs, history_err = _resolve_succeeded_changelogs(
-            run, succeeded_items, authoritative_count=authoritative_count
-        )
-        for item in succeeded_items:
-            pkg_log = None if changelogs is None else changelogs.get(item.cand.name, ())
-            src_w, obs_w, state_label = _assemble_succeeded_package(
-                run, item, patch_blobs, pkg_log, history_err
+    def fail(cand: _EvalCandidate, error: str, excluded: frozenset[str] = frozenset()) -> None:
+        source, observation = _make_failed_writes(run, cand, error, excluded)
+        if source is not None:
+            sources_out.append(source)
+        obs_out.append(observation)
+
+    for cand, evaluation in _evaluate_requests(run, candidates, sandbox):
+        if isinstance(evaluation, str):
+            fail(cand, evaluation)
+            continue
+        spec_bytes, result = evaluation
+        if result.worker_error is not None:
+            fail(cand, result.worker_error)
+            continue
+        outcomes = _summarize_target_outcomes(run.stream, result)
+        if outcomes.succeeded:
+            succeeded.append(
+                _SucceededEval(
+                    cand, result.spec_sha256, extract_spec_changelog_cves(spec_bytes), outcomes
+                )
             )
-            sources_out.append(src_w)
-            obs_out.append(obs_w)
-            partial_count += int(state_label == "partial")
+        elif (reason := outcomes.first_error) is not None:
+            fail(cand, reason, outcomes.resolved_targets)
+        else:
+            source, observation = _make_not_applicable_writes(run, cand)
+            sources_out.append(source)
+            obs_out.append(observation)
+
+    if succeeded:
+        patch_cves = _collect_patch_cves(run, succeeded)
+        changelogs, history_err = _resolve_succeeded_changelogs(
+            run, succeeded, authoritative_count=authoritative_count
+        )
+        for item in succeeded:
+            pkg_log = None if changelogs is None else changelogs.get(item.cand.name, ())
+            source, observation = _assemble_succeeded_package(
+                run, item, patch_cves.get(item.cand.name, ()), pkg_log, history_err
+            )
+            sources_out.append(source)
+            obs_out.append(observation)
+
+    failed_count = sum(obs.kind == "failed" for obs in obs_out)
+    partial_count = sum(obs.fact_state == "partial" for obs in obs_out)
 
     return sources_out, obs_out, failed_count, partial_count
 
@@ -926,13 +878,15 @@ def collect_stream_specs(
     if stream is None:
         raise SpecCollectError(f"unknown stream_id {stream_id!r} in ResolvedCatalog")
 
+    prior_head, stored = _read_existing_stream_state(conn, stream, catalog)
     sandbox_targets = _build_sandbox_targets(stream, target_macros)
     if fetch_remote:
         fetch_stream_repo(repo_dir, stream, git_bin=git_bin)
 
     head_commit = resolve_branch_commit(repo_dir, stream.git_branch, git_bin=git_bin)
-    prior_head, stored = _read_existing_stream_state(conn, stream_id)
     pkg_trees, all_dir_entries = scan_specs_tree(repo_dir, head_commit, git_bin=git_bin)
+    if not pkg_trees:
+        raise SpecCollectError("empty SPEC inventory cannot authorize automatic pruning")
     stream_macros = load_stream_macros(
         repo_dir, stream.spec_macro_packages, all_dir_entries, git_bin=git_bin
     )
@@ -968,14 +922,18 @@ def collect_stream_specs(
 
     commit_res: ProjectionCommitResult | None = None
     if sources_out or all_obs or pruned_count > 0 or head_changed:
-        commit_res = commit_package_batch(
-            conn,
-            sources=sources_out,
-            observations=all_obs,
-            prune_stream_packages={stream_id: authoritative_names} if pruned_count > 0 else None,
-            stream_git_heads={stream_id: head_commit} if head_changed else None,
-            now=run.ts,
-        )
+        try:
+            commit_res = commit_package_batch(
+                conn,
+                sources=sources_out,
+                observations=all_obs,
+                publication=SpecInventory(
+                    stream_id, catalog, prior_head, head_commit, authoritative_names
+                ),
+                now=run.ts,
+            )
+        except StalePublicationError as err:
+            raise SpecCollectError(f"publication scope changed: {err}") from err
 
     return SpecCollectionSummary(
         stream_id=stream_id,
@@ -993,20 +951,8 @@ def collect_stream_specs(
 
 
 __all__ = [
-    "DEFAULT_SPEC_SCHEDULE",
-    "PackageTree",
-    "SPEC_COLLECTOR_VERSION",
     "SpecCollectError",
     "SpecCollectionSummary",
     "SpecScheduleConfig",
-    "TreeEntry",
-    "batch_read_blobs",
     "collect_stream_specs",
-    "fetch_stream_repo",
-    "is_commit_ancestor",
-    "load_stream_macros",
-    "parse_git_log_stream",
-    "query_git_changelogs",
-    "resolve_branch_commit",
-    "scan_specs_tree",
 ]

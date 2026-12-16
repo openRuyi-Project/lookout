@@ -12,9 +12,11 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from itertools import batched, chain
 from types import MappingProxyType
 from typing import Any, Final, cast
 
+from lookout.config import ResolvedCatalog
 from lookout.kernel.db import (
     SQL_CHUNK_SIZE,
     StorageError,
@@ -36,11 +38,16 @@ from lookout.kernel.dependency import (
     refresh_upstream_reverse_dep_counts,
 )
 from lookout.kernel.evidence import (
+    FTS_BEARING_DOMAINS,
     KnownPackageMap,
     ObservationWrite,
+    PackageKey,
     UpstreamEvidenceWrite,
     apply_observation_write,
     apply_upstream_write,
+    check_upstream_keys,
+    load_package_anchors,
+    require_unique,
     resolve_target_precondition,
 )
 from lookout.kernel.inventory import (
@@ -49,8 +56,11 @@ from lookout.kernel.inventory import (
     SourceMutationEffects,
     apply_package_source_write,
     prune_removed_packages,
+    read_package_builds,
     write_package_build_rows,
 )
+
+type _ObsGates = dict[PackageKey, tuple[bool, str | None]]
 
 _CASCADE_DOMAINS: Final[frozenset[str]] = frozenset({"rpm_spec", "obs_build"})
 
@@ -85,6 +95,46 @@ ON CONFLICT(pkg_id) DO UPDATE SET
     has_check_error = excluded.has_check_error, min_stale_at = excluded.min_stale_at,
     updated_at = excluded.updated_at, summary_json = excluded.summary_json
 """
+
+
+class StalePublicationError(StorageError):
+    """The snapshot no longer authorizes this batch. Replan against the current stream."""
+
+
+@dataclass(frozen=True, slots=True)
+class SpecInventory:
+    """One complete Git inventory. None means the stream has no recorded HEAD yet."""
+
+    stream_id: str
+    catalog: ResolvedCatalog
+    previous_head: str | None
+    head: str
+    names: frozenset[str]
+
+    def __post_init__(self) -> None:
+        if self.head != require_token(self.head, "Git HEAD"):
+            raise StorageError("noncanonical Git HEAD")
+        if type(self.names) is not frozenset:
+            raise StorageError("SPEC inventory requires a frozen set of names")
+        if any(name != require_token(name, "package.name") for name in self.names):
+            raise StorageError("noncanonical name in SPEC inventory")
+
+
+@dataclass(frozen=True, slots=True)
+class ObsPoll:
+    """One OBS poll has no authority over inventory or Git checkpoints."""
+
+    stream_id: str
+    catalog: ResolvedCatalog
+
+    def check_snapshots(
+        self, builds: Sequence[PackageBuildWrite], observations: Sequence[ObservationWrite]
+    ) -> None:
+        snapshots = {b.name for b in builds if b.replace_all_targets}
+        if len(snapshots) != len(builds):
+            raise StorageError("OBS poll requires full target snapshots")
+        if any(w.kind == "fresh" and w.name not in snapshots for w in observations):
+            raise StorageError("fresh OBS fact without target snapshot")
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,61 +312,47 @@ def _materialize_chunk(
     params = tuple(chunk_ids)
 
     pkg_rows = conn.execute(
-        f"SELECT pkg_id, stream_id, name, has_bundled_vendor, buildsystem, "
-        f"spec_commit, packaged_version, packaged_release "
-        f"FROM packages WHERE pkg_id IN ({placeholders})",
+        f"""
+        SELECT p.pkg_id, p.stream_id, p.name, p.has_bundled_vendor, p.buildsystem,
+               p.spec_commit, p.packaged_version, p.packaged_release, v.reverse_dep_count
+        FROM packages p LEFT JOIN package_projection v USING (pkg_id)
+        WHERE p.pkg_id IN ({placeholders})
+        """,
         params,
     ).fetchall()
     if not pkg_rows:
         return 0
 
-    existing_rev_counts = {
-        int(row[0]): int(row[1])
-        for row in conn.execute(
-            f"SELECT pkg_id, reverse_dep_count FROM package_projection "
-            f"WHERE pkg_id IN ({placeholders})",
-            params,
-        )
-    }
-    rev_counts = dict(existing_rev_counts)
-    need_rev_query = [
-        int(r["pkg_id"])
-        for r in pkg_rows
-        if int(r["pkg_id"]) in rev_dep_dirty_pkgs or int(r["pkg_id"]) not in rev_counts
-    ]
-    if need_rev_query:
-        fresh = query_reverse_dep_counts(conn, need_rev_query)
-        rev_counts.update((pid, fresh.get(pid, 0)) for pid in need_rev_query)
-        rev_count_computed_pkgs.update(need_rev_query)
+    # A missing projection has neither a reusable degree nor a reliable search index.
+    missing = {int(r["pkg_id"]) for r in pkg_rows if r["reverse_dep_count"] is None}
+    rebuild_fts = missing | dirty_fts_pkgs.intersection(chunk_ids)
+    recount = missing | rev_dep_dirty_pkgs.intersection(chunk_ids)
+    rev_counts = query_reverse_dep_counts(conn, sorted(recount)) if recount else {}
+    rev_count_computed_pkgs.update(recount)
 
+    # Only version contributes a payload field outside the full-text index.
+    payloads = tuple(FTS_BEARING_DOMAINS) if rebuild_fts else ("upstream_version",)
     obs_by_pkg: dict[int, list[sqlite3.Row]] = defaultdict(list)
     for row in conn.execute(
-        f"SELECT pkg_id, domain, fact_state, check_state, stale_at, fact_json "
+        f"SELECT pkg_id, domain, fact_state, check_state, stale_at, "
+        f"CASE WHEN domain IN ({','.join('?' * len(payloads))}) THEN fact_json END AS fact_json "
         f"FROM observations WHERE pkg_id IN ({placeholders}) ORDER BY pkg_id, domain",
-        params,
+        (*payloads, *params),
     ):
         obs_by_pkg[int(row["pkg_id"])].append(row)
 
-    builds_by_pkg: dict[int, dict[str, str]] = defaultdict(dict)
-    for row in conn.execute(
-        f"SELECT pkg_id, target_id, build_state "
-        f"FROM package_builds WHERE pkg_id IN ({placeholders}) ORDER BY pkg_id, target_id",
-        params,
-    ):
-        builds_by_pkg[int(row["pkg_id"])][str(row["target_id"])] = str(row["build_state"])
-
+    builds_by_pkg = read_package_builds(conn, chunk_ids)
     proj_rows: list[tuple[Any, ...]] = []
     fts_rows: list[tuple[Any, ...]] = []
     for pkg_row in pkg_rows:
         pid = int(pkg_row["pkg_id"])
-        need_fts = pid in dirty_fts_pkgs or pid not in existing_rev_counts
         p_tuple, f_tuple = _build_projection_row(
             pkg_row,
             obs_by_pkg.get(pid, ()),
             builds_by_pkg.get(pid, {}),
-            rev_counts.get(pid, 0),
+            rev_counts.get(pid, 0) if pid in recount else pkg_row["reverse_dep_count"],
             ts,
-            need_fts=need_fts,
+            need_fts=pid in rebuild_fts,
         )
         proj_rows.append(p_tuple)
         if f_tuple is not None:
@@ -332,22 +368,60 @@ def _materialize_chunk(
     return len(proj_rows)
 
 
+def _renew_projection_clocks(
+    conn: sqlite3.Connection,
+    pkg_ids: set[int],
+    observations: Sequence[ObservationWrite],
+    ts: int,
+) -> set[int]:
+    """A healthy single-domain heartbeat changes time, not facts, targets or search terms."""
+    domain = observations[0].domain
+    if domain not in PROJECTION_DOMAIN_COLUMNS or any(
+        o.kind != "revalidated" or o.domain != domain for o in observations
+    ):
+        return set()
+
+    # Take both clocks from the actual writes, including different TTLs within the batch.
+    path = f"$.domains.{domain}"
+    renewed: set[int] = set()
+    for group in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
+        rows = conn.execute(
+            f"""
+            UPDATE package_projection
+            SET updated_at = ?, (min_stale_at, summary_json) = (
+                SELECT min(stale_at),
+                       json_set(summary_json, ?, max(stale_at) FILTER (WHERE domain = ?))
+                FROM observation_checks WHERE pkg_id = package_projection.pkg_id
+            )
+            WHERE pkg_id IN ({",".join("?" * len(group))})
+              AND json_extract(summary_json, ?) = 'ok'
+            RETURNING pkg_id
+            """,
+            (ts, path + ".stale_at", domain, *group, path + ".check_state"),
+        )
+        renewed.update(row[0] for row in rows)
+    return renewed
+
+
 def materialize_packages(
     conn: sqlite3.Connection,
-    pkg_ids: set[int] | Sequence[int],
+    pkg_ids: set[int],
     ts: int,
     *,
+    renewals: Sequence[ObservationWrite] = (),
     dirty_fts_pkgs: set[int] | frozenset[int] = frozenset(),
     rev_dep_dirty_pkgs: set[int] | frozenset[int] = frozenset(),
 ) -> tuple[int, set[int]]:
     """Materialize package_projection rows and return (count, exact_rev_dep_computed_ids)."""
-    ordered = sorted(pkg_ids)
-    total = 0
+    # Missing projections take the normal rebuild path, including FTS and reverse counts.
+    renewed: set[int] = _renew_projection_clocks(conn, pkg_ids, renewals, ts) if renewals else set()
+    ordered = sorted(pkg_ids - renewed)
+    total = len(renewed)
     rev_count_computed: set[int] = set()
-    for start in range(0, len(ordered), SQL_CHUNK_SIZE):
+    for chunk in batched(ordered, SQL_CHUNK_SIZE, strict=False):
         total += _materialize_chunk(
             conn,
-            ordered[start : start + SQL_CHUNK_SIZE],
+            chunk,
             ts,
             dirty_fts_pkgs=dirty_fts_pkgs,
             rev_dep_dirty_pkgs=rev_dep_dirty_pkgs,
@@ -356,95 +430,38 @@ def materialize_packages(
     return total, rev_count_computed
 
 
-def _check_unique_batch_build_targets(builds: Sequence[PackageBuildWrite]) -> None:
-    seen_targets: dict[tuple[str, str], set[str]] = defaultdict(set)
-    full_snapshots: set[tuple[str, str]] = set()
-    for b_write in builds:
-        key = (b_write.stream_id, b_write.name)
-        prior = seen_targets[key]
-        if key in full_snapshots or (b_write.replace_all_targets and prior):
-            raise StorageError(f"conflicting PackageBuildWrite snapshot scope for {key!r}")
-        if not prior.isdisjoint(b_write.target_builds):
-            raise StorageError(f"duplicate target_id in PackageBuildWrite batch for {key!r}")
-        prior.update(b_write.target_builds)
-        if b_write.replace_all_targets:
-            full_snapshots.add(key)
-
-
 def _collect_obs_preconditions(
-    builds: Sequence[PackageBuildWrite],
-    observations: Sequence[ObservationWrite],
-) -> dict[tuple[str, str], tuple[bool, str | None]]:
-    """Compute one unified validity condition per package for OBS builds + obs_build facts."""
-    _check_unique_batch_build_targets(builds)
-    in_flight_by_key: dict[tuple[str, str], bool] = {}
-    commits_by_key: dict[tuple[str, str], set[str]] = defaultdict(set)
-
-    for b_write in builds:
-        key = (b_write.stream_id, b_write.name)
-        in_flight_by_key[key] = in_flight_by_key.get(key, False) or b_write.in_flight
-        if b_write.expected_spec_commit is not None:
-            commits_by_key[key].add(b_write.expected_spec_commit)
-
-    for obs_write in observations:
-        if obs_write.domain == "obs_build":
-            key = (obs_write.stream_id, obs_write.name)
-            in_flight_by_key[key] = in_flight_by_key.get(key, False) or obs_write.in_flight
-            if obs_write.expected_spec_commit is not None:
-                commits_by_key[key].add(obs_write.expected_spec_commit)
-
-    gates: dict[tuple[str, str], tuple[bool, str | None]] = {}
-    for key, is_flight in in_flight_by_key.items():
-        commits = commits_by_key[key]
-        if len(commits) > 1:
+    builds: Sequence[PackageBuildWrite], observations: Sequence[ObservationWrite]
+) -> _ObsGates:
+    """Builds and their OBS fact must pass or fail one shared package check."""
+    gates: _ObsGates = {}
+    for write in chain(builds, (o for o in observations if o.domain == "obs_build")):
+        key = (write.stream_id, write.name)
+        in_flight, commit = gates.get(key, (False, None))
+        expected = write.expected_spec_commit
+        if commit is not None and expected is not None and commit != expected:
             raise StorageError(f"conflicting OBS expected_spec_commit values for {key!r}")
-        commit = next(iter(commits), None)
-        gates[key] = (is_flight or (commit is not None), commit)
+        gates[key] = (in_flight or write.in_flight, commit or expected)
     return gates
 
 
 def _probe_all_stale_drop_count(
-    conn: sqlite3.Connection,
-    observations: Sequence[ObservationWrite],
-    obs_gates: Mapping[tuple[str, str], tuple[bool, str | None]],
+    conn: sqlite3.Connection, observations: Sequence[ObservationWrite], obs_gates: _ObsGates
 ) -> int | None:
-    """Return dropped count when every target is stale; stop immediately on first live target."""
-    if any(not is_flight for is_flight, _ in obs_gates.values()):
-        return None
-    if any(obs.domain != "obs_build" and not obs.in_flight for obs in observations):
-        return None
-
-    preview_known: KnownPackageMap = {}
+    # A wholly stale batch needs no writer lock. Never reuse this read for publication.
+    others = (
+        ((o.stream_id, o.name), (o.in_flight, o.expected_spec_commit))
+        for o in observations
+        if o.domain != "obs_build"
+    )
     dropped = 0
-    for (stream_id, name), (in_flight, expected_commit) in obs_gates.items():
-        if (
-            resolve_target_precondition(
-                conn,
-                stream_id,
-                name,
-                in_flight=in_flight,
-                expected_spec_commit=expected_commit,
-                known_packages=preview_known,
-            )
-            is not None
-        ):
+    for key, (in_flight, expected) in chain(obs_gates.items(), others):
+        if not in_flight:
             return None
-        dropped += 1
-
-    for obs_write in observations:
-        if obs_write.domain == "obs_build":
-            continue
-        if (
-            resolve_target_precondition(
-                conn,
-                obs_write.stream_id,
-                obs_write.name,
-                in_flight=obs_write.in_flight,
-                expected_spec_commit=obs_write.expected_spec_commit,
-                known_packages=preview_known,
-            )
-            is not None
-        ):
+        row = conn.execute(
+            "SELECT spec_commit FROM packages WHERE stream_id = ? AND name = ?", key
+        ).fetchone()
+        if row is not None and (expected is None or row[0] == expected):
             return None
         dropped += 1
     return dropped
@@ -453,47 +470,31 @@ def _probe_all_stale_drop_count(
 def _resolve_batch_targets(
     conn: sqlite3.Connection,
     observations: Sequence[ObservationWrite],
-    obs_gates: Mapping[tuple[str, str], tuple[bool, str | None]],
-    known_packages: KnownPackageMap,
-) -> tuple[dict[tuple[str, str], int], list[tuple[int, ObservationWrite]], int]:
-    """Resolve live OBS package targets and non-OBS observation targets uniformly."""
-    obs_pkg_ids: dict[tuple[str, str], int] = {}
-    dropped = 0
-    for (stream_id, name), (in_flight, expected_commit) in obs_gates.items():
-        target = resolve_target_precondition(
-            conn,
-            stream_id,
-            name,
-            in_flight=in_flight,
-            expected_spec_commit=expected_commit,
-            known_packages=known_packages,
-        )
-        if target is None:
-            dropped += 1
-        else:
-            obs_pkg_ids[(stream_id, name)] = target
+    obs_gates: _ObsGates,
+    known: KnownPackageMap,
+) -> tuple[dict[PackageKey, int], list[tuple[int, ObservationWrite]], int]:
+    other_keys = ((o.stream_id, o.name) for o in observations if o.domain != "obs_build")
+    load_package_anchors(conn, chain(obs_gates, other_keys), known)
+    obs_ids: dict[PackageKey, int] = {}
+    for key, gate in obs_gates.items():
+        if (pkg_id := resolve_target_precondition(known, key, *gate)) is not None:
+            obs_ids[key] = pkg_id
 
-    live_observations: list[tuple[int, ObservationWrite]] = []
-    for obs_write in observations:
-        key = (obs_write.stream_id, obs_write.name)
-        if obs_write.domain == "obs_build":
-            obs_target = obs_pkg_ids.get(key)
-            if obs_target is not None:
-                live_observations.append((obs_target, obs_write))
-            continue
-        target = resolve_target_precondition(
-            conn,
-            obs_write.stream_id,
-            obs_write.name,
-            in_flight=obs_write.in_flight,
-            expected_spec_commit=obs_write.expected_spec_commit,
-            known_packages=known_packages,
-        )
-        if target is None:
-            dropped += 1
+    dropped = len(obs_gates) - len(obs_ids)
+    live: list[tuple[int, ObservationWrite]] = []
+    for obs in observations:
+        key = (obs.stream_id, obs.name)
+        if obs.domain == "obs_build":
+            target = obs_ids.get(key)
         else:
-            live_observations.append((target, obs_write))
-    return obs_pkg_ids, live_observations, dropped
+            target = resolve_target_precondition(
+                known, key, obs.in_flight, obs.expected_spec_commit
+            )
+            if target is None:
+                dropped += 1
+        if target is not None:
+            live.append((target, obs))
+    return obs_ids, live, dropped
 
 
 def _propagate_dependency_invalidation(
@@ -509,7 +510,7 @@ def _propagate_dependency_invalidation(
     # Unassessed packages are already returned by query_due_dependency_checks via LEFT JOIN,
     # and already-due observations cannot be pulled any earlier than ts.
     has_future_requires = conn.execute(
-        "SELECT 1 FROM observations WHERE domain = 'requires' AND next_due_at > ? LIMIT 1",
+        "SELECT 1 FROM observation_checks WHERE domain = 'requires' AND next_due_at > ? LIMIT 1",
         (ts,),
     ).fetchone()
     if has_future_requires is None:
@@ -545,19 +546,18 @@ def _read_prior_cascade_states(
             and (obs.kind == "revalidated" or (obs.kind == "fresh" and pid in paired_pkgs))
         }
     )
-    if not probe_ids:
-        return {}
+    # Healthy renewals cannot change dependency inputs. Paired facts also need the old value.
     prior: dict[tuple[int, str], tuple[str, str]] = {}
-    for start in range(0, len(probe_ids), SQL_CHUNK_SIZE):
-        chunk = probe_ids[start : start + SQL_CHUNK_SIZE]
+    for chunk in batched(probe_ids, SQL_CHUNK_SIZE, strict=False):
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
-            f"SELECT pkg_id, domain, check_state, fact_state FROM observations "
-            f"WHERE domain IN ('rpm_spec', 'obs_build') AND pkg_id IN ({placeholders})",
-            tuple(chunk),
-        ).fetchall()
-        for row in rows:
-            prior[(int(row[0]), str(row[1]))] = (str(row[2]), str(row[3]))
+            f"SELECT pkg_id, domain, check_state, fact_state FROM observation_checks "
+            f"WHERE domain IN ('rpm_spec', 'obs_build') AND pkg_id IN ({placeholders}) "
+            "AND (? OR check_state != 'ok')",
+            (*chunk, bool(paired_pkgs)),
+        )
+        for pid, domain, check, fact in rows:
+            prior[pid, domain] = check, fact
     return prior
 
 
@@ -593,8 +593,8 @@ def _apply_live_writes(
     builds: Sequence[PackageBuildWrite],
     observations: Sequence[ObservationWrite],
     upstream_evidence: Sequence[UpstreamEvidenceWrite],
-    prune_stream_packages: Mapping[str, frozenset[str]] | None,
-    obs_gates: Mapping[tuple[str, str], tuple[bool, str | None]],
+    publication: SpecInventory | ObsPoll | None,
+    obs_gates: _ObsGates,
     ts: int,
 ) -> tuple[dict[tuple[str, str], int], set[int], set[int], SourceMutationEffects, int]:
     known_packages: KnownPackageMap = {}
@@ -602,13 +602,12 @@ def _apply_live_writes(
     dirty_projection_pkgs: set[int] = set()
     dirty_fts_pkgs: set[int] = set()
     paired_spec_pkgs: set[int] = set()
-    paired_build_pkgs: set[int] = set()
     effects = SourceMutationEffects(set(), set(), set(), set(), {})
 
     for ev_write in upstream_evidence:
         apply_upstream_write(conn, ev_write, ts)
-    if prune_stream_packages:
-        prune_removed_packages(conn, prune_stream_packages, effects, known_packages)
+    if isinstance(publication, SpecInventory):
+        prune_removed_packages(conn, publication.stream_id, publication.names, effects)
 
     for src_write in sources:
         pkg_id = apply_package_source_write(conn, src_write, effects, known_packages)
@@ -620,22 +619,25 @@ def _apply_live_writes(
     obs_pkg_ids, live_obs, dropped = _resolve_batch_targets(
         conn, observations, obs_gates, known_packages
     )
-    for b_write in builds:
-        b_pkg_id = obs_pkg_ids.get((b_write.stream_id, b_write.name))
-        if b_pkg_id is not None:
-            paired_build_pkgs.add(b_pkg_id)
-            changed_targets = write_package_build_rows(conn, b_pkg_id, b_write)
-            if changed_targets:
-                dirty_projection_pkgs.add(b_pkg_id)
-                effects.mark_provider_scope(b_pkg_id, changed_targets)
+    active_builds = {
+        pid: b for b in builds if (pid := obs_pkg_ids.get((b.stream_id, b.name))) is not None
+    }
+    snapshots = read_package_builds(conn, active_builds)
+    for pid, build in active_builds.items():
+        changed_targets = write_package_build_rows(conn, pid, build, snapshots.get(pid, {}))
+        if changed_targets:
+            dirty_projection_pkgs.add(pid)
+            effects.mark_provider_scope(pid, changed_targets)
 
-    prior_cascade = _read_prior_cascade_states(conn, live_obs, paired_spec_pkgs | paired_build_pkgs)
+    prior_cascade = _read_prior_cascade_states(
+        conn, live_obs, paired_spec_pkgs | active_builds.keys()
+    )
     for obs_pkg_id, obs_write in live_obs:
         if _needs_full_package_cascade(
             obs_pkg_id,
             obs_write,
             paired_spec_pkgs=paired_spec_pkgs,
-            paired_build_pkgs=paired_build_pkgs,
+            paired_build_pkgs=active_builds.keys(),
             provider_scope=effects.provider_scope,
             prior_states=prior_cascade,
         ):
@@ -654,34 +656,68 @@ def _apply_live_writes(
     return source_ids, dirty_projection_pkgs, dirty_fts_pkgs, effects, dropped
 
 
-def _clean_stream_git_heads(
-    stream_git_heads: Mapping[str, str] | None,
-) -> dict[str, str]:
-    if not stream_git_heads:
-        return {}
-    cleaned = {
-        require_token(sid, "stream_git_heads.stream_id"): require_token(
-            commit, "stream_git_heads.git_head_commit"
-        )
-        for sid, commit in stream_git_heads.items()
-    }
-    if len(cleaned) != len(stream_git_heads):
-        raise StorageError("duplicate stream_id after normalization in stream_git_heads")
-    return cleaned
-
-
-def _apply_stream_git_heads(
-    conn: sqlite3.Connection,
-    cleaned_heads: Mapping[str, str],
-    ts: int,
+def _check_batch(
+    publication: SpecInventory | ObsPoll | None,
+    sources: Sequence[PackageSourceWrite],
+    builds: Sequence[PackageBuildWrite],
+    observations: Sequence[ObservationWrite],
+    upstream: Sequence[UpstreamEvidenceWrite],
 ) -> None:
-    for sid, commit in cleaned_heads.items():
-        cur = conn.execute(
-            "UPDATE streams SET git_head_commit = ?, updated_at = ? WHERE stream_id = ?",
-            (commit, ts, sid),
+    require_unique(((w.stream_id, w.name) for w in sources), "source")
+    require_unique(((w.stream_id, w.name) for w in builds), "build")
+    require_unique(((w.stream_id, w.name, w.domain) for w in observations), "observation")
+    check_upstream_keys(upstream)
+    if publication is None:
+        return
+    if any(w.stream_id != publication.stream_id for w in chain(sources, builds, observations)):
+        raise StorageError("cross-stream publication")
+    if isinstance(publication, SpecInventory):
+        domain = "rpm_spec"
+        if builds or upstream:
+            raise StorageError("SPEC inventory only accepts source and rpm_spec writes")
+        if any(w.name not in publication.names for w in chain(sources, observations)):
+            raise StorageError("package outside declared SPEC inventory")
+    else:
+        domain = "obs_build"
+        if sources:
+            raise StorageError("OBS poll cannot change sources")
+        publication.check_snapshots(builds, observations)
+    if any(w.domain != domain for w in chain(observations, upstream)):
+        raise StorageError(f"publication only accepts {domain} evidence")
+
+
+def read_synced_head(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, stream_id: str
+) -> str | None:
+    """Check membership and generation in the caller's snapshot, including an unset HEAD."""
+    # Retiring a stream leaves its historical row and fingerprint intact.
+    stream = catalog.streams.get(stream_id)
+    if stream is None:
+        raise StalePublicationError(f"stream {stream_id!r} is not active")
+    row = conn.execute(
+        "SELECT git_head_commit FROM streams JOIN meta_state ON meta_state.id = 1 "
+        "WHERE stream_id = ? AND stream_fingerprint = ? AND catalog_digest = ?",
+        (stream_id, stream.fingerprint, catalog.catalog_digest),
+    ).fetchone()
+    if row is None:
+        raise StalePublicationError(
+            f"stream {stream_id!r} is not synced with this catalog; call sync_catalog_streams first"
         )
-        if cur.rowcount != 1:
-            raise StorageError(f"unknown stream_id {sid!r} in stream_git_heads")
+    return row[0]
+
+
+def _begin_publication(
+    conn: sqlite3.Connection, publication: SpecInventory | ObsPoll, ts: int
+) -> None:
+    head = read_synced_head(conn, publication.catalog, publication.stream_id)
+    if isinstance(publication, SpecInventory):
+        if head != publication.previous_head:
+            raise StalePublicationError(f"Git HEAD changed for stream {publication.stream_id!r}")
+        if publication.head != publication.previous_head:
+            conn.execute(
+                "UPDATE streams SET git_head_commit = ?, updated_at = ? WHERE stream_id = ?",
+                (publication.head, ts, publication.stream_id),
+            )
 
 
 def commit_package_batch(
@@ -691,17 +727,16 @@ def commit_package_batch(
     builds: Sequence[PackageBuildWrite] = (),
     observations: Sequence[ObservationWrite] = (),
     upstream_evidence: Sequence[UpstreamEvidenceWrite] = (),
-    prune_stream_packages: Mapping[str, frozenset[str]] | None = None,
-    stream_git_heads: Mapping[str, str] | None = None,
+    publication: SpecInventory | ObsPoll | None = None,
     fanout_limit: int = FANOUT_INLINE_LIMIT,
     now: int | None = None,
 ) -> ProjectionCommitResult:
-    """Commit isolated source/build/observation writes and propagate exact invalidations."""
+    """Publish one collector snapshot or apply local writes without inventory authority."""
     if fanout_limit < 0:
         raise StorageError("fanout_limit must be non-negative")
-    cleaned_heads = _clean_stream_git_heads(stream_git_heads)
-    has_non_obs = bool(sources or upstream_evidence or prune_stream_packages or cleaned_heads)
-    if not has_non_obs and not builds and not observations:
+    _check_batch(publication, sources, builds, observations, upstream_evidence)
+    has_non_obs = bool(sources or upstream_evidence or isinstance(publication, SpecInventory))
+    if not (has_non_obs or builds or observations):
         return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, 0)
 
     obs_gates = _collect_obs_preconditions(builds, observations)
@@ -712,28 +747,26 @@ def commit_package_batch(
 
     ts = now_sec(now)
     with write_tx(conn, now=ts):
-        if cleaned_heads:
-            _apply_stream_git_heads(conn, cleaned_heads, ts)
+        if publication is not None:
+            _begin_publication(conn, publication, ts)
         source_ids, dirty_proj, dirty_fts, effects, dropped = _apply_live_writes(
             conn,
             sources=sources,
             builds=builds,
             observations=observations,
             upstream_evidence=upstream_evidence,
-            prune_stream_packages=prune_stream_packages,
+            publication=publication,
             obs_gates=obs_gates,
             ts=ts,
         )
-        inline_count = 0
-        rev_computed: set[int] = set()
-        if dirty_proj:
-            inline_count, rev_computed = materialize_packages(
-                conn,
-                dirty_proj,
-                ts,
-                dirty_fts_pkgs=dirty_fts,
-                rev_dep_dirty_pkgs=effects.rev_dep_dirty_pkgs,
-            )
+        inline_count, rev_computed = materialize_packages(
+            conn,
+            dirty_proj,
+            ts,
+            renewals=() if sources or builds else observations,
+            dirty_fts_pkgs=dirty_fts,
+            rev_dep_dirty_pkgs=effects.rev_dep_dirty_pkgs,
+        )
 
         invalidated_downstream, queued_dirty = _propagate_dependency_invalidation(
             conn,
