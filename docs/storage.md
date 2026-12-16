@@ -140,23 +140,30 @@ If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBA
 
 ### Publication scope
 
-Pass one `publication` to `commit_package_batch`. It identifies the stream and
-the immutable catalog used at dispatch. It is not an ordered script of edits.
+Pass one `publication` to `commit_package_batch`. It bounds the collector's
+authority over the database. It is not an ordered script of edits.
 
 | Scope | Allowed input | Meaning of absence |
 | :--- | :--- | :--- |
 | `SpecInventory(stream_id, catalog, previous_head, head, names)` | Source writes and `rpm_spec` observations for names in the complete frozen set | Names missing from the set retire. Names with no write keep their prior state. `previous_head=None` requires an unset HEAD. |
 | `ObsPoll(stream_id, catalog)` | OBS checkpoints, full target snapshots and `obs_build` observations | A fresh fact requires its snapshot. A missing target in that snapshot is removed. No package is retired. |
+| `VersionPoll(revision, stream_ids)` | Shared `upstream_version` evidence and package observations on selected streams | No inventory edits. A changed revision invalidates the in-flight batch. |
 | No publication | Trusted local writes, including partial target updates and other domains | No authority to prune a stream or advance Git HEAD. Not a substitute for a collector's scope. |
 
-* **Before I/O and again under the write lock**, `read_synced_head` checks active
+* A version batch reads authorized inventories and cached tracks at one revision.
+  Network I/O runs outside the transaction. Under the write lock, the batch must
+  still match that revision. This assumes one collector process at a time.
+* When SPEC changes, the projection retains the last upstream value. It reports
+  `unknown` instead of applying a verdict for a different SPEC commit or version.
+  Detail responses retain the original fact as historical evidence.
+* **For SPEC and OBS, before I/O and again under the write lock**, `read_synced_head` checks active
   membership, stream fingerprint and catalog digest. SPEC also compares the previous
   HEAD before replacing it. A retired stream can still have a row. A changed catalog,
   even for unrelated policy edits, requires a new poll. Do not retry the old write.
 * Reject duplicate sources or builds per `(stream_id, name)`, observations per
   `(stream_id, name, domain)` and upstream evidence per `(domain, subject_key)`.
   Put all targets of a package in one mapping, including for a partial update.
-  Cross-stream collector writes and conflicting anchors fail before mutation.
+  Writes outside the selected streams and conflicting anchors fail before mutation.
 * One stale **package** is not a stale **stream**. A superseded package and its
   paired build result can be dropped while the rest of an authorized poll commits.
 

@@ -153,7 +153,9 @@ lookout config-dump --catalog-dir catalog/openruyi --overlay /etc/lookout/lookou
 
 Use the same catalog, overlay and database path for both processes. Start the
 collector on a host with the native Linux SPEC sandbox. Run one writer at a time.
-The reader does not create databases or start a background collector.
+Install the `upstream` extra in the collector environment. Put its `nvchecker`
+executable on `PATH` so the worker can import the three bundled source plugins.
+The reader needs neither this extra nor a background collector. It does not create the database.
 
 ```sh
 lookout collect --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml --stream creek
@@ -164,13 +166,16 @@ lookout serve --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
   all active streams. Selection limits network and SPEC work, not catalog sync or
   draining the database-wide dependency queue. Unknown IDs fail before opening
   the database.
-* A pass publishes each SPEC inventory before polling OBS. A reader can see the
-  new SPEC and the previous build evidence together. Rerun `collect` after an
-  interruption. Do not assume the entire pass committed or rolled back as a unit.
-* If Git is offline, OBS may still poll a previously published inventory for the
-  same repository and branch. A new source has no such authority. Its first
-  successful inventory must establish its own SPEC provenance even for identical
-  files. Branches with the same Git URL share the bare object store, not HEADs.
+* A pass publishes each SPEC inventory before polling OBS, then probes due
+  upstream version tracks once across authorized streams and evaluates per-stream
+  package version states. A reader can see the new SPEC and the previous build or
+  upstream version evidence together. Rerun `collect` after an interruption. Do
+  not assume the entire pass committed or rolled back as a unit.
+* If Git is offline, OBS and upstream version checks may still run against a
+  previously published inventory for the same repository and branch. A new source
+  has no such authority. Its first successful inventory must establish its own
+  SPEC provenance even for identical files. Branches with the same Git URL share
+  the bare object store, not HEADs.
 * `serve` uses one Uvicorn worker. `--host` and `--port` override the runtime
   settings for that process only. An unavailable database leaves `/healthz` live
   and `/readyz` unavailable. Restart to pick up configuration changes.
@@ -186,6 +191,22 @@ distinct packages across capabilities.
 | `0` | All selected stages produced usable results. Observed build failures, partial target results and isolated package errors are not stage outages. |
 | `1` | A stage was blocked, failed, or had no usable package checks. Other streams continue. Fatal storage errors stop the pass and can prevent a report. |
 | `2` | Invalid command arguments, catalog, overlay or selection. |
+
+### Upstream version checks
+
+Only streams with a published Git inventory participate. A single batch probes
+each due track ID once. Each stream's `probed_tracks` counts the distinct probes
+it uses. Do not sum these counts across streams. The two OpenSSL tracks have
+different filters and are not interchangeable.
+
+* The runner reports upstream values, not upgrade decisions. Lookout compares
+  the packaged release or the upstream revision pinned by Source0. It does not
+  compare the packaging repository's Git commit with an upstream branch.
+* A failed comparison does not hide successful watches. `degraded_packages`
+  includes partially available packages. If all tracks for a package fail,
+  matching old evidence can remain visible, but it does not become fresh.
+* If another writer changes the database during a probe, Lookout rejects the
+  batch. Rerun `collect`. Do not replay its output as a new observation.
 
 ## 4. Catalog Reference
 
@@ -212,7 +233,6 @@ Target declaration order is significant because it defines UI column order, whil
 | Field | Type | Required | Rules |
 | :--- | :--- | :--- | :--- |
 | `display_name` | `str` | Yes | Trimmed non-empty label. |
-| `version_policy` | `"latest" \| "same_minor"` | Yes | Selects mainline or same-minor comparison rules. |
 | `git_repo_url` | `str` | Yes | Printable URL without credentials or a leading `-`. |
 | `git_branch` | `str` | Yes | Local branch name, e.g. `main` or `release/2027`, not a ref path, tag or revision expression. The collector uses only `refs/heads/<git_branch>`. |
 | `obs_api_url` | `str` | Yes | HTTP(S) base URL without credentials, query, or fragment. |
@@ -230,21 +250,25 @@ Target lifecycle rules on an existing database:
 
 `versions.toml` defines flat `nvchecker`-compatible version probing tracks.
 
-* **`__config__`**: Optional top-level table of global scalar options (`str`, `int`, or `bool`).
+* **`__config__`**: The batch runner accepts positive integers for `max_concurrency` and `http_timeout`. It controls `oldver`, `newver` and `keyfile` itself. It rejects other global options.
 * **Default track (`<package>`)**: Matches the same-named source package unless `packages.toml` overrides `compare`.
 * **Auxiliary track (`"<package>@<channel>"`)**: Never binds automatically. A package must reference it via `compare` or `watch`.
 * **Track fields**: Requires `source` (`str`) plus scalar provider options. Base catalogs forbid `<track> = false`.
 
-Version observation and version comparison split across three files:
+The runner supports `anitya_stable`, `cpan`, `crates_index`, `cratesio`, `git`,
+`gitea`, `github`, `gitlab`, `go_proxy`, `jq`, `pypi` and `regex`. Explicit
+`url` and Git repository endpoints must use HTTPS without embedded credentials.
+Use trusted catalog sources. The default 360-second and 16 MiB limits apply to
+the worker lifetime and its stdout, not to individual network responses.
+
+Version observation and version comparison split across two files:
 
 | Setting | Responsibility |
 | :--- | :--- |
-| `versions.toml` track | Declares where and how to probe upstream versions. |
-| `packages.toml` `compare` | Selects which defined track a package compares against. |
-| `streams.toml` `version_policy` | Selects how downstream evaluators compare observed versions on that stream. |
+| `versions.toml` track | Declares where and how to probe upstream versions or branch commits. |
+| `packages.toml` `compare` / `branches.<stream>.compare` | Selects which defined track a package compares against on each stream. |
 
-`version_policy = "same_minor"` never invents a missing LTS track.
-Downstream version evaluators interpret `version_policy` against the track selected by `compare`.
+Maintenance series locking is declared explicitly per package and stream via auxiliary tracks (such as `"openssl@3.0"` with `include_regex`), never inferred from a stream-wide policy flag.
 
 ### `packages.toml`
 
@@ -264,7 +288,7 @@ Omitted packages use default rules: compare against the same-named track, with n
 | Policy Configuration | Effective Behavior |
 | :--- | :--- |
 | No entry in `packages.toml` | Compares against the same-named upstream track. |
-| `compare = false` | Disables version comparison and upstream version observation. |
+| `compare = false` | Disables comparison. Without a watch, no upstream observation is requested. |
 | `compare = false`, `watch = ["pkg"]` | Disables version comparison, while still observing `"pkg"` releases. |
 | `compare = "pkg@lts"` | Compares against `"pkg@lts"`. |
 | `compare = "pkg@lts"`, `watch = ["pkg"]` | Compares against `"pkg@lts"` and observes mainline `"pkg"` alongside it. |
