@@ -273,8 +273,8 @@ def semver_sort_key(
 _RPM_SEGMENT = re.compile(r"[A-Za-z]+|[0-9]+|[~^]")
 
 
-def _rpm_key(version: str) -> list[tuple[int, int, str]]:
-    # RPM VERSION order: tilde < end of version < caret < letters < digits.
+def rpm_version_key(version: str) -> tuple[tuple[int, int, str], ...]:
+    """Build a total-order key for RPM VERSION or RELEASE (`~` < end < `^` < alpha < num)."""
     key: list[tuple[int, int, str]] = []
     for part in _RPM_SEGMENT.findall(version):
         if part.isdigit():
@@ -285,14 +285,14 @@ def _rpm_key(version: str) -> list[tuple[int, int, str]]:
         else:
             key.append((0 if part == "~" else 2, 0, ""))
     key.append((1, 0, ""))
-    return key
+    return tuple(key)
 
 
 def rpm_vercmp(left: str, right: str) -> int:
     """Compare RPM VERSION without epoch or release, also in non-RPM readers."""
     if left == right:
         return 0
-    a, b = _rpm_key(left), _rpm_key(right)
+    a, b = rpm_version_key(left), rpm_version_key(right)
     return (a > b) - (a < b)
 
 
