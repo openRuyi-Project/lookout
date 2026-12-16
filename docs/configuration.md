@@ -85,6 +85,7 @@ Use absolute paths in service deployments.
 | `listen_port` | `int` | `8080` | TCP port in `1..65535`. |
 | `hot_catalog_dir` | `str` | `None` | Optional directory path for hot-reloaded base catalogs. |
 | `enabled_streams` | `list[str]` | `None` (all) | Non-empty list of active stream IDs, deduplicated in order. |
+| `rule_repo_url` | `str \| false` | `"https://github.com/openRuyi-Project/lookout"` | GitHub-style HTTP(S) repository root including owner and repository, or `false` to omit external links. |
 | `github_token_file` | `str` | `None` | Path to a `0400` or `0600` regular file containing the GitHub token. |
 | `nvd_api_key_file` | `str` | `None` | Path to a `0400` or `0600` regular file containing the NVD API key. |
 
@@ -125,9 +126,17 @@ Each overlay section follows specific merge granularity:
 
 | Change Category | Fields / Inputs | Effect on `catalog_digest` | Runtime Effect on Reload |
 | :--- | :--- | :--- | :--- |
-| **Catalog rules** | Stream fields, target order, `enabled_streams`, `hot_catalog_dir`, `__config__`, tracks, `compare`, `watch`, `track_label`, `monitors`, diverging `branches` | Changes | Refreshes active catalog rules immediately and reports affected packages. |
-| **Secrets and commentary** | Rotated `*_file` secret contents, `notes` (shared or per-branch), TOML comments, key order | Unchanged | Refreshes credentials and commentary on the configuration snapshot immediately. |
+| **Catalog rules** | Stream fields, target order, `enabled_streams`, `hot_catalog_dir`, `__config__`, tracks, `compare`, `watch`, `track_label`, `monitors`, diverging `branches` | Changes | Refreshes active catalog rules immediately on reload and reports affected packages. |
+| **Secrets, UI links, and commentary** | Rotated `*_file` secret contents, `rule_repo_url`, `notes` (shared or per-branch), TOML comments, key order | Unchanged | Refreshes credentials, rule contribution URLs, and commentary on the configuration snapshot immediately. |
 | **Process bindings** | `listen_host`, `listen_port`, `db_path`, `data_dir` | Unchanged | Updates snapshot values only. Restart the service to rebind sockets or reopen storage paths. |
+
+The Web reader checks the three local catalog files on each request. If the
+directory, device, inode, mode, size, mtime and ctime match the previous read,
+it reuses the validated base without reading the contents. A changed file set
+must pass a byte digest check or a fresh parse. A change detected during the
+read rejects that candidate. The reader still checks the overlay and secret
+files. Use a local filesystem with reliable metadata and atomic replacement.
+A Web refresh does not run collection or schedule work.
 
 ### Atomicity Boundaries
 
@@ -178,7 +187,11 @@ lookout serve --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
   the bare object store, not HEADs.
 * `serve` uses one Uvicorn worker. `--host` and `--port` override the runtime
   settings for that process only. An unavailable database leaves `/healthz` live
-  and `/readyz` unavailable. Restart to pick up configuration changes.
+  and `/readyz` unavailable. Each listing or detail request hot-reloads catalog
+  rules, `enabled_streams`, `hot_catalog_dir`, `notes`, and `rule_repo_url`
+  without restarting; invalid overlay edits retain the last valid snapshot, and
+  a corrupt `hot_catalog_dir` falls back to `--catalog-dir`. Restart `serve` to
+  change `db_path`, `listen_host`, or `listen_port`.
 
 `collect` writes one JSON report to stdout when it can finish the pass. Diagnostics
 go to stderr. A null stage means no summary was produced. A committed stage may
@@ -207,6 +220,56 @@ different filters and are not interchangeable.
   matching old evidence can remain visible, but it does not become fresh.
 * If another writer changes the database during a probe, Lookout rejects the
   batch. Rerun `collect`. Do not replay its output as a new observation.
+
+### Audit or convert v0.6 rules offline
+
+The shipped catalog has 5,715 legacy tracks, the additional `openssl@3.0`
+track and 184 package policies. The compact catalog under `tests/fixtures/`
+is not the deployment default. The converter handles rules only. It does
+not import SQLite history, host settings or distribution dependency aliases.
+
+From the source checkout with the project environment active, work on a
+**separate, unpublished directory**. Start with the target streams and any
+local catalog extensions you want to keep.
+
+```sh
+stage=$(mktemp -d)
+cp catalog/openruyi/*.toml "$stage/"
+PYTHONPATH="$PWD/src:$PWD" python scripts/convert_v06_catalog.py --v06-config-dir ../lookout/config --target-dir "$stage" --check
+```
+
+Exit 0 means the proposed result validates. Exit 1 lists conflicting keys
+and fields without writing. Exit 2 reports invalid input or an I/O failure.
+Review conflicts before explicitly selecting `--on-conflict prefer-v06` or
+`--on-conflict prefer-target`. Rerun without `--check` to write the stage.
+The converter chooses whole track definitions and preserves target package
+notes and branch exceptions. A legacy `comparable = false` disables comparison.
+Only a binding supported by the **source** tracks can supply an extra watch.
+
+Unchanged files keep their original bytes (`written: false` if nothing changes).
+Changed files are rendered in full and can lose comments. The writer replaces
+one file at a time, not the whole directory. Discard the stage on failure.
+Validate with `lookout config-dump --catalog-dir "$stage"` before publication.
+
+### Read and propose rules
+
+The detail page shows the effective host policy. The editable TOML instead
+uses the selected base declaration, including sibling branches but excluding
+host overrides. Replace the original entry and its branch sections. Do not
+append a duplicate key. If neither a rule nor a namesake track exists,
+only a matching SPEC with a corroborated PyPI or crates.io identity can
+produce an active suggestion. Other cases need manual provider confirmation.
+
+The editor targets `main` under `catalog/openruyi/`. The other link opens a
+prefilled issue, not a pull request. Lookout submits neither. The URL includes
+package and stream identifiers, revision, packaged version, SPEC commit,
+comparison state and the draft. Only enable links for a publishable base and a
+trusted destination. A draft URL over 4,096 bytes is omitted, not truncated.
+Set `rule_repo_url = false` to keep the snippet without external links.
+
+The stored comparison is historical when its bindings differ from the active
+rules. Run `collect` to refresh it. The detail validator also covers the
+public declaration, even when a host override hides a change from the collector.
 
 ## 4. Catalog Reference
 
