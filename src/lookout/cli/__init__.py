@@ -7,12 +7,14 @@
 """Unified command-line router for openRuyi Lookout."""
 
 import argparse
+import sys
 from collections.abc import Callable, Sequence
 
 from lookout import __version__
-from lookout.cli import config_dump
+from lookout.cli import collect, config_dump, serve
+from lookout.config import CatalogManager, ConfigError
 
-type CommandHandler = Callable[[argparse.Namespace], int]
+type CommandHandler = Callable[[CatalogManager, argparse.Namespace], int]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,6 +30,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
     config_dump.configure_parser(subparsers.add_parser("config-dump", help=config_dump.HELP))
+    collect.configure_parser(subparsers.add_parser("collect", help=collect.HELP))
+    serve.configure_parser(subparsers.add_parser("serve", help=serve.HELP))
     return parser
 
 
@@ -39,7 +43,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 0
-    return handler(args)
+    try:
+        manager = CatalogManager(args.catalog_dir, args.overlay)
+        return handler(manager, args)
+    except ConfigError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 2
 
 
 __all__ = ["CommandHandler", "build_parser", "main"]

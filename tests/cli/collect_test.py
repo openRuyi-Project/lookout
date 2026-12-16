@@ -1,0 +1,301 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Contract tests for the `lookout collect` CLI subcommand and stage isolation."""
+
+import json
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lookout.cli import collect, main
+from lookout.cli.collect import collect_once
+from lookout.config import CatalogManager, ResolvedCatalog
+from lookout.kernel import (
+    EMPTY_FILTERS,
+    CapabilitySpec,
+    ObservationWrite,
+    PackageSourceWrite,
+    commit_package_batch,
+    open_reader,
+    open_writer,
+    query_packages,
+    read_meta_state,
+)
+from lookout.kernel.dependency import enqueue_dirty_capabilities
+from lookout.kernel.sandbox import SandboxConfig, SandboxPool
+from tests.domains.obs_build.conftest import FakeObsServer
+from tests.domains.rpm_spec.conftest import (
+    fixture_spec_bytes,
+    init_origin_repo,
+    run_git,
+    write_repo_files,
+)
+
+
+def _write_test_overlay(
+    overlay_path: Path,
+    *,
+    db_path: Path,
+    data_dir: Path,
+    git_origin: Path,
+    obs_url: str = "http://127.0.0.1:9",
+) -> None:
+    overlay_path.write_text(
+        "[runtime]\n"
+        f'db_path = "{db_path.as_posix()}"\n'
+        f'data_dir = "{data_dir.as_posix()}"\n'
+        'enabled_streams = ["creek"]\n\n'
+        "[streams.creek]\n"
+        f'git_repo_url = "{git_origin.resolve().as_uri()}"\n'
+        'git_branch = "main"\n'
+        f'obs_api_url = "{obs_url}"\n'
+        "spec_macro_packages = []\n",
+        encoding="utf-8",
+    )
+
+
+def _fixture_sandbox() -> SandboxPool:
+    return SandboxPool(
+        SandboxConfig(max_workers=1, strict_confinement=False, backend="fixture_test")
+    )
+
+
+def test_collect_rejects_invalid_config_or_unknown_stream_before_touching_db(
+    repo_catalog_dir: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    db_path = tmp_path / "untouched.sqlite3"
+    overlay_path = tmp_path / "overlay.toml"
+    _write_test_overlay(
+        overlay_path,
+        db_path=db_path,
+        data_dir=tmp_path / "data",
+        git_origin=tmp_path / "origin",
+    )
+
+    code_missing_cat = main(["collect", "--catalog-dir", str(tmp_path / "no-such-dir")])
+    err_cat = capsys.readouterr()
+    assert code_missing_cat == 2
+    assert err_cat.out == ""
+    assert err_cat.err.startswith("error:")
+
+    code_bad_stream = main(
+        [
+            "collect",
+            "--catalog-dir",
+            str(repo_catalog_dir),
+            "--overlay",
+            str(overlay_path),
+            "--stream",
+            "nonexistent",
+        ]
+    )
+    err_stream = capsys.readouterr()
+    assert code_bad_stream == 2
+    assert err_stream.out == ""
+    assert "unknown stream 'nonexistent'" in err_stream.err
+    assert not db_path.exists()
+
+
+def _seed_origin(origin: Path) -> None:
+    init_origin_repo(origin, "main")
+    spec = fixture_spec_bytes({"default": {"name": "openssl", "version": "3.3.2", "release": "1"}})
+    write_repo_files(origin, {"SPECS/openssl/openssl.spec": spec})
+    run_git(origin, "add", "-A")
+    run_git(origin, "commit", "-q", "-m", "Seed openssl")
+
+
+@pytest.fixture
+def obs(shipped_catalog: ResolvedCatalog) -> FakeObsServer:
+    fake = FakeObsServer("openruyi", dict(shipped_catalog.streams["creek"].targets))
+    fake.seed_package("openssl", srcmd5="md5-1", status="failed")
+    return fake
+
+
+def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
+    repo_catalog_dir: Path, tmp_path: Path, obs: FakeObsServer
+) -> None:
+    origin = tmp_path / "origin"
+    _seed_origin(origin)
+    db_path = tmp_path / "lookout.sqlite3"
+    overlay = tmp_path / "overlay.toml"
+    _write_test_overlay(overlay, db_path=db_path, data_dir=tmp_path / "data", git_origin=origin)
+    run = partial(
+        collect_once,
+        streams=["creek", "creek"],
+        sandbox_factory=_fixture_sandbox,
+        obs_client_factory=lambda _url: obs,
+    )
+    manager = CatalogManager(repo_catalog_dir, overlay)
+    obs.set_status("x86_64", "openssl", "succeeded")
+    first = run(manager)
+    assert len(first.streams) == 1 and not first.has_stage_error
+    stage = first.streams[0]
+    assert stage.rpm_spec and stage.rpm_spec.evaluated_packages == 1
+    assert stage.rpm_spec.commit_result is not None
+    assert stage.obs_build and stage.obs_build.updated_packages == 1
+
+    obs.requests.clear()
+    second = run(manager)
+    assert not second.has_stage_error and second.revision == first.revision
+    stage = second.streams[0]
+    assert stage.rpm_spec and stage.rpm_spec.evaluated_packages == 0
+    assert stage.rpm_spec.commit_result is None
+    assert stage.obs_build and stage.obs_build.commit_result is None
+    assert obs.requests == ["/build/openruyi/_result"]
+
+    origin.rename(tmp_path / "origin-offline")
+    obs.set_status("x86_64", "openssl", "failed")
+    with closing(open_writer(db_path)) as writer:
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    "creek",
+                    "curl",
+                    capabilities=(CapabilitySpec("libssl.so.3", "requires_run", "rva23"),),
+                ),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="curl",
+                    domain="requires",
+                    fact_state="ok",
+                    fact_json="{}",
+                    input_fingerprint="fp-req",
+                    stale_after_sec=3600,
+                    next_due_at=4_000_000_000,
+                ),
+            ),
+        )
+        enqueue_dirty_capabilities(writer, {("creek", "libssl.so.3", "rva23")}, 200)
+
+    third = run(manager)
+    assert third.has_stage_error and third.drained_dirty_packages == 1
+    stage = third.streams[0]
+    assert stage.rpm_spec is None and stage.rpm_spec_error
+    assert stage.obs_build and stage.obs_build.updated_packages == 2
+    assert stage.obs_build.commit_result is not None
+    with closing(open_reader(db_path)) as reader:
+        assert read_meta_state(reader).dirty_count == 0
+        page = query_packages(reader, stream_id="creek", q="openssl", filters=EMPTY_FILTERS)
+        assert page.items[0].source_state == "ok"
+        assert page.items[0].build_state == "failed"
+
+    # Same rows, different source: an offline branch has not authorized these names.
+    obs.requests.clear()
+    overlay.write_text(
+        overlay.read_text(encoding="utf-8").replace('"main"', '"next"'), encoding="utf-8"
+    )
+    stage = run(CatalogManager(repo_catalog_dir, overlay)).streams[0]
+    assert stage.rpm_spec_error and stage.obs_build is None and stage.obs_build_error
+    assert obs.requests == []
+
+
+def test_cli_distinguishes_build_failure_from_collection_failure(
+    repo_catalog_dir: Path,
+    tmp_path: Path,
+    obs: FakeObsServer,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    origin = tmp_path / "origin"
+    overlay = tmp_path / "overlay.toml"
+    _write_test_overlay(
+        overlay, db_path=tmp_path / "cli.db", data_dir=tmp_path / "data", git_origin=origin
+    )
+    monkeypatch.setattr(
+        collect,
+        "collect_once",
+        partial(
+            collect_once, sandbox_factory=_fixture_sandbox, obs_client_factory=lambda _url: obs
+        ),
+    )
+
+    def invoke(code: int) -> dict[str, Any]:
+        assert (
+            main(["collect", "--catalog-dir", str(repo_catalog_dir), "--overlay", str(overlay)])
+            == code
+        )
+        captured = capsys.readouterr()
+        assert "package_ids" not in captured.out and "commit_result" not in captured.out
+        assert captured.err.startswith("error: [creek/") if code else not captured.err
+        return json.loads(captured.out)["streams"][0]
+
+    cold = invoke(1)
+    assert cold["stream_id"] == "creek" and cold["rpm_spec_error"]
+    assert cold["rpm_spec"] is None and cold["obs_build"] is None
+    assert cold["obs_build_error"].startswith("skipped:") and obs.requests == []
+
+    _seed_origin(origin)
+    reported = invoke(0)
+    assert reported["rpm_spec"]["committed"]
+    assert reported["obs_build"]["updated_packages"] == 1
+    assert reported["obs_build"]["failed_packages"] == 0
+    obs.fail_substrings.add("/_result")
+    unavailable = invoke(1)
+    assert unavailable["obs_build"]["failed_packages"] == 1
+    assert unavailable["obs_build_error"] and not unavailable["rpm_spec_error"]
+
+    obs.fail_substrings.clear()
+    write_repo_files(origin, {"SPECS/openssl/openssl.spec": b"broken"})
+    run_git(origin, "commit", "-qam", "Break SPEC")
+    assert invoke(1)["rpm_spec"]["failed_packages"] == 1
+    pending = invoke(1)["rpm_spec"]
+    assert pending["evaluated_packages"] == pending["skipped_fresh_packages"] == 0
+    assert pending["retry_pending_packages"] == 1
+
+    # A usable sibling keeps the stage available. Do not retry openssl ahead of its deadline.
+    curl = fixture_spec_bytes({"default": {"name": "curl", "version": "8", "release": "1"}})
+    write_repo_files(origin, {"SPECS/curl/curl.spec": curl})
+    run_git(origin, "add", "-A")
+    run_git(origin, "commit", "-qm", "Add curl")
+    mixed = invoke(0)["rpm_spec"]
+    assert mixed["evaluated_packages"] == mixed["retry_pending_packages"] == 1
+
+
+def test_same_repo_shares_objects_not_branch_heads(
+    repo_catalog_dir: Path,
+    tmp_path: Path,
+    obs: FakeObsServer,
+) -> None:
+    origin = tmp_path / "origin"
+    _seed_origin(origin)
+    main_head = run_git(origin, "rev-parse", "HEAD")
+    run_git(origin, "checkout", "-qb", "2027-lts")
+    run_git(origin, "commit", "--allow-empty", "-qm", "LTS")
+    lts = run_git(origin, "rev-parse", "HEAD")
+    db = tmp_path / "multi.db"
+    overlay = tmp_path / "overlay.toml"
+    overlay.write_text(
+        f'[runtime]\ndb_path="{db}"\ndata_dir="{tmp_path}"\n'
+        + "".join(
+            f'[streams.{sid}]\ngit_repo_url="{origin.as_uri()}"\n'
+            'spec_macro_packages=[]\nobs_project="openruyi"\n'
+            for sid in ("creek", "2027")
+        ),
+        encoding="utf-8",
+    )
+    report = collect_once(
+        CatalogManager(repo_catalog_dir, overlay),
+        streams=["2027", "creek", "2027"],
+        sandbox_factory=_fixture_sandbox,
+        obs_client_factory=lambda _: obs,
+    )
+    assert not report.has_stage_error
+    assert [r.stream_id for r in report.streams] == ["2027", "creek"]
+    assert len(list((tmp_path / "git").glob("*.git"))) == 1
+    with closing(open_reader(db)) as reader:
+        assert dict(reader.execute("SELECT stream_id, git_head_commit FROM streams")) == {
+            "2027": lts,
+            "creek": main_head,
+        }

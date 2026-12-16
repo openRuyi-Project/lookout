@@ -6,6 +6,7 @@
 
 """Smoke tests for top-level CLI routing and `python -m lookout.cli` execution."""
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -35,10 +36,11 @@ def test_cli_version_flag_outputs_package_version(
     assert f"lookout {__version__}" in captured.out
 
 
-def test_cli_package_supports_module_invocation(repo_root: Path) -> None:
+def test_cli_version_needs_no_web_dependencies(repo_root: Path) -> None:
     result = subprocess.run(
-        [sys.executable, "-B", "-m", "lookout.cli", "--version"],
+        [sys.executable, "-B", "-S", "-m", "lookout.cli", "--version"],
         cwd=repo_root,
+        env={**os.environ, "PYTHONPATH": str(repo_root / "src")},
         capture_output=True,
         encoding="utf-8",
         check=False,

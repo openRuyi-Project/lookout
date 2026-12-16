@@ -139,7 +139,14 @@ def _load_secret_file(raw_value: object, context: str) -> SecretToken:
     return _decode_secret_bytes(raw_bytes, file_ctx)
 
 
-def _parse_port(value: object, context: str) -> int:
+def parse_listen_host(value: object, context: str) -> str:
+    host = require_trimmed_str(value, context)
+    if not host.isprintable() or any(ch.isspace() for ch in host):
+        raise ConfigError(f"{context}: expected a printable host without whitespace")
+    return host
+
+
+def parse_listen_port(value: object, context: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 65535):
         raise ConfigError(f"{context}: expected an integer port in 1..65535, got {value!r}")
     return value
@@ -172,10 +179,10 @@ def parse_runtime_section(overlay_raw: Mapping[str, Any], source_ctx: str) -> Ru
         db_path=optional_field(raw, "db_path", context, _parse_path, DEFAULT_RUNTIME.db_path),
         data_dir=optional_field(raw, "data_dir", context, _parse_path, DEFAULT_RUNTIME.data_dir),
         listen_host=optional_field(
-            raw, "listen_host", context, require_trimmed_str, DEFAULT_RUNTIME.listen_host
+            raw, "listen_host", context, parse_listen_host, DEFAULT_RUNTIME.listen_host
         ),
         listen_port=optional_field(
-            raw, "listen_port", context, _parse_port, DEFAULT_RUNTIME.listen_port
+            raw, "listen_port", context, parse_listen_port, DEFAULT_RUNTIME.listen_port
         ),
         hot_catalog_dir=optional_field(
             raw, "hot_catalog_dir", context, _parse_path, DEFAULT_RUNTIME.hot_catalog_dir

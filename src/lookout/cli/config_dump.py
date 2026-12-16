@@ -8,17 +8,13 @@
 
 import argparse
 import json
-import sys
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from lookout.config import (
-    CatalogManager,
-    ConfigError,
-    SecretToken,
-)
+from lookout.cli._common import add_catalog_arguments
+from lookout.config import CatalogManager, SecretToken
 
 HELP = "Inspect resolved catalog configuration"
 
@@ -34,15 +30,8 @@ def _json_default(value: object) -> object:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-def run(args: argparse.Namespace) -> int:
+def run(manager: CatalogManager, args: argparse.Namespace) -> int:
     """Load the requested catalog (and optional overlay) and print its JSON summary."""
-    try:
-        manager = CatalogManager(args.catalog_dir, args.overlay)
-    except ConfigError as err:
-        # Match argparse exit code 2 for config errors and keep stdout clean for jq.
-        print(f"error: {err}", file=sys.stderr)
-        return 2
-
     catalog = manager.current
     summary: dict[str, Any] = {
         "catalog_digest": catalog.catalog_digest,
@@ -59,16 +48,5 @@ def run(args: argparse.Namespace) -> int:
 
 def configure_parser(parser: argparse.ArgumentParser) -> None:
     """Register CLI arguments and bind the subcommand execution handler."""
-    parser.add_argument(
-        "--catalog-dir",
-        type=Path,
-        required=True,
-        help="Directory containing streams.toml, versions.toml, and packages.toml",
-    )
-    parser.add_argument(
-        "--overlay",
-        type=Path,
-        default=None,
-        help="Optional host overlay TOML file",
-    )
+    add_catalog_arguments(parser)
     parser.set_defaults(handler=run)
