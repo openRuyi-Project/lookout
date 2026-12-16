@@ -187,9 +187,6 @@ def _plans(conn: sqlite3.Connection, catalog: ResolvedCatalog, sid: str, ts: int
     for row in rows:
         policy = catalog.policy_for(row["name"], sid)
         comparison = catalog.tracks.get(policy.comparison_track or "")
-        watches = tuple(
-            catalog.tracks[k] for k in dict.fromkeys(policy.watch) if k in catalog.tracks
-        )
         plans.append(
             _Plan(
                 pkg_id=row["pkg_id"],
@@ -207,7 +204,7 @@ def _plans(conn: sqlite3.Connection, catalog: ResolvedCatalog, sid: str, ts: int
                 last_error=row["last_error"],
                 policy=policy,
                 comparison=comparison,
-                watches=watches,
+                watches=catalog.active_watches(policy),
             )
         )
     return plans

@@ -58,10 +58,18 @@ def test_runtime_defaults_have_single_source_of_truth() -> None:
     assert parse_runtime_section({}, "<overlay>") is DEFAULT_RUNTIME
     assert parse_runtime_section({"runtime": {}}, "<overlay>") == RuntimeSettings()
     parsed = parse_runtime_section(
-        {"runtime": {"enabled_streams": ["creek", "2027", "creek"]}},
+        {
+            "runtime": {
+                "enabled_streams": ["creek", "2027", "creek"],
+                "rule_repo_url": "https://forge.example.org/openruyi/lookout.git/",
+            }
+        },
         "<overlay>",
     )
     assert parsed.enabled_streams == ("creek", "2027")
+    assert parsed.rule_repo_url == "https://forge.example.org/openruyi/lookout"
+    disabled = parse_runtime_section({"runtime": {"rule_repo_url": False}}, "<overlay>")
+    assert disabled.rule_repo_url is None
 
 
 def test_secret_file_permissions_and_exception_chains_never_leak_secrets(
@@ -139,6 +147,25 @@ def test_secret_file_permissions_and_exception_chains_never_leak_secrets(
             {"github_token_file": "/tmp/bad\x00token"},
             "null characters",
             id="null-byte-in-secret-path",
+        ),
+        pytest.param({"rule_repo_url": "https://forge.test"}, "repository path", id="bare-host"),
+        pytest.param({"rule_repo_url": "https://@forge.test/a/b"}, "credentials", id="no-user"),
+        pytest.param({"rule_repo_url": "https://forge.test/a\nb/c"}, "base URL", id="newline"),
+        pytest.param({"rule_repo_url": "https://forge.test/a/b?"}, "base URL", id="empty-query"),
+        pytest.param(
+            {"rule_repo_url": True},
+            "URL string or false",
+            id="bool-true-rule-repo-url",
+        ),
+        pytest.param(
+            {"rule_repo_url": "https://user:secret@example.org/repo"},
+            "credentials",
+            id="credentials-in-rule-repo-url",
+        ),
+        pytest.param(
+            {"rule_repo_url": "https://["},
+            "invalid URL",
+            id="malformed-ipv6-rule-repo-url",
         ),
         pytest.param(
             {"unknown_runtime_opt": "x"},

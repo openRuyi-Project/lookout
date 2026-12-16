@@ -7,10 +7,11 @@
 """Base catalog model, regular-file TOML reader, and unified catalog assembly."""
 
 import hashlib
+import json
 import stat
 import tomllib
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import KeysView, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -19,6 +20,7 @@ from lookout.config._common import (
     ConfigError,
     ScalarValue,
     canonical_digest,
+    canonical_json,
     is_table,
     require_table,
     validate_package_name,
@@ -40,6 +42,19 @@ CATALOG_FILENAMES = (_STREAMS_FILE, _VERSIONS_FILE, _PACKAGES_FILE)
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogDeclarations:
+    """Public inputs before host overrides and branch inheritance."""
+
+    package_json: Mapping[str, str]
+    track_ids: KeysView[str]
+
+    def package(self, name: str) -> dict[str, Any] | None:
+        """Return a detached declaration, never a synthesized default."""
+        data = self.package_json.get(name)
+        return json.loads(data) if data is not None else None
+
+
+@dataclass(frozen=True, slots=True)
 class ResolvedCatalog:
     """Validated, deeply immutable snapshot of streams, package policies, and version tracks."""
 
@@ -48,6 +63,11 @@ class ResolvedCatalog:
     tracks: Mapping[str, VersionTrack]
     track_options: Mapping[str, ScalarValue]
     catalog_digest: str
+    declarations: CatalogDeclarations = field(repr=False, compare=False)
+
+    def active_watches(self, policy: PackagePolicy) -> tuple[VersionTrack, ...]:
+        """Resolve each available watch once, in declared order."""
+        return tuple(self.tracks[k] for k in dict.fromkeys(policy.watch) if k in self.tracks)
 
     def declared_policy_for(
         self, package_name: str, stream_id: str | None = None
@@ -79,17 +99,25 @@ class BaseCatalog:
     raw_packages: Mapping[str, Any]
     source_dir: Path | None = None
     raw_digest: bytes = b""
+    stamps: tuple[tuple[int, ...], ...] = ()
 
 
-def read_regular_bytes(path: Path) -> bytes:
-    """Read raw bytes from a regular file while rejecting null paths and special files."""
-    # Check S_ISREG via stat() before reading to reject directories or pipes
-    # while still chaining FileNotFoundError (PEP 3134).
+def _file_stamp(path: Path) -> tuple[int, ...]:
     if "\x00" in str(path):
         raise ConfigError(f"{path!r}: path must not contain null characters")
     try:
-        if not stat.S_ISREG(path.stat().st_mode):
-            raise ConfigError(f"{path}: expected a regular file")
+        info = path.stat()
+    except OSError as err:
+        raise ConfigError(f"{path}: cannot read TOML file: {err}") from err
+    if not stat.S_ISREG(info.st_mode):
+        raise ConfigError(f"{path}: expected a regular file")
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def read_regular_bytes(path: Path) -> bytes:
+    """Reject directories and pipes before opening the file."""
+    _file_stamp(path)
+    try:
         return path.read_bytes()
     except OSError as err:
         raise ConfigError(f"{path}: cannot read TOML file: {err}") from err
@@ -103,6 +131,16 @@ def parse_toml_bytes(raw_bytes: bytes, path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: TOML file is not valid UTF-8: {err}") from err
     except tomllib.TOMLDecodeError as err:
         raise ConfigError(f"{path}: invalid TOML syntax: {err}") from err
+
+
+def render_catalog_entry(name: str, fields: Mapping[str, Any]) -> str:
+    """Keep the next top-level key outside this entry when pasting a draft."""
+    import tomlkit
+
+    table = tomlkit.inline_table()
+    for key, value in fields.items():
+        table[key] = value
+    return tomlkit.dumps({name: table}).strip()
 
 
 def _check_declared_tracks(
@@ -168,6 +206,8 @@ def assemble_resolved_catalog(
     packages: Mapping[str, PackageRules],
     tracks: Mapping[str, VersionTrack],
     track_options: Mapping[str, ScalarValue],
+    *,
+    declarations: CatalogDeclarations | None = None,
 ) -> ResolvedCatalog:
     """Compute the top-level catalog digest and wrap entity mappings in read-only views.
 
@@ -187,6 +227,7 @@ def assemble_resolved_catalog(
         tracks=_read_only_view(tracks),
         track_options=_read_only_view(track_options),
         catalog_digest=catalog_digest,
+        declarations=declarations or CatalogDeclarations(MappingProxyType({}), tracks.keys()),
     )
 
 
@@ -206,8 +247,14 @@ def decode_base_catalog(
     tracks, track_options = parse_versions(raw_versions, versions_source)
     packages = parse_packages(raw_packages, packages_source)
     validate_declared_policies(packages, raw_packages, streams, tracks, packages_source)
+    declarations = CatalogDeclarations(
+        MappingProxyType({k: canonical_json(v) for k, v in raw_packages.items()}),
+        tracks.keys(),
+    )
     return BaseCatalog(
-        catalog=assemble_resolved_catalog(streams, packages, tracks, track_options),
+        catalog=assemble_resolved_catalog(
+            streams, packages, tracks, track_options, declarations=declarations
+        ),
         raw_streams=_read_only_view(raw_streams),
         raw_packages=_read_only_view(raw_packages),
         source_dir=source_dir,
@@ -259,7 +306,9 @@ def apply_overlay(
         )
         validate_declared_policies(packages, patch_packages, all_streams, tracks, source_ctx)
 
-    return assemble_resolved_catalog(streams, packages, tracks, track_options)
+    return assemble_resolved_catalog(
+        streams, packages, tracks, track_options, declarations=cat.declarations
+    )
 
 
 def load_base_catalog(
@@ -267,8 +316,15 @@ def load_base_catalog(
     *,
     cached: BaseCatalog | None = None,
 ) -> BaseCatalog:
-    """Read, hash, and validate a base catalog directory, reusing cached when bytes match."""
-    buffers = {name: read_regular_bytes(catalog_dir / name) for name in CATALOG_FILENAMES}
+    """Reuse unchanged local files. A new publication must pass the byte check."""
+    paths = {name: catalog_dir / name for name in CATALOG_FILENAMES}
+    stamps = tuple(map(_file_stamp, paths.values()))
+    if cached is not None and cached.source_dir == catalog_dir and cached.stamps == stamps:
+        return cached
+
+    buffers = {name: read_regular_bytes(path) for name, path in paths.items()}
+    if stamps != tuple(map(_file_stamp, paths.values())):
+        raise ConfigError(f"{catalog_dir}: catalog changed during read")
     hasher = hashlib.sha256()
     for buf in buffers.values():
         hasher.update(len(buf).to_bytes(8, "big"))
@@ -276,10 +332,10 @@ def load_base_catalog(
     raw_digest = hasher.digest()
 
     if cached is not None and cached.source_dir == catalog_dir and cached.raw_digest == raw_digest:
-        return cached
+        return replace(cached, stamps=stamps)
 
     tables = {name: parse_toml_bytes(buf, catalog_dir / name) for name, buf in buffers.items()}
-    return decode_base_catalog(
+    base = decode_base_catalog(
         tables[_STREAMS_FILE],
         tables[_VERSIONS_FILE],
         tables[_PACKAGES_FILE],
@@ -289,6 +345,7 @@ def load_base_catalog(
         source_dir=catalog_dir,
         raw_digest=raw_digest,
     )
+    return replace(base, stamps=stamps)
 
 
 def load_catalog_dir(catalog_dir: Path) -> ResolvedCatalog:

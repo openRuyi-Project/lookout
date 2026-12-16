@@ -12,6 +12,7 @@ import re
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
 from typing import Any, TypeIs, cast
+from urllib.parse import SplitResult, urlsplit
 
 type ScalarValue = str | int | bool
 type ConfigValue = ScalarValue | tuple[ConfigValue, ...] | Mapping[str, ConfigValue]
@@ -31,17 +32,21 @@ def _digest_default(value: object) -> object:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-def canonical_digest(payload: Any) -> str:
-    """Return a deterministic 64-character SHA-256 hex digest for JSON-compatible data."""
-    encoded = json.dumps(
+def canonical_json(payload: Any) -> str:
+    """Encode catalog data in one stable order, including read-only mappings."""
+    return json.dumps(
         payload,
         sort_keys=True,
         ensure_ascii=False,
         allow_nan=False,
         separators=(",", ":"),
         default=_digest_default,
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+    )
+
+
+def canonical_digest(payload: Any) -> str:
+    """Return a deterministic 64-character SHA-256 hex digest for JSON-compatible data."""
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
 def entity_fingerprint(payload: Any) -> str:
@@ -111,6 +116,39 @@ def require_trimmed_str(value: object, context: str) -> str:
     if not isinstance(value, str) or not value or value.strip() != value:
         raise ConfigError(f"{context}: expected a non-empty string without outer whitespace")
     return value
+
+
+def split_url_safely(raw: str, context: str) -> SplitResult:
+    """Parse a URL string, force port validation, and reject embedded credentials."""
+    # Read .port eagerly because urlsplit validates port digits lazily, and drop the
+    # underlying ValueError chain so malformed URLs carrying credentials never leak text.
+    try:
+        parsed = urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        raise ConfigError(f"{context}: invalid URL")
+    if parsed.username is not None:
+        raise ConfigError(f"{context}: URL must not embed credentials")
+    return parsed
+
+
+def parse_http_base_url(value: object, context: str) -> str:
+    """Validate an HTTP(S) base URL free of credentials, query parameters, and fragments."""
+    raw = require_trimmed_str(value, context)
+    parsed = split_url_safely(raw, context)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or any(c in raw for c in "?#\\")
+        or not raw.isprintable()
+        or any(c.isspace() for c in raw)
+    ):
+        raise ConfigError(
+            f"{context}: expected an HTTP(S) base URL without credentials, query, or fragment"
+        )
+    return raw
 
 
 def require_scalar(value: object, context: str) -> ScalarValue:

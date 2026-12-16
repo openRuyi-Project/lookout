@@ -10,6 +10,7 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -155,6 +156,7 @@ class CatalogManager:
     def __init__(self, builtin_dir: Path, overlay_path: Path | None = None) -> None:
         self._builtin_dir = builtin_dir
         self._overlay_path = overlay_path
+        self._lock = threading.Lock()
         self._snapshot = self._build_snapshot(previous=None)
 
     @property
@@ -186,7 +188,7 @@ class CatalogManager:
 
         if (
             previous is not None
-            and base is previous.base
+            and base.catalog is previous.base.catalog
             and overlay_bytes == previous.overlay_bytes
         ):
             current = previous.current
@@ -205,6 +207,21 @@ class CatalogManager:
             settings=settings,
         )
 
+    def _refresh_locked(self) -> _ManagerSnapshot:
+        try:
+            self._snapshot = self._build_snapshot(previous=self._snapshot)
+        except (ConfigError, OSError) as err:
+            _LOGGER.warning(
+                "Catalog hot reload failed; retaining last known-good snapshot: %s", err
+            )
+        return self._snapshot
+
+    def reload_snapshot(self) -> tuple[ResolvedCatalog, RuntimeSettings]:
+        """Reload for a reader without computing a collector's scheduling diff."""
+        with self._lock:
+            snap = self._refresh_locked()
+            return snap.current, snap.settings
+
     def reload_if_changed(self) -> tuple[bool, set[str]]:
         """Reload configuration and report catalog changes.
 
@@ -215,17 +232,9 @@ class CatalogManager:
         effective catalog digest unchanged return (False, set()). Failed reloads
         retain the last known-good snapshot.
         """
-        prev = self._snapshot
-        try:
-            next_snap = self._build_snapshot(previous=prev)
-        except (ConfigError, OSError) as err:
-            _LOGGER.warning(
-                "Catalog hot reload failed; retaining last known-good snapshot: %s",
-                err,
-            )
+        with self._lock:
+            prev = self._snapshot.current
+            current = self._refresh_locked().current
+        if current.catalog_digest == prev.catalog_digest:
             return False, set()
-
-        self._snapshot = next_snap
-        if next_snap.current.catalog_digest == prev.current.catalog_digest:
-            return False, set()
-        return True, _diff_affected_packages(prev.current, next_snap.current)
+        return True, _diff_affected_packages(prev, current)

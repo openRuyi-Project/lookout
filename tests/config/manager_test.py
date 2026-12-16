@@ -10,6 +10,7 @@ import logging
 import os
 import stat
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -408,3 +409,19 @@ def test_reload_tracks_branch_specific_bindings_only_on_active_streams(tmp_path:
     versions_v3 = versions_v2b.replace('prefix = "openssl-3.0-"', 'prefix = "openssl-3.0-r2-"')
     atomic_write_bytes(base_dir / "versions.toml", versions_v3.encode("utf-8"))
     assert manager.reload_if_changed() == (True, set())
+
+
+def test_reader_reuses_unchanged_files_but_not_an_identical_timestamp(tmp_path: Path) -> None:
+    root = _write_catalog_dir(tmp_path)
+    manager = CatalogManager(root)
+    snapshot = manager.current
+    with patch.object(Path, "read_bytes", side_effect=AssertionError("reread catalog")):
+        assert manager.reload_snapshot()[0] is snapshot
+
+    path = root / "versions.toml"
+    before = path.stat()
+    atomic_write_bytes(path, _VERSIONS_V1.replace("5401", "5402").encode())
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    updated, _ = manager.reload_snapshot()
+    assert updated.tracks["glibc"].options["anitya_id"] == 5402
+    assert snapshot.tracks["glibc"].options["anitya_id"] == 5401
