@@ -270,6 +270,19 @@ The reader can reuse decoded project metadata by exact content, not the current 
 A status heartbeat does not extend source or history deadlines. Do not issue HTTP 304
 for a source-match view solely from the package projection watermark in Section 5.
 
+### Build identity across configuration changes
+
+A target ID selects a column. It does not identify a build by itself. Match the OBS
+API, project, repository and architecture before assigning a saved result to that
+column. Changing the label or web URL does not invalidate a build. Rebinding an
+architecture still requires a different target ID.
+
+Before stream sync, the Web reader masks mismatched cells and omits their facets.
+On sync, a repository or service change removes the affected live cells and facet
+rows and queues the providers' capabilities for dependency checks in the same
+transaction. Historical OBS observations keep their original coordinates. The
+aggregate build state describes the last observation, not a newly confirmed build.
+
 ### Bounded Capability Fan-Out
 
 Provider mutations schedule consumer `requires` re-evaluation without rewriting unchanged consumer projections.
@@ -307,3 +320,20 @@ Because a package can be both `error` (`degraded`) and `stale`, and unprobed pac
 
 * If `next_stale_at IS NULL` or `now < next_stale_at`, zero observations have expired since `meta_state.revision`, so `(revision, 0)` uniquely identifies freshness in `O(1)`.
 * If `now >= next_stale_at` and no writes occur, `revision` and `next_stale_at` remain constant while second and later packages (or sibling domains on the same package) cross their own `stale_at` deadlines. HTTP `ETag` / `304` caches must either query the current expiration boundary (`idx_proj_stale` for stream listings, `observations.stale_at` for package detail pages) or skip `304` reuse once `now >= next_stale_at`.
+
+### Web read boundary
+
+* `GET /` and `GET /api/v1/packages` use the same listing query. Exact lookup on
+  `/packages/{name}` and `/api/v1/packages/{name}` uses the SPEC directory name
+  grammar (up to 128 characters), not the 100-character search limit. Omit
+  `stream` to select the first tab. A blank stream or an unavailable target filter
+  returns 422. Exceeding a filter budget is not the same as reaching it.
+* A synchronous request owns one read-only connection. Its transaction pins the
+  revision, build bindings and evidence. Render after releasing the snapshot.
+  Restart the Web process to change the database path.
+* At fixed revision, the greatest expired listing deadline identifies the entire
+  expired prefix. Detail validators also depend on the stale domains and current
+  OBS source match. Both include tab order because the catalog digest ignores it.
+* Normal links and forms need no JavaScript. A client sending `HX-Request: true`
+  receives the results fragment, except on history restore. The distribution does
+  not bundle an htmx client.
