@@ -147,7 +147,12 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% set check = detail.version_check %}
     {% set ver = detail.item.version_state | version_status %}
     <p>
-      Comparison: <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
+      {% if detail.rule_proposal.pending_collection %}
+        Previous comparison: <span class="badge">{{ ver.text }}</span>
+        <span class="badge badge-warn">Catalog rule updated. Awaiting collection.</span>
+      {% else %}
+        Comparison: <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
+      {% endif %}
       {% if check and check.is_stale %}<span class="badge badge-warn">Stale evidence</span>{% endif %}
       {% if check and check.check_state in ("error", "degraded") %}
         <span class="badge badge-warn">Check {{ check.check_state }}</span>
@@ -220,6 +225,34 @@ SPDX-License-Identifier: MulanPSL-2.0
         </table>
       {% endif %}
     {% endif %}
+  </section>
+  {% set rule = detail.rule_proposal %}
+  <section class="panel" aria-labelledby="rule-heading">
+    <h2 id="rule-heading">Catalog Rule &amp; Contribution</h2>
+    <p>
+      Comparison binding:
+      {% if rule.comparison_track is none %}
+        <code>compare = false</code>
+      {% elif rule.track_defined %}
+        <code>{{ rule.comparison_track }}</code>
+      {% else %}
+        <code>{{ rule.comparison_track }}</code> <span class="badge badge-warn">Missing track</span>
+      {% endif %}
+      {% if rule.track_label %}· Series: <code>{{ rule.track_label }}</code>{% endif %}
+      {% if rule.watches %}· Watch: <code>{{ rule.watches | join(", ") }}</code>{% endif %}
+    </p>
+    {% if rule.notes %}<p class="meta-text">Rule notes: {{ rule.notes }}</p>{% endif %}
+    <p class="meta-text">
+      Target catalog file: <code>catalog/openruyi/{{ rule.target_file }}</code>
+      {% if rule.edit_url %}
+        · <a href="{{ rule.edit_url }}" rel="noopener noreferrer">Edit {{ rule.target_file }}</a>
+      {% endif %}
+      {% if rule.prefilled_url %}
+        · <a href="{{ rule.prefilled_url }}" rel="noopener noreferrer">Open pre-filled issue</a>
+      {% endif %}
+    </p>
+    <p class="meta-text">Public catalog draft only. Replace any existing entry, including its branches.</p>
+    <pre><code>{{ rule.toml_snippet }}</code></pre>
   </section>
   <section class="panel" aria-labelledby="checks-heading">
     <h2 id="checks-heading">Observation Health</h2>

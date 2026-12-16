@@ -33,6 +33,7 @@ from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
 from lookout.web.listing import PackageListItem, StreamTab, public_item, stream_tabs
+from lookout.web.proposal import RuleProposalView, build_rule_proposal
 
 _DOMAIN_LABELS: dict[str, str] = {
     "rpm_spec": "RPM SPEC",
@@ -123,6 +124,7 @@ class PackageDetailView:
     spec: SpecFact | None
     obs_build: ObsDossierView | None
     upstream_version: UpstreamVersionFact | None
+    rule_proposal: RuleProposalView
 
     @property
     def version_check(self) -> ObservationStatusView | None:
@@ -204,6 +206,24 @@ def _obs_evidence(
         raise StorageError(f"invalid OBS evidence for {name!r}") from exc
 
 
+def _decode_detail_facts(
+    name: str, facts: dict[str, str]
+) -> tuple[SpecFact | None, UpstreamVersionFact | None]:
+    try:
+        spec = decode_spec_fact(facts["rpm_spec"]) if "rpm_spec" in facts else None
+    except ValueError as exc:
+        raise StorageError(f"invalid SPEC evidence for {name!r}") from exc
+    try:
+        version = (
+            decode_upstream_version_fact(facts[VERSION_DOMAIN_ID], expected_name=name)
+            if VERSION_DOMAIN_ID in facts
+            else None
+        )
+    except ValueError as exc:
+        raise StorageError(f"invalid upstream_version evidence for {name!r}") from exc
+    return spec, version
+
+
 def detail_snapshot(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
@@ -214,7 +234,9 @@ def detail_snapshot(
     theme: str,
     if_none_match: str | None,
     ts: int,
+    rule_repo_url: str | None = None,
 ) -> tuple[str, PackageDetailView | None]:
+    policy = catalog.policy_for(name, stream.stream_id)
     with read_tx(conn):
         meta = read_meta_state(conn)
         row = read_projected_package(conn, stream.stream_id, name, now=ts)
@@ -237,6 +259,7 @@ def detail_snapshot(
         }
         obs, match = _obs_evidence(conn, stream, name, checks.get("obs_build"), ts)
         statuses = tuple(_status(r, ts) for r in checks.values())
+        # Host overrides can mask edits to the public declaration in catalog_digest.
         etag = entity_tag(
             meta.revision,
             catalog,
@@ -247,6 +270,10 @@ def detail_snapshot(
             row.is_stale,
             tuple(s.domain for s in statuses if s.is_stale),
             match,
+            policy.notes,
+            catalog.declarations.package_json.get(name),
+            name in catalog.declarations.track_ids,
+            rule_repo_url,
         )
         if if_none_match_satisfied(if_none_match, etag):
             return etag, None
@@ -260,28 +287,31 @@ def detail_snapshot(
             )
         )
 
-    try:
-        spec = decode_spec_fact(facts["rpm_spec"]) if "rpm_spec" in facts else None
-    except ValueError as exc:
-        raise StorageError(f"invalid SPEC evidence for {name!r}") from exc
-    try:
-        version = (
-            decode_upstream_version_fact(facts[VERSION_DOMAIN_ID], expected_name=name)
-            if VERSION_DOMAIN_ID in facts
-            else None
-        )
-    except ValueError as exc:
-        raise StorageError(f"invalid upstream_version evidence for {name!r}") from exc
+    spec, version = _decode_detail_facts(name, facts)
+    item = public_item(row, stream, bound)
+    proposal = build_rule_proposal(
+        catalog,
+        stream_id=stream.stream_id,
+        name=name,
+        revision=meta.revision,
+        version_state=item.version_state,
+        packaged_version=item.packaged_version,
+        spec_commit=item.spec_commit,
+        spec=spec,
+        version_fact=version,
+        rule_repo_url=rule_repo_url,
+    )
     return etag, PackageDetailView(
         revision=meta.revision,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
         streams=stream_tabs(catalog),
         targets=tuple(stream.targets.values()),
-        item=public_item(row, stream, bound),
+        item=item,
         observations=statuses,
         # The JSON adapter accepts a dict, not the evidence model's read-only proxy.
         spec=replace(spec, targets=dict(spec.targets)) if spec else None,
         obs_build=_obs_view(obs, match) if obs is not None else None,
         upstream_version=version,
+        rule_proposal=proposal,
     )

@@ -22,6 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from lookout import __version__
 from lookout.config import CatalogManager, ResolvedCatalog
+from lookout.config.runtime import DEFAULT_RULE_REPO_URL, parse_rule_repo_url
 from lookout.kernel import QueryError, StorageError, open_reader, read_meta_state
 from lookout.web.packages import create_jinja_env, resolve_theme
 from lookout.web.packages import router as packages_router
@@ -63,7 +64,7 @@ class ReadinessStatus:
 @dataclass(frozen=True, slots=True)
 class _WebRuntimeState:
     db_path: Path
-    current_catalog: Callable[[], ResolvedCatalog]
+    current_snapshot: Callable[[], tuple[ResolvedCatalog, str | None]]
     jinja: Environment
     clock: Callable[[], int]
 
@@ -157,26 +158,32 @@ def create_app(
     db_path: Path | None = None,
     catalog: ResolvedCatalog | None = None,
     manager: CatalogManager | None = None,
+    rule_repo_url: str | None = DEFAULT_RULE_REPO_URL,
     clock: Callable[[], int] = _wall_clock_sec,
 ) -> FastAPI:
     """Assemble the read-only FastAPI web and JSON API v1 application."""
     if manager is not None:
         if db_path is not None or catalog is not None:
             raise ValueError("pass either manager or (db_path, catalog), not both")
+        # Keep db_path process-bound while hot-reloading catalog rules and UI links per request.
         db_path = manager.settings.db_path
 
-        def current_catalog() -> ResolvedCatalog:
-            return manager.current
+        def current_snapshot() -> tuple[ResolvedCatalog, str | None]:
+            active_catalog, settings = manager.reload_snapshot()
+            return active_catalog, settings.rule_repo_url
 
     else:
         if db_path is None or catalog is None:
             raise ValueError("create_app requires either manager or both db_path and catalog")
 
-        def current_catalog() -> ResolvedCatalog:
-            return catalog
+        if rule_repo_url is not None:
+            rule_repo_url = parse_rule_repo_url(rule_repo_url, "rule_repo_url")
+
+        def current_snapshot() -> tuple[ResolvedCatalog, str | None]:
+            return catalog, rule_repo_url
 
     app = FastAPI(title="openRuyi Lookout", version=__version__)
-    app.state.lookout = _WebRuntimeState(db_path, current_catalog, create_jinja_env(), clock)
+    app.state.lookout = _WebRuntimeState(db_path, current_snapshot, create_jinja_env(), clock)
     _register_exception_handlers(app)
     _register_probe_routes(app)
     app.include_router(

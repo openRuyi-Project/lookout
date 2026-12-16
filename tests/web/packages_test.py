@@ -7,6 +7,7 @@
 """End-to-end HTTP, SSR/htmx, OpenAPI, RFC 9457, and staleness-aware ETag contract tests."""
 
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
@@ -873,6 +874,9 @@ def test_malformed_projection_is_not_a_valid_vendoring_claim(tmp_path: Path) -> 
 
 
 def _seed_upstream_comparison(db: Path, catalog: ResolvedCatalog) -> None:
+    cmp_track = catalog.tracks.get("glibc@commits")
+    watch_track = catalog.tracks.get("glibc")
+    policy = catalog.policy_for("glibc", "creek")
     ver_fact = UpstreamVersionFact(
         name="glibc",
         fact_state="changed",
@@ -880,8 +884,8 @@ def _seed_upstream_comparison(db: Path, catalog: ResolvedCatalog) -> None:
         spec_commit="a" * 40,
         comparison_track="glibc@commits",
         comparison_source="gitea",
-        comparison_track_fingerprint="fp-track",
-        track_label="2.39-branch",
+        comparison_track_fingerprint=cmp_track.fingerprint if cmp_track else "fp-track",
+        track_label=policy.track_label if "glibc" in catalog.packages else "2.39-branch",
         latest_version=None,
         upstream_id="forge.sourceware.org/glibc/glibc-mirror",
         revision=SourceRevisionEvidence(
@@ -897,7 +901,7 @@ def _seed_upstream_comparison(db: Path, catalog: ResolvedCatalog) -> None:
             WatchedTrackFact(
                 track_id="glibc",
                 source="anitya_stable",
-                track_fingerprint="fp-watch",
+                track_fingerprint=watch_track.fingerprint if watch_track else "fp-watch",
                 version="2.40",
                 observed_at=100,
                 stale_at=3700,
@@ -974,3 +978,190 @@ def test_previous_spec_comparison_is_history_not_a_current_facet(tmp_path: Path)
         page = client.get("/packages/glibc").raise_for_status().text
         assert "Historical evidence" in page and "2.40" in page
         assert "Commit changed" not in page and "Commit changed" not in client.get("/").text
+
+
+def test_web_hot_reloads_rules_invalidates_etag_and_recovers_from_faults(
+    fixture_catalog_dir: Path,
+    fixture_catalog: ResolvedCatalog,
+    tmp_path: Path,
+) -> None:
+    import tomllib
+
+    from lookout.config import CatalogManager
+
+    db = tmp_path / "hot-web.db"
+    _seed_upstream_comparison(db, fixture_catalog)
+    overlay = tmp_path / "lookout.toml"
+    overlay.write_text(f'[runtime]\ndb_path = "{db.as_posix()}"\n', encoding="utf-8")
+    manager = CatalogManager(fixture_catalog_dir, overlay)
+
+    with TestClient(create_app(manager=manager, clock=lambda: 120)) as client:
+        first = client.get("/packages/glibc").raise_for_status()
+        _assert_valid_html(first.text)
+        etag1 = first.headers["etag"]
+        assert client.get("/packages/glibc", headers={"If-None-Match": etag1}).status_code == 304
+
+        api1 = client.get("/api/v1/packages/glibc").raise_for_status().json()
+        prop1 = api1["rule_proposal"]
+        assert prop1["target_file"] == "packages.toml"
+        assert prop1["pending_collection"] is False
+        assert prop1["edit_url"].endswith("/edit/main/catalog/openruyi/packages.toml")
+        assert "/issues/new?" in prop1["prefilled_url"]
+        assert "glibc" in tomllib.loads(prop1["toml_snippet"])
+
+        # Commentary and rule_repo_url keep catalog_digest unchanged yet invalidate detail ETag.
+        overlay.write_text(
+            f'[runtime]\ndb_path = "{db.as_posix()}"\n'
+            'rule_repo_url = "https://forge.example.org/openruyi/rules"\n\n'
+            '[packages.glibc]\nnotes = "Pinned upstream master branch."\n',
+            encoding="utf-8",
+        )
+        second = client.get("/packages/glibc", headers={"If-None-Match": etag1})
+        assert second.status_code == 200
+        assert "Pinned upstream master branch." in second.text
+        assert "https://forge.example.org/openruyi/rules/edit/main/" in second.text
+
+        # Policy edit before next collect pass flags pending_collection without server restart.
+        overlay.write_text(
+            f'[runtime]\ndb_path = "{db.as_posix()}"\nrule_repo_url = false\n\n'
+            "[packages.glibc]\ncompare = false\n",
+            encoding="utf-8",
+        )
+        api3 = client.get("/api/v1/packages/glibc").raise_for_status().json()
+        assert api3["rule_proposal"]["comparison_track"] is None
+        assert api3["rule_proposal"]["pending_collection"] is True
+        assert api3["rule_proposal"]["edit_url"] is None
+        assert api3["rule_proposal"]["prefilled_url"] is None
+        page3 = client.get("/packages/glibc").raise_for_status().text
+        _assert_valid_html(page3)
+        assert "Catalog rule updated." in page3 and "Previous comparison:" in page3
+
+        # Corrupt overlay retains last known-good snapshot instead of returning 500.
+        overlay.write_text("[runtime\nbroken =", encoding="utf-8")
+        assert client.get("/packages/glibc").status_code == 200
+
+        # Corrupt hot_catalog_dir falls back to built-in catalog while keeping valid overlay rules.
+        hot_dir = tmp_path / "hot"
+        hot_dir.mkdir()
+        for fname in ("streams.toml", "versions.toml", "packages.toml"):
+            (hot_dir / fname).write_bytes((fixture_catalog_dir / fname).read_bytes())
+        (hot_dir / "packages.toml").write_text(
+            (fixture_catalog_dir / "packages.toml").read_text(encoding="utf-8")
+            + '\nglibc_bad = "not-a-table"\n',
+            encoding="utf-8",
+        )
+        overlay.write_text(
+            f'[runtime]\ndb_path = "{db.as_posix()}"\nhot_catalog_dir = "{hot_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        recovered = client.get("/api/v1/packages/glibc").raise_for_status().json()
+        assert recovered["rule_proposal"]["comparison_track"] == "glibc@commits"
+        assert recovered["rule_proposal"]["pending_collection"] is False
+
+
+def test_untracked_package_rule_proposal_uses_corroborated_source0(
+    fixture_catalog: ResolvedCatalog,
+    tmp_path: Path,
+) -> None:
+    import tomllib
+
+    from lookout.domains.rpm_spec.models import SpecFact, SpecFileRef, encode_spec_fact
+
+    db = tmp_path / "untracked.db"
+    spec = SpecFact(
+        spec_path="SPECS/python-demo/python-demo.spec",
+        spec_sha256="c" * 64,
+        spec_commit="d" * 40,
+        name="python-demo",
+        version="1.2.0",
+        release="1",
+        summary="Demo package",
+        license="MIT",
+        url=None,
+        description=None,
+        buildsystem="pyproject",
+        go_module=None,
+        sources=(
+            SpecFileRef(
+                0,
+                "https://files.pythonhosted.org/packages/ab/cd/demo_pkg-1.2.0.tar.gz",
+            ),
+        ),
+        subpackages=(),
+        patch_cves=(),
+        changelog_cves=(),
+        lockfiles=(),
+        vendor_artifacts=(),
+        bundled_provides=(),
+        targets={
+            "rva23": TargetSpecSummary("rva23", "riscv64", "ok", "1.2.0", "1"),
+        },
+    )
+    with closing(open_writer(db, now=50)) as writer:
+        sync_catalog_streams(writer, fixture_catalog, now=50)
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite(
+                    "creek",
+                    "python-demo",
+                    spec_commit=spec.spec_commit,
+                    packaged_version="1.2.0",
+                    packaged_release="1",
+                )
+            ],
+            observations=[
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="python-demo",
+                    domain="rpm_spec",
+                    fact_state="ok",
+                    fact_json=encode_spec_fact(spec),
+                    input_fingerprint="fp-spec",
+                    stale_after_sec=3600,
+                    next_due_at=3650,
+                )
+            ],
+            now=50,
+        )
+
+    with TestClient(create_app(db_path=db, catalog=fixture_catalog, clock=lambda: 60)) as client:
+        detail = client.get("/api/v1/packages/python-demo").raise_for_status().json()
+        prop = detail["rule_proposal"]
+        assert prop["target_file"] == "versions.toml"
+        assert prop["track_defined"] is False
+        assert prop["edit_url"].endswith("/edit/main/catalog/openruyi/versions.toml")
+        parsed_snippet = tomllib.loads(prop["toml_snippet"])
+        assert parsed_snippet == {"python-demo": {"source": "pypi", "pypi": "demo-pkg"}}
+        _assert_valid_html(client.get("/packages/python-demo").raise_for_status().text)
+
+
+def test_public_rule_change_beneath_overlay_invalidates_detail_only(
+    fixture_catalog_dir: Path, tmp_path: Path
+) -> None:
+    directory = shutil.copytree(fixture_catalog_dir, tmp_path / "catalog")
+    db = tmp_path / "web.db"
+    overlay = tmp_path / "lookout.toml"
+    overlay.write_text(
+        f'[runtime]\ndb_path="{db}"\n[packages.glibc.branches.creek]\nnotes="local"\n',
+        encoding="utf-8",
+    )
+    manager = CatalogManager(directory, overlay)
+    _seed_upstream_comparison(db, manager.current)
+    digest = manager.current.catalog_digest
+    with TestClient(create_app(manager=manager, clock=lambda: 120)) as client:
+        url = "/api/v1/packages/glibc"
+        old = client.get(url).raise_for_status()
+        listing = client.get("/api/v1/packages").raise_for_status()
+        path = directory / "packages.toml"
+        atomic_write_bytes(
+            path, path.read_bytes().replace(b'glibc = {', b'glibc = { notes = "LTS",')
+        )
+        updated = client.get(url, headers={"If-None-Match": old.headers["etag"]})
+        assert updated.status_code == 200
+        rule = updated.json()["rule_proposal"]
+        assert rule["notes"] == "local" and "LTS" in rule["toml_snippet"]
+        assert "local" not in rule["toml_snippet"]
+        assert manager.current.catalog_digest == digest
+        headers = {"If-None-Match": listing.headers["etag"]}
+        assert client.get("/api/v1/packages", headers=headers).status_code == 304

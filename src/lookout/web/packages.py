@@ -102,7 +102,7 @@ def _listing(
     request: Request, params: ListingParams, representation: str, theme: str = ""
 ) -> tuple[str, PackageListView | None]:
     state = request.app.state.lookout
-    catalog = state.current_catalog()
+    catalog, _ = state.current_snapshot()
     stream = _resolve_stream(catalog, params.stream)
     query = PackageQuery(
         stream.stream_id,
@@ -130,7 +130,7 @@ def _detail(
     if not PACKAGE_NAME_RE.fullmatch(name):
         raise QueryError("invalid package name parameter")
     state = request.app.state.lookout
-    catalog = state.current_catalog()
+    catalog, rule_repo_url = state.current_snapshot()
     selected = _resolve_stream(catalog, stream)
     with state.reader() as conn:
         return detail_snapshot(
@@ -142,6 +142,7 @@ def _detail(
             theme=theme,
             if_none_match=request.headers.get("If-None-Match"),
             ts=state.clock(),
+            rule_repo_url=rule_repo_url,
         )
 
 
