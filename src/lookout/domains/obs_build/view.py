@@ -14,13 +14,14 @@ from itertools import batched
 from lookout.config import StreamConfig
 from lookout.domains.obs_build._evidence import (
     ProjectMetadataSnapshot,
+    StoredUpstreamCheckpoint,
     decode_metadata,
     history_subject_key,
     meta_subject_key,
     read_checkpoints,
 )
 from lookout.domains.obs_build.models import ObsBuildFact, decode_obs_build_fact
-from lookout.kernel.db import SQL_CHUNK_SIZE, now_sec, read_tx
+from lookout.kernel.db import SQL_CHUNK_SIZE, StorageError, now_sec, read_tx
 
 
 def _matches_inventory(
@@ -70,6 +71,62 @@ def _read_facts(
     return rows
 
 
+def _read_fresh_checks(
+    conn: sqlite3.Connection, stream: StreamConfig, ts: int
+) -> tuple[StoredUpstreamCheckpoint, set[str]] | None:
+    checkpoints = read_checkpoints(conn, stream)
+    project = checkpoints.get(meta_subject_key(stream))
+    if project is None or not project.fresh_at(ts):
+        return None
+    fresh = {
+        tid
+        for tid, target in stream.targets.items()
+        if (cp := checkpoints.get(history_subject_key(stream, target))) is not None
+        and cp.fresh_at(ts)
+    }
+    return project, fresh
+
+
+def _source_matches(
+    stream: StreamConfig,
+    checks: tuple[StoredUpstreamCheckpoint, set[str]],
+    facts: Iterable[ObsBuildFact],
+    ts: int,
+) -> dict[str, bool | None]:
+    project, fresh = checks
+    meta = decode_metadata(project.evidence_json)
+    if meta is None or not meta.source_fresh_at(ts, project.stale_after_sec):
+        return {}
+    return {
+        fact.name: fact.source_success_at(history_fresh=fresh)
+        for fact in facts
+        if _matches_inventory(stream, meta, fact)
+    }
+
+
+def read_source_match(
+    conn: sqlite3.Connection, stream: StreamConfig, fact: ObsBuildFact, *, now: int
+) -> bool | None:
+    """Resolve an already decoded, current status from the caller's active snapshot.
+
+    The caller checks the observation deadline and attempt/input fingerprints.
+    """
+    if not conn.in_transaction:
+        raise StorageError("read_source_match requires the transaction that read the OBS fact")
+    if (
+        conn.execute(
+            "SELECT 1 FROM streams WHERE stream_id = ? AND stream_fingerprint = ?",
+            (stream.stream_id, stream.fingerprint),
+        ).fetchone()
+        is None
+    ):
+        return None
+    checks = _read_fresh_checks(conn, stream, now)
+    if checks is None:
+        return None
+    return _source_matches(stream, checks, (fact,), now).get(fact.name)
+
+
 def read_source_matches(
     conn: sqlite3.Connection,
     stream: StreamConfig,
@@ -83,25 +140,12 @@ def read_source_matches(
     if not matches:
         return matches
     with nullcontext(conn) if conn.in_transaction else read_tx(conn):
-        checkpoints = read_checkpoints(conn, stream)
-        project = checkpoints.get(meta_subject_key(stream))
-        if project is None or not project.fresh_at(ts):
+        checks = _read_fresh_checks(conn, stream, ts)
+        if checks is None:
             return matches
         rows = _read_facts(conn, stream, matches, ts)
 
-    if not rows:
-        return matches
-    meta = decode_metadata(project.evidence_json)
-    if meta is None or not meta.source_fresh_at(ts, project.stale_after_sec):
-        return matches
-    fresh = {
-        tid
-        for tid, target in stream.targets.items()
-        if (cp := checkpoints.get(history_subject_key(stream, target))) is not None
-        and cp.fresh_at(ts)
-    }
-    for row in rows:
-        fact = decode_obs_build_fact(row["fact_json"], expected_name=row["name"])
-        if _matches_inventory(stream, meta, fact):
-            matches[fact.name] = fact.source_success_at(history_fresh=fresh)
+    if rows:
+        facts = (decode_obs_build_fact(row["fact_json"], expected_name=row["name"]) for row in rows)
+        matches.update(_source_matches(stream, checks, facts, ts))
     return matches

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from lookout.kernel.db import parse_finite_json_float, reject_nonfinite_json
 
+PACKAGE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
 SPEC_DOMAIN_ID: Final[str] = "rpm_spec"
 
 type SpecFactState = Literal["ok", "partial"]

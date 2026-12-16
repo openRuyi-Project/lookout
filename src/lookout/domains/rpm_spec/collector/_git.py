@@ -20,7 +20,7 @@ from types import MappingProxyType
 from typing import Final
 
 from lookout.config import StreamConfig
-from lookout.domains.rpm_spec.models import SpecChangelogEntry
+from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecChangelogEntry
 from lookout.kernel.sandbox import MAX_SPEC_BYTES
 
 REGULAR_GIT_MODES: Final[frozenset[str]] = frozenset({"100644", "100755"})
@@ -30,7 +30,6 @@ _GS: Final[str] = "\x1d"
 _RS: Final[str] = "\x1e"
 
 _COMMIT_OID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-_PKG_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
 _SAFE_GIT_OPS: Final[frozenset[str]] = frozenset(
     {"init", "fetch", "rev-parse", "show-ref", "check-ref-format", "merge-base", "ls-tree", "log"}
 )
@@ -267,7 +266,7 @@ def scan_specs_tree(
         if not sep or len(fields) != 3:
             raise SpecCollectError("SPEC package tree is malformed")
         parts = path.split("/")
-        if len(parts) >= 3 and parts[0] == "SPECS" and _PKG_NAME_RE.fullmatch(parts[1]):
+        if len(parts) >= 3 and parts[0] == "SPECS" and PACKAGE_NAME_RE.fullmatch(parts[1]):
             grouped[parts[1]].append(
                 TreeEntry("/".join(parts[2:]), fields[0], fields[1], fields[2])
             )
@@ -378,7 +377,7 @@ def _parse_log_record(record: str) -> tuple[SpecChangelogEntry, set[str]] | None
     for line in lines[1:]:
         for path in line.split("\t")[1:]:
             seg = path.split("/", 2)
-            if len(seg) >= 2 and seg[0] == "SPECS" and _PKG_NAME_RE.fullmatch(seg[1]):
+            if len(seg) >= 2 and seg[0] == "SPECS" and PACKAGE_NAME_RE.fullmatch(seg[1]):
                 touched.add(seg[1])
     if not touched:
         return None
