@@ -66,7 +66,7 @@ def test_config_dump_preserves_non_alphabetical_target_order(
 
 
 def test_config_dump_reports_config_error_to_stderr(
-    repo_catalog_dir: Path,
+    fixture_catalog_dir: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -81,7 +81,7 @@ def test_config_dump_reports_config_error_to_stderr(
     bad_overlay.write_text('[runtime]\ngithub_token_file = "/tmp/\\u0000tok"\n', encoding="utf-8")
     for argv in (
         ["config-dump", "--catalog-dir", "bad\x00dir"],
-        ["config-dump", "--catalog-dir", str(repo_catalog_dir), "--overlay", str(bad_overlay)],
+        ["config-dump", "--catalog-dir", str(fixture_catalog_dir), "--overlay", str(bad_overlay)],
     ):
         code = main(argv)
         err_capture = capsys.readouterr()
@@ -91,7 +91,7 @@ def test_config_dump_reports_config_error_to_stderr(
 
 
 def test_config_dump_applies_overlay_and_redacts_secrets(
-    repo_catalog_dir: Path,
+    fixture_catalog_dir: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -114,7 +114,7 @@ def test_config_dump_applies_overlay_and_redacts_secrets(
         [
             "config-dump",
             "--catalog-dir",
-            str(repo_catalog_dir),
+            str(fixture_catalog_dir),
             "--overlay",
             str(overlay_path),
         ]
@@ -131,17 +131,17 @@ def test_config_dump_applies_overlay_and_redacts_secrets(
 
 
 def test_config_dump_overlay_honors_provisioned_hot_catalog_dir(
-    repo_catalog_dir: Path,
-    shipped_catalog: ResolvedCatalog,
+    fixture_catalog_dir: Path,
+    fixture_catalog: ResolvedCatalog,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     hot_dir = tmp_path / "hot_catalog"
     hot_dir.mkdir()
     for name in ("streams.toml", "packages.toml"):
-        (hot_dir / name).write_bytes((repo_catalog_dir / name).read_bytes())
+        (hot_dir / name).write_bytes((fixture_catalog_dir / name).read_bytes())
     (hot_dir / "versions.toml").write_text(
-        (repo_catalog_dir / "versions.toml").read_text(encoding="utf-8")
+        (fixture_catalog_dir / "versions.toml").read_text(encoding="utf-8")
         + 'extra_hot_pkg = { source = "pypi", pypi = "extra-hot-pkg" }\n',
         encoding="utf-8",
     )
@@ -156,7 +156,7 @@ def test_config_dump_overlay_honors_provisioned_hot_catalog_dir(
         [
             "config-dump",
             "--catalog-dir",
-            str(repo_catalog_dir),
+            str(fixture_catalog_dir),
             "--overlay",
             str(overlay_path),
         ]
@@ -165,4 +165,4 @@ def test_config_dump_overlay_honors_provisioned_hot_catalog_dir(
 
     assert exit_code == 0
     payload = json.loads(captured.out)
-    assert payload["track_count"] == len(shipped_catalog.tracks) + 1
+    assert payload["track_count"] == len(fixture_catalog.tracks) + 1

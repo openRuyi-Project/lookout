@@ -179,7 +179,7 @@ def _read_version_fact(
 
 
 def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
-    shipped_catalog: ResolvedCatalog,
+    fixture_catalog: ResolvedCatalog,
     tmp_path: Path,
 ) -> None:
     runner = FakeTrackRunner()
@@ -193,10 +193,10 @@ def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
     )
 
     with closing(open_writer(tmp_path / "versions.sqlite3", now=100)) as writer:
-        sync_catalog_streams(writer, shipped_catalog, now=100)
+        sync_catalog_streams(writer, fixture_catalog, now=100)
         _seed_stream_specs(
             writer,
-            shipped_catalog,
+            fixture_catalog,
             "creek",
             "a" * 40,
             [
@@ -209,7 +209,7 @@ def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
         )
         _seed_stream_specs(
             writer,
-            shipped_catalog,
+            fixture_catalog,
             "2027",
             "b" * 40,
             [
@@ -220,7 +220,7 @@ def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
         )
 
         summaries = collect_upstream_versions(
-            writer, shipped_catalog, runner, schedule=_SCHEDULE, now=110
+            writer, fixture_catalog, runner, schedule=_SCHEDULE, now=110
         )
         assert len(runner.calls) == 1
         # Shared python-msgspec track is probed once across creek and 2027.
@@ -261,7 +261,7 @@ def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
         rev_before = read_meta_state(writer).revision
         runner.calls.clear()
         second = collect_upstream_versions(
-            writer, shipped_catalog, runner, schedule=_SCHEDULE, now=120
+            writer, fixture_catalog, runner, schedule=_SCHEDULE, now=120
         )
         assert runner.calls == []
         assert second["creek"].probed_tracks == 0
@@ -272,12 +272,12 @@ def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
 
 
 def test_backoff_retains_same_source_clears_rebound_source_and_handles_track_deletion(
-    repo_catalog_dir: Path,
+    fixture_catalog_dir: Path,
     tmp_path: Path,
 ) -> None:
     overlay = tmp_path / "overlay.toml"
     atomic_write_bytes(overlay, b"")
-    manager = CatalogManager(repo_catalog_dir, overlay)
+    manager = CatalogManager(fixture_catalog_dir, overlay)
     runner = FakeTrackRunner()
     runner.responses.update({"openssl": "3.4.0", "glibc": "2.40"})
     runner.errors["glibc@commits"] = "nvchecker HTTP 503"
@@ -401,16 +401,16 @@ def test_nvchecker_subprocess_runner_scrubs_secrets_blocks_cmd_and_ignores_up_to
 
 
 def test_watch_renewal_outage_and_recovery(
-    shipped_catalog: ResolvedCatalog, tmp_path: Path
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
 ) -> None:
     runner = FakeTrackRunner()
     runner.responses["avahi"] = "0.8"
     with closing(open_writer(tmp_path / "watch.sqlite3")) as db:
-        sync_catalog_streams(db, shipped_catalog)
-        _seed_stream_specs(db, shipped_catalog, "creek", "a" * 40, [("avahi", "0.7", None)], now=10)
+        sync_catalog_streams(db, fixture_catalog)
+        _seed_stream_specs(db, fixture_catalog, "creek", "a" * 40, [("avahi", "0.7", None)], now=10)
 
         def run(ts: int) -> tuple[int, int, int]:
-            r = collect_upstream_versions(db, shipped_catalog, runner, schedule=_SCHEDULE, now=ts)[
+            r = collect_upstream_versions(db, fixture_catalog, runner, schedule=_SCHEDULE, now=ts)[
                 "creek"
             ]
             return r.failed_packages, r.retry_pending_packages, r.degraded_packages
@@ -435,11 +435,11 @@ def test_watch_renewal_outage_and_recovery(
 
 
 def test_rebinding_during_probe_cannot_publish_old_results(
-    repo_catalog_dir: Path, tmp_path: Path
+    fixture_catalog_dir: Path, tmp_path: Path
 ) -> None:
     overlay = tmp_path / "lookout.toml"
     overlay.write_text("", encoding="utf-8")
-    manager = CatalogManager(repo_catalog_dir, overlay)
+    manager = CatalogManager(fixture_catalog_dir, overlay)
     catalog = manager.current
     runner = FakeTrackRunner()
     with closing(open_writer(tmp_path / "source.sqlite3")) as db:
@@ -467,27 +467,27 @@ def test_rebinding_during_probe_cannot_publish_old_results(
 
 
 def test_invalid_track_results_are_isolated(
-    shipped_catalog: ResolvedCatalog, tmp_path: Path
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
 ) -> None:
     runner = FakeTrackRunner()
     with closing(open_writer(tmp_path / "invalid.sqlite3")) as db:
-        sync_catalog_streams(db, shipped_catalog)
+        sync_catalog_streams(db, fixture_catalog)
         _seed_stream_specs(
             db,
-            shipped_catalog,
+            fixture_catalog,
             "creek",
             "a" * 40,
             [("openssl", "3.0", None), ("avahi", "0.8", None), ("python-msgspec", "1", None)],
             now=10,
         )
-        track = shipped_catalog.tracks["openssl"]
+        track = fixture_catalog.tracks["openssl"]
         ev = TrackProbeEvidence("openssl", track.source, track.fingerprint, "3.1")
         outcomes = {
             "openssl": TrackProbeOutcome(evidence=ev),
             "avahi": TrackProbeOutcome(evidence=replace(ev, track_id="avahi")),
         }
         with patch.object(runner, "probe_tracks", return_value=outcomes):
-            r = collect_upstream_versions(db, shipped_catalog, runner, now=20)["creek"]
+            r = collect_upstream_versions(db, fixture_catalog, runner, now=20)["creek"]
         assert r.updated_packages == 1 and r.failed_packages == 2
         fact = _read_version_fact(db, "creek", "openssl")
         assert fact and fact.latest_version == "3.1"
@@ -496,20 +496,20 @@ def test_invalid_track_results_are_isolated(
 
 
 def test_failed_retry_does_not_erase_a_successful_watch(
-    shipped_catalog: ResolvedCatalog, tmp_path: Path
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
 ) -> None:
     runner = FakeTrackRunner()
     runner.responses["glibc"] = "2.40"
     runner.errors["glibc@commits"] = "offline"
     with closing(open_writer(tmp_path / "partial.sqlite3")) as db:
-        sync_catalog_streams(db, shipped_catalog)
+        sync_catalog_streams(db, fixture_catalog)
         _seed_stream_specs(
-            db, shipped_catalog, "creek", "a" * 40, [("glibc", "2.39", None)], now=105
+            db, fixture_catalog, "creek", "a" * 40, [("glibc", "2.39", None)], now=105
         )
-        collect_upstream_versions(db, shipped_catalog, runner, schedule=_SCHEDULE, now=110)
+        collect_upstream_versions(db, fixture_catalog, runner, schedule=_SCHEDULE, now=110)
         runner.errors["glibc"] = "offline"
         report = collect_upstream_versions(
-            db, shipped_catalog, runner, schedule=_SCHEDULE, now=2000
+            db, fixture_catalog, runner, schedule=_SCHEDULE, now=2000
         )
         assert report["creek"].failed_packages == 1
         fact = _read_version_fact(db, "creek", "glibc")
@@ -518,23 +518,23 @@ def test_failed_retry_does_not_erase_a_successful_watch(
         runner.errors.clear()
         runner.responses["glibc@commits"] = ("2026-12-01", "d" * 40)
         recovered = collect_upstream_versions(
-            db, shipped_catalog, runner, schedule=_SCHEDULE, now=2300
+            db, fixture_catalog, runner, schedule=_SCHEDULE, now=2300
         )
         assert recovered["creek"].updated_packages == 1
         assert recovered["creek"].degraded_packages == 0
 
 
 def test_spec_heartbeat_extends_only_the_joint_comparison_deadline(
-    shipped_catalog: ResolvedCatalog, tmp_path: Path
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
 ) -> None:
     runner = FakeTrackRunner()
     runner.responses["openssl"] = "3.5"
     with closing(open_writer(tmp_path / "renewal.sqlite3")) as db:
-        sync_catalog_streams(db, shipped_catalog)
+        sync_catalog_streams(db, fixture_catalog)
         _seed_stream_specs(
-            db, shipped_catalog, "creek", "a" * 40, [("openssl", "3.5", None)], now=105
+            db, fixture_catalog, "creek", "a" * 40, [("openssl", "3.5", None)], now=105
         )
-        collect_upstream_versions(db, shipped_catalog, runner, schedule=_SCHEDULE, now=86495)
+        collect_upstream_versions(db, fixture_catalog, runner, schedule=_SCHEDULE, now=86495)
         deadline = "SELECT stale_at FROM observation_checks WHERE domain = ?"
         assert db.execute(deadline, (VERSION_DOMAIN_ID,)).fetchone()[0] == 86505
         renewal = ObservationWrite.revalidated(
@@ -547,7 +547,7 @@ def test_spec_heartbeat_extends_only_the_joint_comparison_deadline(
         )
         commit_package_batch(db, observations=[renewal], now=86499)
         report = collect_upstream_versions(
-            db, shipped_catalog, runner, schedule=_SCHEDULE, now=86499
+            db, fixture_catalog, runner, schedule=_SCHEDULE, now=86499
         )
         assert len(runner.calls) == 1
         assert report["creek"].revalidated_packages == 1

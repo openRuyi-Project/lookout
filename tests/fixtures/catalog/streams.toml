@@ -1,0 +1,55 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+# Representative multi-stream fixture catalog for deterministic unit tests.
+
+[creek]
+display_name = "openRuyi Creek"
+git_repo_url = "https://github.com/openRuyi-Project/openRuyi.git"
+git_branch = "main"
+obs_api_url = "https://build.openruyi.cn/public"
+obs_web_url = "https://build.openruyi.cn"
+obs_project = "openruyi"
+spec_macro_packages = ["rpm-config-openruyi", "openruyi-linux-build"]
+
+[creek.targets.rva23]
+label = "RISC-V RVA23"
+repository = "riscv64"
+architecture = "riscv64"
+
+[creek.targets.rva20]
+label = "RISC-V RVA20"
+repository = "rva20"
+architecture = "riscv64"
+
+[creek.targets.x86_64]
+label = "x86_64"
+repository = "x86_64"
+architecture = "x86_64"
+
+["2027"]
+display_name = "openRuyi 2027 LTS"
+git_repo_url = "https://github.com/openRuyi-Project/openRuyi.git"
+git_branch = "2027-lts"
+obs_api_url = "https://build.openruyi.cn/public"
+obs_web_url = "https://build.openruyi.cn"
+obs_project = "openruyi:2027"
+spec_macro_packages = ["rpm-config-openruyi"]
+
+["2027".targets.rva23]
+label = "RISC-V RVA23"
+repository = "riscv64"
+architecture = "riscv64"
+
+["2027".targets.rva20]
+label = "RISC-V RVA20"
+repository = "rva20"
+architecture = "riscv64"
+
+["2027".targets.x86_64]
+label = "x86_64"
+repository = "x86_64"
+architecture = "x86_64"

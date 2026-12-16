@@ -31,3 +31,15 @@ def repo_catalog_dir() -> Path:
 def shipped_catalog(repo_catalog_dir: Path) -> ResolvedCatalog:
     """Load the immutable shipped openRuyi catalog once per test session."""
     return load_catalog_dir(repo_catalog_dir)
+
+
+@pytest.fixture(scope="session")
+def fixture_catalog_dir() -> Path:
+    """Return the compact representative test fixture catalog directory."""
+    return _REPO_ROOT / "tests" / "fixtures" / "catalog"
+
+
+@pytest.fixture(scope="session")
+def fixture_catalog(fixture_catalog_dir: Path) -> ResolvedCatalog:
+    """Load the compact representative test fixture catalog once per test session."""
+    return load_catalog_dir(fixture_catalog_dir)

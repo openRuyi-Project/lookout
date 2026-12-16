@@ -100,7 +100,7 @@ def _fixture_sandbox() -> SandboxPool:
 
 
 def test_collect_rejects_invalid_config_or_unknown_stream_before_touching_db(
-    repo_catalog_dir: Path,
+    fixture_catalog_dir: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -123,7 +123,7 @@ def test_collect_rejects_invalid_config_or_unknown_stream_before_touching_db(
         [
             "collect",
             "--catalog-dir",
-            str(repo_catalog_dir),
+            str(fixture_catalog_dir),
             "--overlay",
             str(overlay_path),
             "--stream",
@@ -146,14 +146,14 @@ def _seed_origin(origin: Path) -> None:
 
 
 @pytest.fixture
-def obs(shipped_catalog: ResolvedCatalog) -> FakeObsServer:
-    fake = FakeObsServer("openruyi", dict(shipped_catalog.streams["creek"].targets))
+def obs(fixture_catalog: ResolvedCatalog) -> FakeObsServer:
+    fake = FakeObsServer("openruyi", dict(fixture_catalog.streams["creek"].targets))
     fake.seed_package("openssl", srcmd5="md5-1", status="failed")
     return fake
 
 
 def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
-    repo_catalog_dir: Path, tmp_path: Path, obs: FakeObsServer
+    fixture_catalog_dir: Path, tmp_path: Path, obs: FakeObsServer
 ) -> None:
     origin = tmp_path / "origin"
     _seed_origin(origin)
@@ -168,7 +168,7 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
         obs_client_factory=lambda _url: obs,
         version_runner_factory=lambda: ver_runner,
     )
-    manager = CatalogManager(repo_catalog_dir, overlay)
+    manager = CatalogManager(fixture_catalog_dir, overlay)
     obs.set_status("x86_64", "openssl", "succeeded")
     first = run(manager)
     assert len(first.streams) == 1 and not first.has_stage_error
@@ -235,14 +235,14 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     overlay.write_text(
         overlay.read_text(encoding="utf-8").replace('"main"', '"next"'), encoding="utf-8"
     )
-    stage = run(CatalogManager(repo_catalog_dir, overlay)).streams[0]
+    stage = run(CatalogManager(fixture_catalog_dir, overlay)).streams[0]
     assert stage.rpm_spec_error and stage.obs_build is None and stage.obs_build_error
     assert stage.upstream_version is None and stage.upstream_version_error
     assert obs.requests == [] and ver_runner.calls == []
 
 
 def test_cli_distinguishes_build_failure_from_collection_failure(
-    repo_catalog_dir: Path,
+    fixture_catalog_dir: Path,
     tmp_path: Path,
     obs: FakeObsServer,
     monkeypatch: pytest.MonkeyPatch,
@@ -267,7 +267,7 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
 
     def invoke(code: int) -> dict[str, Any]:
         assert (
-            main(["collect", "--catalog-dir", str(repo_catalog_dir), "--overlay", str(overlay)])
+            main(["collect", "--catalog-dir", str(fixture_catalog_dir), "--overlay", str(overlay)])
             == code
         )
         captured = capsys.readouterr()
@@ -312,7 +312,7 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
 
 
 def test_same_repo_shares_objects_not_branch_heads(
-    repo_catalog_dir: Path,
+    fixture_catalog_dir: Path,
     tmp_path: Path,
     obs: FakeObsServer,
 ) -> None:
@@ -335,7 +335,7 @@ def test_same_repo_shares_objects_not_branch_heads(
     )
     ver_runner = _StubVersionRunner()
     report = collect_once(
-        CatalogManager(repo_catalog_dir, overlay),
+        CatalogManager(fixture_catalog_dir, overlay),
         streams=["2027", "creek", "2027"],
         sandbox_factory=_fixture_sandbox,
         obs_client_factory=lambda _: obs,

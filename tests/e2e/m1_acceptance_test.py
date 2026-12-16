@@ -290,8 +290,9 @@ def _install_local_nvchecker_stub(tmp_path: Path) -> tuple[Path, Path]:
         "cfg = tomllib.loads(cfg_path.read_text('utf-8'))\n"
         f"with pathlib.Path({str(calls_log)!r}).open('a', encoding='utf-8') as f:\n"
         "    f.write(','.join(k for k in cfg if k != '__config__') + '\\n')\n"
-        "if 'openssl' in cfg:\n"
-        "    print(json.dumps({'name': 'openssl', 'event': 'updated', 'version': '3.4.0'}))\n",
+        "for k, v in (('opensbi', '1.5'), ('openssl', '3.4.0')):\n"
+        "    if k in cfg:\n"
+        "        print(json.dumps({'name': k, 'event': 'updated', 'version': v}))\n",
         encoding="utf-8",
     )
     stub.chmod(0o755)
@@ -308,10 +309,10 @@ def _cold_start(web: httpx2.Client, command: list[str], nv_log: Path) -> tuple[i
     assert first["obs_build"]["updated_packages"] == 4
     assert first["obs_build"]["resolved_header_versions"] == 3
     assert first["obs_build"]["committed"] is True
-    assert first["upstream_version"]["updated_packages"] == 1
-    assert first["upstream_version"]["inactive_packages"] == 3
+    assert first["upstream_version"]["updated_packages"] == 2
+    assert first["upstream_version"]["inactive_packages"] == 2
     assert first["upstream_version"]["committed"] is True
-    assert nv_log.read_text(encoding="utf-8").splitlines() == ["openssl"]
+    assert nv_log.read_text(encoding="utf-8").splitlines() == ["opensbi,openssl"]
 
     ready = web.get("/readyz").raise_for_status().json()
     assert ready["revision"] == report["revision"]
@@ -360,14 +361,14 @@ def _check_unchanged_then_git_outage(
     assert stage["obs_build"]["updated_packages"] == 0
     assert stage["obs_build"]["skipped_fresh_packages"] == 4
     assert stage["upstream_version"]["probed_tracks"] == 0
-    assert stage["upstream_version"]["skipped_fresh_packages"] == 1
+    assert stage["upstream_version"]["skipped_fresh_packages"] == 2
     assert (
         not stage["rpm_spec"]["committed"]
         and not stage["obs_build"]["committed"]
         and not stage["upstream_version"]["committed"]
     )
     assert obs.requests == [_RESULT]
-    assert nv_log.read_text(encoding="utf-8").splitlines() == ["openssl"]
+    assert nv_log.read_text(encoding="utf-8").splitlines() == ["opensbi,openssl"]
     headers = {"If-None-Match": etag}
     assert web.get(_LISTING, headers=headers).status_code == 304
 

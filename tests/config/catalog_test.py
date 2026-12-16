@@ -47,14 +47,23 @@ def _write_catalog(
 def test_shipped_openruyi_catalog_loads_and_cross_validates(
     shipped_catalog: ResolvedCatalog,
 ) -> None:
+    from lookout.domains.upstream_version.collector._nvchecker import is_permitted_track
+
     assert {"creek", "2027"} <= set(shipped_catalog.streams.keys())
     assert all(stream.targets for stream in shipped_catalog.streams.values())
     assert "__config__" not in shipped_catalog.tracks
+    assert len(shipped_catalog.tracks) >= 5716
+    assert len(shipped_catalog.packages) >= 184
+    assert all(is_permitted_track(t) for t in shipped_catalog.tracks.values())
     assert shipped_catalog.track_options["max_concurrency"] == 16
-    assert shipped_catalog.policy_for("avahi", "creek").comparison_track is None
-    assert shipped_catalog.policy_for("avahi", "creek").watch == ("avahi",)
+    for non_comparable in ("avahi", "go-github-minio-kms-go-kms", "rapidjson"):
+        policy = shipped_catalog.policy_for(non_comparable, "creek")
+        assert policy.comparison_track is None
+        assert policy.watch == (non_comparable,)
     assert shipped_catalog.policy_for("openssl", "creek").comparison_track == "openssl"
     assert shipped_catalog.policy_for("openssl", "2027").comparison_track == "openssl@3.0"
+    assert shipped_catalog.tracks["openssl"].source == "jq"
+    assert shipped_catalog.tracks["python-msgspec"].source == "anitya_stable"
     assert shipped_catalog.policy_for("python-msgspec", "creek").comparison_track == (
         "python-msgspec"
     )

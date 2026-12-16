@@ -22,7 +22,6 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from lookout.config import PackagePolicy, ResolvedCatalog, SecretToken, VersionTrack
-from lookout.config.versions import parse_versions
 from lookout.domains.rpm_spec.models import SpecFact, SpecFileRef
 from lookout.domains.upstream_version.collector._nvchecker import (
     render_github_keyfile_toml,
@@ -88,8 +87,8 @@ def _same_toml_values(left: object, right: object) -> bool:
 
 def test_tomlkit_render_roundtrips_shipped_and_legacy_tracks(
     shipped_catalog: ResolvedCatalog,
-    repo_root: Path,
 ) -> None:
+    assert len(shipped_catalog.tracks) >= 5716
     rendered = render_nvchecker_toml(
         shipped_catalog.tracks,
         {
@@ -111,18 +110,6 @@ def test_tomlkit_render_roundtrips_shipped_and_legacy_tracks(
 
     key_doc = tomllib.loads(render_github_keyfile_toml(SecretToken("ghp_example_secret")))
     assert key_doc == {"keys": {"github.com": "ghp_example_secret"}}
-
-    legacy_nv = repo_root.parent / "lookout" / "config" / "versions" / "nvchecker.toml"
-    if legacy_nv.is_file():
-        raw_legacy = tomllib.loads(legacy_nv.read_text(encoding="utf-8"))
-        tracks, opts = parse_versions(raw_legacy, legacy_nv)
-        assert len(tracks) > 5000
-        dumped = render_nvchecker_toml(tracks, opts)
-        reparsed = tomllib.loads(dumped)
-        reparsed_cfg = reparsed.pop("__config__", {})
-        assert _same_toml_values(reparsed_cfg, dict(opts))
-        expected_legacy = {tid: {"source": t.source, **t.options} for tid, t in tracks.items()}
-        assert _same_toml_values(reparsed, expected_legacy)
 
 
 _RPM_VER_STRATEGY = st.from_regex(r"[0-9A-Za-z._+~^]{1,24}", fullmatch=True)
