@@ -1,0 +1,204 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+
+"""Package HTTP adapters. HTML and JSON share queries, not representation validators."""
+
+from pathlib import Path
+from typing import Annotated, Any, cast
+from urllib.parse import quote, urlencode
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+from pydantic import BaseModel, ConfigDict
+
+from lookout.config import ResolvedCatalog, StreamConfig
+from lookout.domains.obs_build.models import describe_obs_status
+from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
+from lookout.kernel import FilterQuery, QueryError, SortOrder
+from lookout.kernel.query import PackageQuery
+from lookout.web.cache import CACHE_CONTROL_REVALIDATE
+from lookout.web.detail import PackageDetailView, detail_snapshot
+from lookout.web.listing import PackageListView, listing_controls, listing_snapshot
+
+_TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+_ALLOWED_THEMES = frozenset({"light", "dark"})
+_HTML_VARY = "HX-Request, HX-History-Restore-Request, Cookie"
+_JSON_VARY = "Accept-Encoding"
+
+
+def _spec_versions_diverge(fact: SpecFact) -> bool:
+    versions = {t.version for t in fact.targets.values() if t.status == "ok" and t.version}
+    return len(versions) > 1
+
+
+def _detail_href(package_name: str, stream_id: str) -> str:
+    return f"/packages/{quote(package_name, safe='')}?{urlencode([('stream', stream_id)])}"
+
+
+def create_jinja_env() -> Environment:
+    """Build the zero-logic Jinja2 environment with mandatory HTML escaping and StrictUndefined."""
+    env = Environment(
+        loader=FileSystemLoader(_TEMPLATES_DIR),
+        autoescape=True,
+        undefined=StrictUndefined,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
+    filters = cast(dict[str, Any], env.filters)
+    filters["obs_status"] = describe_obs_status
+    filters["spec_versions_diverge"] = _spec_versions_diverge
+    cast(dict[str, Any], env.globals)["detail_href"] = _detail_href
+    return env
+
+
+def resolve_theme(request: Request) -> str:
+    """Read optional __Host-theme cookie without creating stateful sessions."""
+    cookie_val = request.cookies.get("__Host-theme", "").strip().lower()
+    return cookie_val if cookie_val in _ALLOWED_THEMES else "auto"
+
+
+def is_htmx_partial_request(request: Request) -> bool:
+    """Return True for genuine htmx fragment swaps (excluding full-page history restores)."""
+    return (
+        request.headers.get("HX-Request") == "true"
+        and request.headers.get("HX-History-Restore-Request") != "true"
+    )
+
+
+def _resolve_stream(catalog: ResolvedCatalog, stream_id: str | None) -> StreamConfig:
+    if not catalog.streams:
+        raise HTTPException(status_code=503, detail="no active streams configured in catalog")
+    if stream_id is None:
+        return next(iter(catalog.streams.values()))
+    cleaned = stream_id.strip()
+    if not cleaned:
+        raise QueryError("stream cannot be blank")
+    stream = catalog.streams.get(cleaned)
+    if stream is None:
+        raise HTTPException(status_code=404, detail=f"unknown stream {cleaned!r}")
+    return stream
+
+
+class ListingParams(BaseModel):
+    """Query strings accepted by both the matrix and its API."""
+
+    model_config = ConfigDict(extra="forbid")
+    stream: str | None = None
+    q: str = ""
+    select: tuple[str, ...] = ()
+    sort: SortOrder = "name"
+    page: int = 1
+    per_page: int = 100
+
+
+def _listing(
+    request: Request, params: ListingParams, representation: str, theme: str = ""
+) -> tuple[str, PackageListView | None]:
+    state = request.app.state.lookout
+    catalog = state.current_catalog()
+    stream = _resolve_stream(catalog, params.stream)
+    query = PackageQuery(
+        stream.stream_id,
+        params.q,
+        FilterQuery.from_select_params(params.select),
+        params.sort,
+        params.page,
+        params.per_page,
+    )
+    with state.reader() as conn:
+        return listing_snapshot(
+            conn,
+            catalog,
+            query,
+            representation=representation,
+            theme=theme,
+            if_none_match=request.headers.get("If-None-Match"),
+            ts=state.clock(),
+        )
+
+
+def _detail(
+    request: Request, name: str, stream: str | None, representation: str, theme: str = ""
+) -> tuple[str, PackageDetailView | None]:
+    if not PACKAGE_NAME_RE.fullmatch(name):
+        raise QueryError("invalid package name parameter")
+    state = request.app.state.lookout
+    catalog = state.current_catalog()
+    selected = _resolve_stream(catalog, stream)
+    with state.reader() as conn:
+        return detail_snapshot(
+            conn,
+            catalog,
+            selected,
+            name,
+            representation=representation,
+            theme=theme,
+            if_none_match=request.headers.get("If-None-Match"),
+            ts=state.clock(),
+        )
+
+
+def _headers(etag: str, vary: str) -> dict[str, str]:
+    return {"ETag": etag, "Cache-Control": CACHE_CONTROL_REVALIDATE, "Vary": vary}
+
+
+router = APIRouter()
+
+
+@router.get("/", response_class=HTMLResponse, include_in_schema=False)
+def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
+    partial = is_htmx_partial_request(request)
+    theme = resolve_theme(request)
+    etag, view = _listing(request, params, "html-partial" if partial else "html-full", theme)
+    headers = _headers(etag, _HTML_VARY)
+    if view is None:
+        return Response(status_code=304, headers=headers)
+    template = "_package_results.html" if partial else "packages.html"
+    html = request.app.state.lookout.jinja.get_template(template).render(
+        view=view, theme=theme, **listing_controls(view)
+    )
+    return HTMLResponse(html, headers=headers)
+
+
+@router.get("/api/v1/packages", response_model=PackageListView)
+def list_packages_api(
+    request: Request, response: Response, params: Annotated[ListingParams, Query()]
+) -> PackageListView | Response:
+    """Return the package listing and disjunctive facet counts."""
+    etag, view = _listing(request, params, "json")
+    headers = _headers(etag, _JSON_VARY)
+    if view is None:
+        return Response(status_code=304, headers=headers)
+    response.headers.update(headers)
+    return view
+
+
+@router.get("/packages/{name}", response_class=HTMLResponse, include_in_schema=False)
+def get_package_detail_html(name: str, request: Request, stream: str | None = None) -> Response:
+    theme = resolve_theme(request)
+    etag, detail = _detail(request, name, stream, "html-detail", theme)
+    headers = _headers(etag, "Cookie")
+    if detail is None:
+        return Response(status_code=304, headers=headers)
+    html = request.app.state.lookout.jinja.get_template("package_detail.html").render(
+        detail=detail, theme=theme, listing_href="/?" + urlencode({"stream": detail.stream_id})
+    )
+    return HTMLResponse(html, headers=headers)
+
+
+@router.get("/api/v1/packages/{name}", response_model=PackageDetailView)
+def get_package_detail_api(
+    name: str, request: Request, response: Response, stream: str | None = None
+) -> PackageDetailView | Response:
+    """Return observed evidence and current source agreement for one package."""
+    etag, detail = _detail(request, name, stream, "json-detail")
+    headers = _headers(etag, _JSON_VARY)
+    if detail is None:
+        return Response(status_code=304, headers=headers)
+    response.headers.update(headers)
+    return detail

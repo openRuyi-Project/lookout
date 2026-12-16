@@ -1,0 +1,16 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+{% extends "base.html" %}
+{% block title %}{{ problem.status }} {{ problem.title }} - openRuyi Lookout{% endblock %}
+{% block content %}
+  <section class="panel" aria-labelledby="error-heading">
+    <h1 id="error-heading">{{ problem.status }} {{ problem.title }}</h1>
+    <p>{{ problem.detail }}</p>
+    <p><a href="/">Return to package listing</a></p>
+  </section>
+{% endblock %}

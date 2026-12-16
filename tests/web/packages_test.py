@@ -1,0 +1,867 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""End-to-end HTTP, SSR/htmx, OpenAPI, RFC 9457, and staleness-aware ETag contract tests."""
+
+import json
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from djlint.lint import linter as djlint_linter
+from djlint.settings import Config as DjlintConfig
+from fastapi.testclient import TestClient
+
+from lookout.config import CatalogManager, ResolvedCatalog, StreamConfig, atomic_write_bytes
+from lookout.config.catalog import assemble_resolved_catalog
+from lookout.config.streams import BuildTarget
+from lookout.domains.obs_build._evidence import (
+    ObsSourceEntry,
+    ProjectMetadataSnapshot,
+    compute_history_fingerprint,
+    compute_meta_fingerprint,
+    encode_metadata,
+    history_subject_key,
+    meta_subject_key,
+)
+from lookout.domains.obs_build.models import (
+    ObsBuildFact,
+    ObsFlavorBuild,
+    ObsLastSuccess,
+    ObsTargetBuild,
+    encode_obs_build_fact,
+)
+from lookout.domains.rpm_spec.models import (
+    SpecFact,
+    SpecFileRef,
+    TargetSpecSummary,
+    encode_spec_fact,
+)
+from lookout.kernel import (
+    CapabilitySpec,
+    ObservationWrite,
+    PackageBuildWrite,
+    PackageSourceWrite,
+    UpstreamEvidenceWrite,
+    commit_package_batch,
+    commit_upstream_evidence,
+    open_writer,
+    read_meta_state,
+    sync_catalog_streams,
+)
+from lookout.web.app import PROBLEM_MEDIA_TYPE, create_app
+
+
+def _make_catalog(*, display_name: str = "openRuyi Creek") -> ResolvedCatalog:
+    stream = StreamConfig(
+        stream_id="creek",
+        display_name=display_name,
+        version_policy="latest",
+        git_repo_url="https://git.example.org/openruyi/specs.git",
+        git_branch="creek",
+        obs_api_url="https://obs.example.org",
+        obs_project="openRuyi:Creek",
+        obs_web_url="https://build.example.org",
+        targets={
+            "rva23": BuildTarget("rva23", "RVA23", "rva23_repo", "riscv64"),
+            "x86_64": BuildTarget("x86_64", "x86_64", "standard", "x86_64"),
+        },
+    )
+    return assemble_resolved_catalog(
+        streams={"creek": stream},
+        packages={},
+        tracks={},
+        track_options={},
+    )
+
+
+def _assert_valid_html(html: str) -> None:
+    cfg = DjlintConfig("rendered.html", profile="html")
+    errors = djlint_linter(cfg, html, "rendered.html", "rendered.html")
+    assert errors == {"rendered.html": []}
+
+
+def _seed_obs_checkpoints(
+    conn: sqlite3.Connection,
+    stream: StreamConfig,
+    *,
+    inventory: dict[str, tuple[str, ...]],
+    source_index: dict[str, ObsSourceEntry],
+    now: int,
+    stale_after_sec: int = 3600,
+) -> None:
+    snapshot = ProjectMetadataSnapshot(
+        inventory=inventory,
+        source_index=source_index,
+        source_index_checked_at=now,
+        source_index_error=None,
+        targets_verified=True,
+    )
+    writes = [
+        UpstreamEvidenceWrite.fresh(
+            domain="obs_build",
+            subject_key=meta_subject_key(stream),
+            input_fingerprint=compute_meta_fingerprint(stream),
+            evidence_json=encode_metadata(snapshot),
+            stale_after_sec=stale_after_sec,
+            next_due_at=now + 300,
+        )
+    ]
+    for target in stream.targets.values():
+        writes.append(
+            UpstreamEvidenceWrite.fresh(
+                domain="obs_build",
+                subject_key=history_subject_key(stream, target),
+                input_fingerprint=compute_history_fingerprint(stream, target),
+                evidence_json="{}",
+                stale_after_sec=stale_after_sec,
+                next_due_at=now + 300,
+            )
+        )
+    commit_upstream_evidence(conn, writes, now=now)
+
+
+def test_liveness_and_readiness_lifecycle(tmp_path: Path) -> None:
+    db_path = tmp_path / "missing.sqlite3"
+    catalog = _make_catalog()
+
+    with TestClient(create_app(db_path=db_path, catalog=catalog)) as client:
+        live = client.get("/healthz")
+        assert live.status_code == 200
+        assert live.json() == {"status": "ok"}
+
+        unready = client.get("/readyz")
+        assert unready.status_code == 503
+        assert unready.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+        body = unready.json()
+        assert body["status"] == 503
+        assert body["instance"] == "/readyz"
+        assert str(db_path) not in body["detail"]
+
+        html_err = client.get("/", headers={"Accept": "text/html"})
+        assert html_err.status_code == 503
+        assert "text/html" in html_err.headers["content-type"]
+        _assert_valid_html(html_err.text)
+
+        with closing(open_writer(db_path, now=100)) as writer:
+            sync_catalog_streams(writer, catalog, now=100)
+
+        ready = client.get("/readyz")
+        assert ready.status_code == 200
+        assert ready.json() == {
+            "status": "ready",
+            "revision": 1,
+            "catalog_digest": catalog.catalog_digest,
+        }
+        assert client.get("/").status_code == 200
+
+
+def test_listing_html_json_and_htmx_share_single_query_contract(tmp_path: Path) -> None:
+    db_path = tmp_path / "lookout.sqlite3"
+    catalog = _make_catalog()
+    openssl_spec = SpecFact(
+        spec_path="SPECS/openssl/openssl.spec",
+        spec_sha256="a" * 64,
+        spec_commit="11111111",
+        name="openssl",
+        version="3.3.2",
+        release="1",
+        summary="TLS toolkit",
+        license="Apache-2.0",
+        url="https://www.openssl.org",
+        description="OpenSSL toolkit",
+        buildsystem="cmake",
+        go_module=None,
+        sources=(SpecFileRef(0, "openssl-3.3.2.tar.gz"),),
+        subpackages=("openssl-devel",),
+        patch_cves=("CVE-2026-1000",),
+        changelog_cves=(),
+        lockfiles=(),
+        vendor_artifacts=(),
+        bundled_provides=(),
+        targets={
+            "rva23": TargetSpecSummary("rva23", "riscv64", "ok", "3.3.2", "1", provides_count=1),
+            "x86_64": TargetSpecSummary("x86_64", "x86_64", "ok", "3.3.2", "1", provides_count=1),
+        },
+    )
+
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite(
+                    "creek",
+                    "openssl",
+                    spec_commit="11111111",
+                    packaged_version="3.3.2",
+                    packaged_release="1",
+                    buildsystem="cmake",
+                    capabilities=(
+                        CapabilitySpec("rva23", "provides", "libssl.so.3"),
+                        CapabilitySpec("x86_64", "provides", "libssl.so.3"),
+                    ),
+                ),
+                PackageSourceWrite(
+                    "creek",
+                    "gcc-c++",
+                    spec_commit="22222222",
+                    packaged_version="14.2.0",
+                    packaged_release="2",
+                    buildsystem="autotools",
+                    has_bundled_vendor=True,
+                    capabilities=(CapabilitySpec("rva23", "requires_run", "libssl.so.3"),),
+                ),
+                PackageSourceWrite("creek", "unprobed"),
+            ),
+            builds=(
+                PackageBuildWrite(
+                    "creek",
+                    "openssl",
+                    {"rva23": "succeeded", "x86_64": "succeeded"},
+                    replace_all_targets=True,
+                ),
+                PackageBuildWrite(
+                    "creek",
+                    "gcc-c++",
+                    {"rva23": "succeeded", "x86_64": "failed"},
+                    replace_all_targets=True,
+                ),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="openssl",
+                    domain="rpm_spec",
+                    fact_state="ok",
+                    fact_json=encode_spec_fact(openssl_spec),
+                    input_fingerprint="fp-openssl-spec",
+                    stale_after_sec=300,
+                    next_due_at=400,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="gcc-c++",
+                    domain="obs_build",
+                    fact_state="failed",
+                    fact_json="{}",
+                    input_fingerprint="fp-gcc-obs",
+                    stale_after_sec=300,
+                    next_due_at=400,
+                ),
+            ),
+            now=100,
+        )
+
+    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: 120)) as client:
+        api_all = client.get("/api/v1/packages", params={"sort": "impact"})
+        assert api_all.status_code == 200
+        payload = api_all.json()
+        assert [item["name"] for item in payload["items"]] == ["openssl", "gcc-c++", "unprobed"]
+        assert payload["items"][0]["reverse_dep_count"] == 1
+        assert "pkg_id" not in payload["items"][0]
+        assert "summary_json" not in payload["items"][0]
+        assert payload["facet_counts"]["check"] == {"ok": 2, "stale": 0, "error": 0}
+
+        full_html = client.get("/", params={"q": "gcc"})
+        assert full_html.status_code == 200
+        assert 'id="package-search"' in full_html.text
+        assert "/packages/gcc-c%2B%2B?stream=creek" in full_html.text
+        assert full_html.text.index('id="package-search"') < full_html.text.index(
+            'id="package-results"'
+        )
+        _assert_valid_html(full_html.text)
+
+        partial = client.get("/", params={"q": "gcc"}, headers={"HX-Request": "true"})
+        assert partial.status_code == 200
+        assert "HX-History-Restore-Request" in partial.headers["vary"]
+        assert "<!DOCTYPE html>" not in partial.text
+        assert 'id="package-search"' not in partial.text
+        assert "/packages/gcc-c%2B%2B?stream=creek" in partial.text
+
+        restored = client.get(
+            "/",
+            params={"q": "gcc"},
+            headers={"HX-Request": "true", "HX-History-Restore-Request": "true"},
+        )
+        assert restored.status_code == 200
+        assert restored.headers["etag"] == full_html.headers["etag"] != partial.headers["etag"]
+        assert "<!DOCTYPE html>" in restored.text
+        assert 'id="package-search"' in restored.text
+
+        fts_hit = client.get("/api/v1/packages", params={"q": "devel"})
+        assert [item["name"] for item in fts_hit.json()["items"]] == ["openssl"]
+
+        filtered_html = client.get("/", params={"select": "build:x86_64=failed", "page": 99})
+        assert filtered_html.status_code == 200
+        assert "build:x86_64=failed (remove)" in filtered_html.text
+        _assert_valid_html(filtered_html.text)
+
+        empty_html = client.get("/", params={"q": "nonexistent-pkg"})
+        assert empty_html.status_code == 200
+        assert "No matching packages." in empty_html.text
+        _assert_valid_html(empty_html.text)
+
+
+def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_path: Path) -> None:
+    db_path = tmp_path / "lookout.sqlite3"
+    catalog = _make_catalog()
+    stream = catalog.streams["creek"]
+
+    spec_fact = SpecFact(
+        spec_path="SPECS/gcc-c++/gcc-c++.spec",
+        spec_sha256="b" * 64,
+        spec_commit="deadbeef",
+        name="gcc-c++",
+        version=None,
+        release="1",
+        summary="C++ compiler",
+        license="GPL-3.0-or-later",
+        url=None,
+        description=None,
+        buildsystem="autotools",
+        go_module=None,
+        sources=(),
+        subpackages=(),
+        patch_cves=(),
+        changelog_cves=(),
+        lockfiles=(),
+        vendor_artifacts=(),
+        bundled_provides=(),
+        targets={
+            "rva23": TargetSpecSummary("rva23", "riscv64", "ok", "14.2.0", "1"),
+            "x86_64": TargetSpecSummary("x86_64", "x86_64", "ok", "14.1.0", "1"),
+        },
+    )
+    prior_win = ObsLastSuccess(completed_at=90, version="14.1.0", srcmd5="md5-old")
+    obs_fact = ObsBuildFact(
+        name="gcc-c++",
+        obs_api_url=stream.obs_api_url,
+        obs_project=stream.obs_project,
+        in_obs_inventory=True,
+        source_index_confirmed=True,
+        targets={
+            "rva23": ObsTargetBuild(
+                target_id="rva23",
+                label="RVA23",
+                repository="rva23_repo",
+                architecture="riscv64",
+                flavors=(
+                    ObsFlavorBuild(
+                        package="gcc-c++",
+                        raw_status="failed",
+                        srcmd5="md5-new",
+                        last_success=prior_win,
+                    ),
+                ),
+                history_confirmed=True,
+            ),
+            "x86_64": ObsTargetBuild(
+                target_id="x86_64",
+                label="x86_64",
+                repository="standard",
+                architecture="x86_64",
+                flavors=(
+                    ObsFlavorBuild(
+                        package="gcc-c++",
+                        raw_status="succeeded",
+                        srcmd5="md5-new",
+                        last_success=ObsLastSuccess(
+                            completed_at=95, version="14.1.0", srcmd5="md5-new"
+                        ),
+                    ),
+                ),
+                history_confirmed=True,
+            ),
+        },
+    )
+
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        _seed_obs_checkpoints(
+            writer,
+            stream,
+            inventory={"gcc-c++": ("gcc-c++",)},
+            source_index={"gcc-c++": ObsSourceEntry("2", "md5-new")},
+            now=100,
+        )
+        commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite("creek", "gcc-c++", spec_commit="deadbeef"),),
+            builds=(
+                PackageBuildWrite(
+                    "creek",
+                    "gcc-c++",
+                    {"rva23": "failed", "x86_64": "succeeded"},
+                    replace_all_targets=True,
+                ),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="gcc-c++",
+                    domain="rpm_spec",
+                    fact_state="ok",
+                    fact_json=encode_spec_fact(spec_fact),
+                    input_fingerprint="fp-spec",
+                    stale_after_sec=3600,
+                    next_due_at=3700,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="gcc-c++",
+                    domain="obs_build",
+                    fact_state=obs_fact.fact_state,
+                    fact_json=encode_obs_build_fact(obs_fact),
+                    input_fingerprint="fp-obs",
+                    stale_after_sec=3600,
+                    next_due_at=3700,
+                ),
+            ),
+            now=100,
+        )
+
+    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: 120)) as client:
+        detail_res = client.get("/api/v1/packages/gcc-c%2B%2B")
+        assert detail_res.status_code == 200
+        dossier = detail_res.json()
+        assert dossier["spec"]["spec_commit"] == "deadbeef"
+        assert dossier["spec"]["version"] is None
+        assert dossier["spec"]["targets"]["rva23"]["version"] == "14.2.0"
+        assert dossier["spec"]["targets"]["x86_64"]["version"] == "14.1.0"
+        assert dossier["obs_build"]["fact_state"] == "failed"
+        assert dossier["obs_build"]["current_source_match"] is False
+        assert dossier["obs_build"]["last_successful_version"] == "14.1.0"
+
+        html_res = client.get("/packages/gcc-c%2B%2B")
+        assert html_res.status_code == 200
+        assert "Divergent across targets" in html_res.text
+        assert "Mismatch / Failing" in html_res.text
+        assert "14.1.0" in html_res.text
+        _assert_valid_html(html_res.text)
+
+
+def test_openapi_schema_and_rfc9457_problem_details(tmp_path: Path) -> None:
+    db_path = tmp_path / "lookout.sqlite3"
+    catalog = _make_catalog()
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+
+    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: 100)) as client:
+        openapi_res = client.get("/openapi.json")
+        assert openapi_res.status_code == 200
+        schemas = openapi_res.json()["components"]["schemas"]
+        assert "PackageListView" in schemas
+        assert "PackageDetailView" in schemas
+        assert "ProblemDetails" in schemas
+        dumped_schemas = json.dumps(schemas)
+        assert '"pkg_id"' not in dumped_schemas
+        assert '"summary_json"' not in dumped_schemas
+
+        bad_cases: list[tuple[str, dict[str, str], int]] = [
+            ("/api/v1/packages", {"select": "unknown_facet=1"}, 422),
+            ("/api/v1/packages", {"page": "0"}, 422),
+            ("/api/v1/packages", {"per_page": "999"}, 422),
+            ("/api/v1/packages", {"q": "x" * 101}, 422),
+            ("/api/v1/packages", {"page": "not-an-int"}, 422),
+            ("/api/v1/packages", {"sort": "random"}, 422),
+            ("/api/v1/packages/%20", {}, 422),
+            ("/api/v1/packages", {"stream": "missing"}, 404),
+            ("/api/v1/packages", {"stream": ""}, 422),
+            ("/api/v1/packages", {"select": "build:retired=failed"}, 422),
+            ("/api/v1/packages/missing", {}, 404),
+        ]
+        for path, params, expected_status in bad_cases:
+            res = client.get(path, params=params, headers={"If-None-Match": "*"})
+            assert res.status_code == expected_status
+            assert res.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+            problem = res.json()
+            assert problem["status"] == expected_status
+            assert problem["type"] == "about:blank"
+            assert problem["title"]
+            assert problem["detail"]
+            assert problem["instance"]
+
+        missing_html = client.get("/packages/missing", headers={"Accept": "text/html"})
+        assert missing_html.status_code == 404
+        assert "text/html" in missing_html.headers["content-type"]
+        _assert_valid_html(missing_html.text)
+
+
+def test_listing_etag_tracks_sequential_staleness_deadlines_without_db_writes(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "lookout.sqlite3"
+    catalog = _make_catalog()
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite("creek", "openssl"),
+                PackageSourceWrite("creek", "curl"),
+            ),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="openssl",
+                    domain="security",
+                    fact_state="clean",
+                    fact_json="{}",
+                    input_fingerprint="fp1",
+                    stale_after_sec=60,
+                    next_due_at=200,
+                ),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="curl",
+                    domain="security",
+                    fact_state="clean",
+                    fact_json="{}",
+                    input_fingerprint="fp2",
+                    stale_after_sec=100,
+                    next_due_at=250,
+                ),
+            ),
+            now=100,
+        )
+        initial_meta = read_meta_state(writer)
+        assert initial_meta.next_stale_at == 160
+
+    clock = [159]
+    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: clock[0])) as client:
+        r159 = client.get("/api/v1/packages")
+        assert r159.status_code == 200
+        etag_159 = r159.headers["etag"]
+        assert r159.json()["facet_counts"]["check"]["stale"] == 0
+
+        assert (
+            client.get("/api/v1/packages", headers={"If-None-Match": etag_159}).status_code == 304
+        )
+        assert (
+            client.get("/api/v1/packages", headers={"If-None-Match": f"W/{etag_159}"}).status_code
+            == 304
+        )
+
+        # Cross first package deadline (t=160) with zero DB writes.
+        clock[0] = 160
+        r160 = client.get("/api/v1/packages", headers={"If-None-Match": etag_159})
+        assert r160.status_code == 200
+        etag_160 = r160.headers["etag"]
+        assert etag_160 != etag_159
+        assert r160.json()["facet_counts"]["check"] == {"ok": 1, "stale": 1, "error": 0}
+
+        # Between deadlines (t=170), 304 matches and unconditional 200 body is byte-identical.
+        clock[0] = 170
+        assert (
+            client.get("/api/v1/packages", headers={"If-None-Match": etag_160}).status_code == 304
+        )
+        assert client.get("/api/v1/packages").content == r160.content
+
+        # Cross second package deadline (t=200) while meta_state.next_stale_at is still 160.
+        clock[0] = 200
+        r200 = client.get("/api/v1/packages", headers={"If-None-Match": etag_160})
+        assert r200.status_code == 200
+        etag_200 = r200.headers["etag"]
+        assert etag_200 not in (etag_159, etag_160)
+        assert r200.json()["facet_counts"]["check"] == {"ok": 0, "stale": 2, "error": 0}
+
+        # HTML full vs htmx partial vs dark theme cookie never collide on ETag.
+        html_auto = client.get("/").headers["etag"]
+        html_partial = client.get("/", headers={"HX-Request": "true"}).headers["etag"]
+        client.cookies.set("__Host-theme", "dark")
+        html_dark = client.get("/").headers["etag"]
+        assert len({html_auto, html_partial, html_dark, etag_200}) == 4
+
+
+def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: Path) -> None:
+    builtin_dir = tmp_path / "builtin"
+    builtin_dir.mkdir()
+    db_path = tmp_path / "lookout.sqlite3"
+    atomic_write_bytes(
+        builtin_dir / "streams.toml",
+        (
+            b"[creek]\n"
+            b'display_name = "openRuyi Creek"\n'
+            b'version_policy = "latest"\n'
+            b'git_repo_url = "https://git.example.org/openruyi/specs.git"\n'
+            b'git_branch = "creek"\n'
+            b'obs_api_url = "https://obs.example.org"\n'
+            b'obs_project = "openRuyi:Creek"\n'
+            b"[creek.targets.rva23]\n"
+            b'label = "RVA23"\n'
+            b'repository = "rva23_repo"\n'
+            b'architecture = "riscv64"\n'
+        ),
+    )
+    atomic_write_bytes(builtin_dir / "versions.toml", b"")
+    atomic_write_bytes(builtin_dir / "packages.toml", b"")
+
+    overlay_path = tmp_path / "overlay.toml"
+    atomic_write_bytes(
+        overlay_path,
+        f'[runtime]\ndb_path = "{db_path.as_posix()}"\n'.encode(),
+    )
+    manager = CatalogManager(builtin_dir, overlay_path)
+    stream = manager.current.streams["creek"]
+
+    obs_fact = ObsBuildFact(
+        name="openssl",
+        obs_api_url=stream.obs_api_url,
+        obs_project=stream.obs_project,
+        in_obs_inventory=True,
+        source_index_confirmed=True,
+        targets={
+            "rva23": ObsTargetBuild(
+                target_id="rva23",
+                label="RVA23",
+                repository="rva23_repo",
+                architecture="riscv64",
+                flavors=(
+                    ObsFlavorBuild(
+                        package="openssl",
+                        raw_status="succeeded",
+                        srcmd5="md5-ok",
+                        last_success=ObsLastSuccess(
+                            completed_at=90, version="3.3.2", srcmd5="md5-ok"
+                        ),
+                    ),
+                ),
+                history_confirmed=True,
+            )
+        },
+    )
+
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, manager.current, now=100)
+        _seed_obs_checkpoints(
+            writer,
+            stream,
+            inventory={"openssl": ("openssl",)},
+            source_index={"openssl": ObsSourceEntry("1", "md5-ok")},
+            now=100,
+            stale_after_sec=3600,
+        )
+        commit_package_batch(
+            writer,
+            sources=(PackageSourceWrite("creek", "openssl"),),
+            builds=(PackageBuildWrite("creek", "openssl", {"rva23": "succeeded"}),),
+            observations=(
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="openssl",
+                    domain="obs_build",
+                    fact_state="succeeded",
+                    fact_json=encode_obs_build_fact(obs_fact),
+                    input_fingerprint="fp-obs",
+                    stale_after_sec=3600,
+                    next_due_at=200,
+                ),
+            ),
+            now=100,
+        )
+        # Status heartbeat extends observation deadline to 7250 without renewing source_index.
+        commit_package_batch(
+            writer,
+            observations=(
+                ObservationWrite.revalidated(
+                    stream_id="creek",
+                    name="openssl",
+                    domain="obs_build",
+                    input_fingerprint="fp-obs",
+                    stale_after_sec=3600,
+                    next_due_at=3800,
+                ),
+            ),
+            now=3650,
+        )
+
+    clock = [3699]
+    with TestClient(create_app(manager=manager, clock=lambda: clock[0])) as client:
+        r3699 = client.get("/api/v1/packages/openssl")
+        assert r3699.status_code == 200
+        assert r3699.json()["obs_build"]["current_source_match"] is True
+        etag_3699 = r3699.headers["etag"]
+        assert (
+            client.get("/api/v1/packages/openssl", headers={"If-None-Match": etag_3699}).status_code
+            == 304
+        )
+
+        # At t=3700, upstream source_index expires while observation check (stale_at=7250) is fresh.
+        clock[0] = 3700
+        r3700 = client.get("/api/v1/packages/openssl", headers={"If-None-Match": etag_3699})
+        assert r3700.status_code == 200
+        assert r3700.json()["obs_build"]["current_source_match"] is None
+        etag_3700 = r3700.headers["etag"]
+        assert etag_3700 != etag_3699
+
+        # Hot-reloading catalog overlay invalidates ETag without restarting FastAPI.
+        atomic_write_bytes(
+            overlay_path,
+            (
+                f'[runtime]\ndb_path = "{db_path.as_posix()}"\n'
+                '[streams.creek]\ndisplay_name = "Creek Next"\n'
+                '[streams.creek.targets.rva23]\nrepository = "new_repo"\n'
+            ).encode(),
+        )
+        changed, _ = manager.reload_if_changed()
+        assert changed is True
+
+        reloaded = client.get("/api/v1/packages/openssl", headers={"If-None-Match": etag_3700})
+        assert reloaded.status_code == 200
+        assert reloaded.json()["stream_display_name"] == "Creek Next"
+        assert reloaded.headers["etag"] != etag_3700
+        assert reloaded.json()["item"]["target_builds"]["rva23"] == "unknown"
+        with closing(open_writer(db_path)) as writer:
+            sync_catalog_streams(writer, manager.current, now=3701)
+        matrix = client.get("/api/v1/packages").json()
+        assert matrix["items"][0]["target_builds"]["rva23"] == "unknown"
+        assert matrix["facet_counts"].get("build:rva23", {}).get("succeeded", 0) == 0
+        html = client.get("/packages/openssl").text
+        assert "rva23_repo/riscv64" in html and "new_repo/riscv64" not in html
+
+
+def test_openapi_matches_conditional_get_and_problem_media(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "missing.db", catalog=_make_catalog())
+    with TestClient(app) as client:
+        paths = client.get("/openapi.json").json()["paths"]
+        assert "/" not in paths and "/packages/{name}" not in paths
+        assert set(paths["/healthz"]["get"]["responses"]) == {"200"}
+        assert set(paths["/readyz"]["get"]["responses"]) == {"200", "503"}
+        ref = {"$ref": "#/components/schemas/ProblemDetails"}
+        problem = {PROBLEM_MEDIA_TYPE: {"schema": ref}}
+        assert paths["/readyz"]["get"]["responses"]["503"]["content"] == problem
+        for path in ("/api/v1/packages", "/api/v1/packages/{name}"):
+            responses = paths[path]["get"]["responses"]
+            assert "content" not in responses["304"]
+            for status in ("404", "422", "503"):
+                assert responses[status]["content"] == problem
+
+        rejected = client.post("/api/v1/packages")
+        assert rejected.status_code == 405
+        assert "GET" in rejected.headers["allow"]
+        assert rejected.headers["content-type"] == PROBLEM_MEDIA_TYPE
+
+
+def test_reenter_app_and_redact_reader_failure(tmp_path: Path) -> None:
+    db = tmp_path / "lookout.db"
+    catalog = _make_catalog()
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+    app = create_app(db_path=db, catalog=catalog)
+    with TestClient(app) as client:
+        assert client.get("/readyz").status_code == 200
+    with TestClient(app) as client:
+        assert client.get("/api/v1/packages").status_code == 200
+        error = sqlite3.OperationalError(str(db))
+        with patch("lookout.web.app.read_meta_state", side_effect=error):
+            unavailable = client.get("/readyz")
+            assert unavailable.status_code == 503
+            assert unavailable.headers["content-type"] == PROBLEM_MEDIA_TYPE
+            assert str(db) not in unavailable.text
+            assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 200
+
+
+def test_listing_form_keeps_page_size_and_fragment_owns_active_filters(tmp_path: Path) -> None:
+    db_path = tmp_path / "lookout.sqlite3"
+    catalog = _make_catalog()
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        commit_package_batch(
+            writer,
+            sources=(
+                PackageSourceWrite("creek", "foo", buildsystem="cmake"),
+                PackageSourceWrite("creek", "bar", buildsystem="meson"),
+            ),
+            now=101,
+        )
+    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: 120)) as client:
+        page = client.get("/", params={"per_page": 1})
+        assert 'name="per_page" value="1"' in page.text
+        assert "matching packages: 2" in page.text
+
+        fragment = client.get(
+            "/",
+            params={"select": "buildsystem=cmake", "per_page": 1},
+            headers={"HX-Request": "true"},
+        )
+        collapsed = " ".join(fragment.text.split())
+        assert 'form="package-filter-form" name="select" value="buildsystem=cmake"' in collapsed
+        assert "matching packages: 1" in fragment.text
+        assert 'id="package-search"' not in fragment.text
+
+
+def test_exact_package_key_is_not_limited_by_search_length_and_tabs_vary_etag(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "lookout.db"
+    creek = _make_catalog().streams["creek"]
+    other = replace(creek, stream_id="2027", display_name="2027")
+    before = assemble_resolved_catalog({"creek": creek, "2027": other}, {}, {}, {})
+    after = assemble_resolved_catalog({"2027": other, "creek": creek}, {}, {}, {})
+    name = "a" * 128
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, before)
+        commit_package_batch(writer, sources=[PackageSourceWrite("creek", name)])
+    urls = ["/api/v1/packages?stream=creek", f"/api/v1/packages/{name}?stream=creek"]
+    with TestClient(create_app(db_path=db, catalog=before)) as client:
+        etags = {url: client.get(url).headers["etag"] for url in urls}
+        assert client.get("/packages/" + name).status_code == 200
+        assert (
+            client.get("/", params={"q": name}, headers={"If-None-Match": "*"}).status_code == 422
+        )
+    assert before.catalog_digest == after.catalog_digest
+    with TestClient(create_app(db_path=db, catalog=after)) as client:
+        for url, tag in etags.items():
+            response = client.get(url, headers={"If-None-Match": tag})
+            assert response.status_code == 200
+            assert response.json()["streams"][0]["stream_id"] == "2027"
+
+
+def test_filter_budget_limits_only_new_links_not_the_current_page(tmp_path: Path) -> None:
+    db = tmp_path / "lookout.db"
+    catalog = _make_catalog()
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer, sources=[PackageSourceWrite("creek", "gcc", buildsystem="cmake")]
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        choices = [f"buildsystem={n}" for n in range(127)] + ["buildsystem=cmake"]
+        for url in ("/", "/api/v1/packages"):
+            result = client.get(url, params={"select": choices})
+            assert result.status_code == 200
+            if url == "/":
+                assert "buildsystem=cmake (remove)" in result.text
+                assert "Remove a filter before adding another" in result.text
+            assert (
+                client.get(
+                    url,
+                    params={"select": [*choices, "build=failed"]},
+                    headers={"If-None-Match": "*"},
+                ).status_code
+                == 422
+            )
+
+
+def test_malformed_projection_is_not_a_valid_vendoring_claim(tmp_path: Path) -> None:
+    db = tmp_path / "lookout.db"
+    catalog = _make_catalog()
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(writer, sources=[PackageSourceWrite("creek", "gcc")])
+        writer.execute(
+            """UPDATE package_projection SET summary_json =
+                json_set(summary_json, '$.has_bundled_vendor', 'false')"""
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        for route in ("/", "/api/v1/packages", "/packages/gcc", "/api/v1/packages/gcc"):
+            result = client.get(route)
+            assert result.status_code == 503
+            assert "has_bundled_vendor" not in result.text

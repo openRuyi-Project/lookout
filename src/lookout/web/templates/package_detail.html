@@ -1,0 +1,175 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+{% extends "base.html" %}
+{% block title %}{{ detail.item.name }} ({{ detail.stream_display_name }}) - openRuyi Lookout{% endblock %}
+{% block header_nav %}
+  <nav aria-label="Breadcrumb">
+    <a href="{{ listing_href }}">Back to {{ detail.stream_display_name }} packages</a>
+  </nav>
+{% endblock %}
+{% block content %}
+  <h1><code>{{ detail.item.name }}</code> <span class="meta-text">in {{ detail.stream_display_name }}</span></h1>
+  <p class="meta-text">Snapshot revision {{ detail.revision }} · Reverse dependencies: {{ detail.item.reverse_dep_count }}</p>
+  <section class="panel" aria-labelledby="spec-heading">
+    <h2 id="spec-heading">Git RPM SPEC Declaration</h2>
+    {% if detail.spec %}
+      <p>
+        Path: <code>{{ detail.spec.spec_path }}</code> ·
+        Commit: <code>{{ detail.spec.spec_commit }}</code> ·
+        Consensus version:
+        {% if detail.spec.version %}
+          <code>{{ detail.spec.version }}{% if detail.spec.release %}-{{ detail.spec.release }}{% endif %}</code>
+        {% elif detail.spec | spec_versions_diverge %}
+          <span class="badge badge-warn">Divergent across targets</span>
+        {% else %}
+          <span class="meta-text">Unknown</span>
+        {% endif %}
+      </p>
+      <p class="meta-text">
+        Target capabilities reflect parser-visible declarations under the stream macro context and do not certify binary repository availability.
+      </p>
+      <table aria-label="Recorded per-target SPEC evaluation">
+        <thead>
+          <tr>
+            <th scope="col">Target</th>
+            <th scope="col">Architecture</th>
+            <th scope="col">Status</th>
+            <th scope="col">Version</th>
+            <th scope="col">Capabilities</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t_spec in detail.spec.targets.values() %}
+            <tr>
+              <th scope="row">{{ t_spec.target_id }}</th>
+              <td><code>{{ t_spec.architecture }}</code></td>
+              <td>
+                {{ t_spec.status }}
+                {% if t_spec.error %}<span class="badge badge-error">{{ t_spec.error }}</span>{% endif %}
+              </td>
+              <td>
+                {% if t_spec.version %}
+                  <code>{{ t_spec.version }}{% if t_spec.release %}-{{ t_spec.release }}{% endif %}</code>
+                {% else %}
+                  <span class="meta-text">{{ "Not applicable" if t_spec.status == "not_applicable" else "Unknown" }}</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if t_spec.status == "ok" %}
+                  provides {{ t_spec.provides_count }}, build {{ t_spec.requires_build_count }}, run {{ t_spec.requires_run_count }}
+                {% else %}
+                  <span class="meta-text">Not evaluated</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% else %}
+            <tr>
+              <td colspan="5">No target evaluations recorded.</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="meta-text">No confirmed RPM SPEC fact recorded.</p>
+    {% endif %}
+  </section>
+  <section class="panel" aria-labelledby="obs-heading">
+    <h2 id="obs-heading">OBS Build Evidence</h2>
+    {% if detail.obs_build %}
+      <p>
+        Observed at <code>{{ detail.obs_build.obs_api_url }}</code> · Project: <code>{{ detail.obs_build.obs_project }}</code> ·
+        Current source match:
+        {% if detail.obs_build.current_source_match is sameas true %}
+          <span class="badge badge-ok">Confirmed</span>
+        {% elif detail.obs_build.current_source_match is sameas false %}
+          <span class="badge badge-error">Mismatch / Failing</span>
+        {% else %}
+          <span class="badge">Unknown (insufficient or expired evidence)</span>
+        {% endif %}
+        · Last confirmed successful version:
+        {% if detail.obs_build.last_successful_version %}
+          <code>{{ detail.obs_build.last_successful_version }}</code>
+        {% else %}
+          <span class="meta-text">Unknown</span>
+        {% endif %}
+      </p>
+      <table aria-label="Per-target OBS build outcomes">
+        <thead>
+          <tr>
+            <th scope="col">Target</th>
+            <th scope="col">Repository / Arch</th>
+            <th scope="col">Last observed status</th>
+            <th scope="col">Flavors &amp; Provenance</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for t_obs in detail.obs_build.targets.values() %}
+            {% set status = t_obs.raw_status | obs_status %}
+            <tr>
+              <th scope="row">{{ t_obs.label }}</th>
+              <td><code>{{ t_obs.repository }}/{{ t_obs.architecture }}</code></td>
+              <td>
+                <span class="badge badge-{{ status.kind }}">{{ status.text }}</span>
+                {% if t_obs.status_error %}<div>{{ t_obs.status_error }}</div>{% endif %}
+              </td>
+              <td>
+                {% for fl in t_obs.flavors %}
+                  <div>
+                    <code>{{ fl.package }}</code>: {{ fl.status_label }}
+                    {% if fl.reason %}· {{ fl.reason }}{% endif %}
+                    {% if fl.srcmd5 %}(srcmd5 <code>{{ fl.srcmd5 }}</code>){% endif %}
+                    {% if fl.last_success and fl.last_success.version %}
+                      · last success <code>{{ fl.last_success.version }}</code>
+                    {% endif %}
+                    {% if fl.log_url %}
+                      · <a href="{{ fl.log_url }}">Build log</a>
+                    {% endif %}
+                  </div>
+                {% endfor %}
+                {% if t_obs.history_error %}<div>{{ t_obs.history_error }}</div>{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="meta-text">No confirmed OBS build fact recorded.</p>
+    {% endif %}
+  </section>
+  <section class="panel" aria-labelledby="checks-heading">
+    <h2 id="checks-heading">Observation Health</h2>
+    {% if detail.observations %}
+      <table aria-label="Domain observation checks">
+        <thead>
+          <tr>
+            <th scope="col">Domain</th>
+            <th scope="col">Fact State</th>
+            <th scope="col">Check Health</th>
+            <th scope="col">Diagnostic</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for obs in detail.observations %}
+            <tr>
+              <th scope="row">{{ obs.label }}</th>
+              <td><code>{{ obs.fact_state }}</code></td>
+              <td>
+                <span class="badge {% if obs.check_state == 'ok' and not obs.is_stale %}badge-ok{% elif obs.check_state in ('error', 'degraded') %}badge-error{% elif obs.is_stale %}badge-warn{% endif %}">
+                  {{ obs.check_state }}{% if obs.is_stale %} (stale){% endif %}
+                </span>
+              </td>
+              <td>{{ obs.last_error or "None" }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="meta-text">No domain checks recorded.</p>
+    {% endif %}
+  </section>
+{% endblock %}

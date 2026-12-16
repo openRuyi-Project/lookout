@@ -1,0 +1,267 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+
+"""Package evidence. Current source agreement is not a stored build result."""
+
+import sqlite3
+from dataclasses import dataclass, replace
+
+from fastapi import HTTPException
+
+from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
+from lookout.domains.obs_build.models import (
+    ObsBuildFact,
+    ObsFlavorBuild,
+    ObsLastSuccess,
+    ObsTargetBuild,
+    decode_obs_build_fact,
+    obs_status_label,
+)
+from lookout.domains.obs_build.view import read_source_match
+from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact
+from lookout.kernel import StorageError, read_meta_state, read_tx
+from lookout.kernel.query import read_projected_package
+from lookout.kernel.streams import bound_build_targets
+from lookout.web.cache import entity_tag, if_none_match_satisfied
+from lookout.web.listing import PackageListItem, StreamTab, public_item, stream_tabs
+
+_DOMAIN_LABELS: dict[str, str] = {
+    "rpm_spec": "RPM SPEC",
+    "obs_build": "OBS Build",
+    "upstream_version": "Upstream Version",
+    "security": "Security",
+    "eol": "End of Life",
+    "license": "License",
+    "yanked": "Yanked",
+    "requires": "Dependencies",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationStatusView:
+    """Domain observation check health and freshness metadata on a package detail view."""
+
+    domain: str
+    label: str
+    fact_state: str
+    check_state: str
+    observed_at: int | None
+    checked_at: int | None
+    stale_at: int | None
+    is_stale: bool
+    failure_count: int
+    last_error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ObsFlavorView:
+    """Per-flavor OBS build status and historical last-success record."""
+
+    package: str
+    raw_status: str
+    status_label: str
+    reason: str | None
+    srcmd5: str | None
+    last_success: ObsLastSuccess | None
+    history_unresolved: bool
+    log_url: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ObsTargetView:
+    """Per-target OBS build state, underlying multibuild flavors, and sub-stage diagnostics."""
+
+    target_id: str
+    label: str
+    repository: str
+    architecture: str
+    raw_status: str
+    status_label: str
+    log_url: str | None
+    history_confirmed: bool
+    history_error: str | None
+    status_error: str | None
+    flavors: tuple[ObsFlavorView, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ObsDossierView:
+    """OBS build evidence separating live status, current source match, and past success."""
+
+    obs_api_url: str
+    obs_project: str
+    in_obs_inventory: bool
+    fact_state: str
+    current_source_match: bool | None
+    stored_source_success: bool | None
+    last_successful_version: str | None
+    source_index_confirmed: bool
+    source_index_error: str | None
+    targets: dict[str, ObsTargetView]
+
+
+@dataclass(frozen=True, slots=True)
+class PackageDetailView:
+    """Single-package evidence dossier evaluated in one consistent WAL snapshot."""
+
+    revision: int
+    stream_id: str
+    stream_display_name: str
+    streams: tuple[StreamTab, ...]
+    targets: tuple[BuildTarget, ...]
+    item: PackageListItem
+    observations: tuple[ObservationStatusView, ...]
+    spec: SpecFact | None
+    obs_build: ObsDossierView | None
+
+
+def _to_obs_flavor_view(flavor: ObsFlavorBuild) -> ObsFlavorView:
+    return ObsFlavorView(
+        package=flavor.package,
+        raw_status=flavor.raw_status,
+        status_label=obs_status_label(flavor.raw_status),
+        reason=flavor.reason,
+        srcmd5=flavor.srcmd5,
+        last_success=flavor.last_success,
+        history_unresolved=flavor.history_unresolved,
+        log_url=flavor.log_url,
+    )
+
+
+def _to_obs_target_view(target: ObsTargetBuild) -> ObsTargetView:
+    return ObsTargetView(
+        target_id=target.target_id,
+        label=target.label,
+        repository=target.repository,
+        architecture=target.architecture,
+        raw_status=target.raw_status,
+        status_label=obs_status_label(target.raw_status),
+        log_url=target.log_url,
+        history_confirmed=target.history_confirmed,
+        history_error=target.history_error,
+        status_error=target.status_error,
+        flavors=tuple(_to_obs_flavor_view(fl) for fl in target.flavors),
+    )
+
+
+def _obs_view(fact: ObsBuildFact, current_source_match: bool | None) -> ObsDossierView:
+    return ObsDossierView(
+        obs_api_url=fact.obs_api_url,
+        obs_project=fact.obs_project,
+        in_obs_inventory=fact.in_obs_inventory,
+        fact_state=fact.fact_state,
+        current_source_match=current_source_match,
+        stored_source_success=fact.source_success,
+        last_successful_version=fact.last_successful_version,
+        source_index_confirmed=fact.source_index_confirmed,
+        source_index_error=fact.source_index_error,
+        targets={tid: _to_obs_target_view(t) for tid, t in fact.targets.items()},
+    )
+
+
+def _status(row: sqlite3.Row, ts: int) -> ObservationStatusView:
+    domain = str(row["domain"])
+    deadline = row["stale_at"]
+    return ObservationStatusView(
+        domain=domain,
+        label=_DOMAIN_LABELS.get(domain, domain),
+        fact_state=row["fact_state"],
+        check_state=row["check_state"],
+        observed_at=row["observed_at"],
+        checked_at=row["checked_at"],
+        stale_at=deadline,
+        is_stale=deadline is not None and deadline <= ts,
+        failure_count=row["failure_count"],
+        last_error=row["last_error"],
+    )
+
+
+def _obs_evidence(
+    conn: sqlite3.Connection, stream: StreamConfig, name: str, row: sqlite3.Row | None, ts: int
+) -> tuple[ObsBuildFact | None, bool | None]:
+    if row is None or row["fact_json"] is None:
+        return None, None
+    try:
+        fact = decode_obs_build_fact(row["fact_json"], expected_name=name)
+        if not row["current_input"] or row["stale_at"] is None or row["stale_at"] <= ts:
+            return fact, None
+        return fact, read_source_match(conn, stream, fact, now=ts)
+    except ValueError as exc:
+        raise StorageError(f"invalid OBS evidence for {name!r}") from exc
+
+
+def detail_snapshot(
+    conn: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    stream: StreamConfig,
+    name: str,
+    *,
+    representation: str,
+    theme: str,
+    if_none_match: str | None,
+    ts: int,
+) -> tuple[str, PackageDetailView | None]:
+    with read_tx(conn):
+        meta = read_meta_state(conn)
+        row = read_projected_package(conn, stream.stream_id, name, now=ts)
+        if row is None:
+            raise HTTPException(404, f"package {name!r} not found in stream {stream.stream_id!r}")
+        checks = {
+            r["domain"]: r
+            for r in conn.execute(
+                """
+                SELECT c.domain, c.fact_state, c.check_state, c.observed_at, c.checked_at,
+                       c.stale_at, c.failure_count, c.last_error,
+                       c.attempt_fingerprint = c.input_fingerprint AS current_input, f.fact_json
+                FROM observation_checks AS c
+                LEFT JOIN observation_facts AS f ON f.pkg_id = c.pkg_id AND f.domain = c.domain
+                    AND c.domain = 'obs_build'
+                WHERE c.pkg_id = ? ORDER BY c.domain
+                """,
+                (row.pkg_id,),
+            )
+        }
+        obs, match = _obs_evidence(conn, stream, name, checks.get("obs_build"), ts)
+        statuses = tuple(_status(r, ts) for r in checks.values())
+        etag = entity_tag(
+            meta.revision,
+            catalog,
+            stream.stream_id,
+            representation,
+            theme,
+            name,
+            row.is_stale,
+            tuple(s.domain for s in statuses if s.is_stale),
+            match,
+        )
+        if if_none_match_satisfied(if_none_match, etag):
+            return etag, None
+        bound = bound_build_targets(conn, stream)
+        # A matching validator must not fetch a potentially long SPEC changelog.
+        spec = None
+        if "rpm_spec" in checks:
+            spec = conn.execute(
+                "SELECT fact_json FROM observation_facts WHERE pkg_id = ? AND domain = 'rpm_spec'",
+                (row.pkg_id,),
+            ).fetchone()
+
+    try:
+        spec_fact = decode_spec_fact(spec[0]) if spec is not None else None
+    except ValueError as exc:
+        raise StorageError(f"invalid SPEC evidence for {name!r}") from exc
+    return etag, PackageDetailView(
+        revision=meta.revision,
+        stream_id=stream.stream_id,
+        stream_display_name=stream.display_name,
+        streams=stream_tabs(catalog),
+        targets=tuple(stream.targets.values()),
+        item=public_item(row, stream, bound),
+        observations=statuses,
+        # The JSON adapter accepts a dict, not the evidence model's read-only proxy.
+        spec=replace(spec_fact, targets=dict(spec_fact.targets)) if spec_fact else None,
+        obs_build=_obs_view(obs, match) if obs is not None else None,
+    )
