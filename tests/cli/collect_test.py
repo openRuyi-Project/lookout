@@ -7,6 +7,7 @@
 """Contract tests for the `lookout collect` CLI subcommand and stage isolation."""
 
 import json
+from collections.abc import Mapping
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -16,7 +17,9 @@ import pytest
 
 from lookout.cli import collect, main
 from lookout.cli.collect import collect_once
-from lookout.config import CatalogManager, ResolvedCatalog
+from lookout.config import CatalogManager, ResolvedCatalog, ScalarValue, SecretToken, VersionTrack
+from lookout.domains.upstream_version.collector import TrackProbeOutcome
+from lookout.domains.upstream_version.models import TrackProbeEvidence
 from lookout.kernel import (
     EMPTY_FILTERS,
     CapabilitySpec,
@@ -59,6 +62,35 @@ def _write_test_overlay(
         "spec_macro_packages = []\n",
         encoding="utf-8",
     )
+
+
+class _StubVersionRunner:
+    def __init__(self) -> None:
+        self.versions: dict[str, str] = {"openssl": "3.4.0", "openssl@3.0": "3.0.15"}
+        self.fail_all = False
+        self.calls: list[tuple[str, ...]] = []
+
+    def probe_tracks(
+        self,
+        tracks: Mapping[str, VersionTrack],
+        *,
+        track_options: Mapping[str, ScalarValue],
+        github_token: SecretToken | None = None,
+    ) -> dict[str, TrackProbeOutcome]:
+        del track_options, github_token
+        self.calls.append(tuple(tracks))
+        if self.fail_all:
+            return {tid: TrackProbeOutcome(error="nvchecker HTTP 503") for tid in tracks}
+        return {
+            tid: (
+                TrackProbeOutcome(
+                    evidence=TrackProbeEvidence(tid, t.source, t.fingerprint, self.versions[tid])
+                )
+                if tid in self.versions
+                else TrackProbeOutcome(error="nvchecker no matching version")
+            )
+            for tid, t in tracks.items()
+        }
 
 
 def _fixture_sandbox() -> SandboxPool:
@@ -128,11 +160,13 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     db_path = tmp_path / "lookout.sqlite3"
     overlay = tmp_path / "overlay.toml"
     _write_test_overlay(overlay, db_path=db_path, data_dir=tmp_path / "data", git_origin=origin)
+    ver_runner = _StubVersionRunner()
     run = partial(
         collect_once,
         streams=["creek", "creek"],
         sandbox_factory=_fixture_sandbox,
         obs_client_factory=lambda _url: obs,
+        version_runner_factory=lambda: ver_runner,
     )
     manager = CatalogManager(repo_catalog_dir, overlay)
     obs.set_status("x86_64", "openssl", "succeeded")
@@ -142,15 +176,19 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     assert stage.rpm_spec and stage.rpm_spec.evaluated_packages == 1
     assert stage.rpm_spec.commit_result is not None
     assert stage.obs_build and stage.obs_build.updated_packages == 1
+    assert stage.upstream_version and stage.upstream_version.updated_packages == 1
 
     obs.requests.clear()
+    ver_runner.calls.clear()
     second = run(manager)
     assert not second.has_stage_error and second.revision == first.revision
     stage = second.streams[0]
     assert stage.rpm_spec and stage.rpm_spec.evaluated_packages == 0
     assert stage.rpm_spec.commit_result is None
     assert stage.obs_build and stage.obs_build.commit_result is None
+    assert stage.upstream_version and stage.upstream_version.commit_result is None
     assert obs.requests == ["/build/openruyi/_result"]
+    assert ver_runner.calls == []
 
     origin.rename(tmp_path / "origin-offline")
     obs.set_status("x86_64", "openssl", "failed")
@@ -193,12 +231,14 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
 
     # Same rows, different source: an offline branch has not authorized these names.
     obs.requests.clear()
+    ver_runner.calls.clear()
     overlay.write_text(
         overlay.read_text(encoding="utf-8").replace('"main"', '"next"'), encoding="utf-8"
     )
     stage = run(CatalogManager(repo_catalog_dir, overlay)).streams[0]
     assert stage.rpm_spec_error and stage.obs_build is None and stage.obs_build_error
-    assert obs.requests == []
+    assert stage.upstream_version is None and stage.upstream_version_error
+    assert obs.requests == [] and ver_runner.calls == []
 
 
 def test_cli_distinguishes_build_failure_from_collection_failure(
@@ -213,11 +253,15 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
     _write_test_overlay(
         overlay, db_path=tmp_path / "cli.db", data_dir=tmp_path / "data", git_origin=origin
     )
+    ver_runner = _StubVersionRunner()
     monkeypatch.setattr(
         collect,
         "collect_once",
         partial(
-            collect_once, sandbox_factory=_fixture_sandbox, obs_client_factory=lambda _url: obs
+            collect_once,
+            sandbox_factory=_fixture_sandbox,
+            obs_client_factory=lambda _url: obs,
+            version_runner_factory=lambda: ver_runner,
         ),
     )
 
@@ -234,6 +278,9 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
     cold = invoke(1)
     assert cold["stream_id"] == "creek" and cold["rpm_spec_error"]
     assert cold["rpm_spec"] is None and cold["obs_build"] is None
+    assert cold["upstream_version"] is None and cold["upstream_version_error"].startswith(
+        "skipped:"
+    )
     assert cold["obs_build_error"].startswith("skipped:") and obs.requests == []
 
     _seed_origin(origin)
@@ -241,6 +288,7 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
     assert reported["rpm_spec"]["committed"]
     assert reported["obs_build"]["updated_packages"] == 1
     assert reported["obs_build"]["failed_packages"] == 0
+    assert reported["upstream_version"]["updated_packages"] == 1
     obs.fail_substrings.add("/_result")
     unavailable = invoke(1)
     assert unavailable["obs_build"]["failed_packages"] == 1
@@ -285,14 +333,19 @@ def test_same_repo_shares_objects_not_branch_heads(
         ),
         encoding="utf-8",
     )
+    ver_runner = _StubVersionRunner()
     report = collect_once(
         CatalogManager(repo_catalog_dir, overlay),
         streams=["2027", "creek", "2027"],
         sandbox_factory=_fixture_sandbox,
         obs_client_factory=lambda _: obs,
+        version_runner_factory=lambda: ver_runner,
     )
     assert not report.has_stage_error
     assert [r.stream_id for r in report.streams] == ["2027", "creek"]
+    # Both streams' version tracks (openssl@3.0 and openssl) probed in one deduplicated batch.
+    assert len(ver_runner.calls) == 1
+    assert set(ver_runner.calls[0]) == {"openssl@3.0", "openssl"}
     assert len(list((tmp_path / "git").glob("*.git"))) == 1
     with closing(open_reader(db)) as reader:
         assert dict(reader.execute("SELECT stream_id, git_head_commit FROM streams")) == {

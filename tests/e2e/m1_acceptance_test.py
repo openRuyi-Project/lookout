@@ -278,7 +278,27 @@ def _paused_collect(
         obs.on_get = None
 
 
-def _cold_start(web: httpx2.Client, command: list[str]) -> tuple[int, str]:
+def _install_local_nvchecker_stub(tmp_path: Path) -> tuple[Path, Path]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "nvchecker_calls.log"
+    stub = bin_dir / "nvchecker"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys, tomllib\n"
+        "cfg_path = pathlib.Path(sys.argv[sys.argv.index('-c') + 1])\n"
+        "cfg = tomllib.loads(cfg_path.read_text('utf-8'))\n"
+        f"with pathlib.Path({str(calls_log)!r}).open('a', encoding='utf-8') as f:\n"
+        "    f.write(','.join(k for k in cfg if k != '__config__') + '\\n')\n"
+        "if 'openssl' in cfg:\n"
+        "    print(json.dumps({'name': 'openssl', 'event': 'updated', 'version': '3.4.0'}))\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return bin_dir, calls_log
+
+
+def _cold_start(web: httpx2.Client, command: list[str], nv_log: Path) -> tuple[int, str]:
     assert web.get("/readyz").status_code == 503
     report = _collect(command)
     first = report["streams"][0]
@@ -288,6 +308,10 @@ def _cold_start(web: httpx2.Client, command: list[str]) -> tuple[int, str]:
     assert first["obs_build"]["updated_packages"] == 4
     assert first["obs_build"]["resolved_header_versions"] == 3
     assert first["obs_build"]["committed"] is True
+    assert first["upstream_version"]["updated_packages"] == 1
+    assert first["upstream_version"]["inactive_packages"] == 3
+    assert first["upstream_version"]["committed"] is True
+    assert nv_log.read_text(encoding="utf-8").splitlines() == ["openssl"]
 
     ready = web.get("/readyz").raise_for_status().json()
     assert ready["revision"] == report["revision"]
@@ -296,6 +320,8 @@ def _cold_start(web: httpx2.Client, command: list[str]) -> tuple[int, str]:
     assert items["openssl"]["reverse_dep_count"] == 1
     assert items["openssl"]["packaged_version"] == "3.3.2"
     assert items["openssl"]["packaged_release"] == "1.or1"
+    assert items["openssl"]["version_state"] == "outdated"
+    assert items["openssl"]["upstream_version"] == "3.4.0"
     assert items["openssl"]["target_builds"] == {
         "rva23": "succeeded",
         "rva20": "succeeded",
@@ -308,6 +334,9 @@ def _cold_start(web: httpx2.Client, command: list[str]) -> tuple[int, str]:
     assert ssl["spec"]["changelog_cves"] == ["CVE-2026-5555"]
     assert ssl["obs_build"]["current_source_match"] is True
     assert ssl["obs_build"]["last_successful_version"] == "3.3.2"
+    assert ssl["upstream_version"]["fact_state"] == "outdated"
+    assert ssl["upstream_version"]["latest_version"] == "3.4.0"
+    assert ssl["upstream_version"]["track_label"] == "3.x"
     sbi = web.get("/api/v1/packages/opensbi").raise_for_status().json()
     assert sbi["spec"]["targets"]["rva23"]["status"] == "ok"
     assert sbi["spec"]["targets"]["x86_64"]["status"] == "not_applicable"
@@ -319,9 +348,9 @@ def _cold_start(web: httpx2.Client, command: list[str]) -> tuple[int, str]:
 
 
 def _check_unchanged_then_git_outage(
-    web: httpx2.Client, command: list[str], obs: FakeObsServer, origin: Path
+    web: httpx2.Client, command: list[str], obs: FakeObsServer, origin: Path, nv_log: Path
 ) -> int:
-    revision, etag = _cold_start(web, command)
+    revision, etag = _cold_start(web, command, nv_log)
     obs.requests.clear()
     second = _collect(command)
     assert second["revision"] == revision
@@ -330,8 +359,15 @@ def _check_unchanged_then_git_outage(
     assert stage["rpm_spec"]["skipped_fresh_packages"] == 4
     assert stage["obs_build"]["updated_packages"] == 0
     assert stage["obs_build"]["skipped_fresh_packages"] == 4
-    assert not stage["rpm_spec"]["committed"] and not stage["obs_build"]["committed"]
+    assert stage["upstream_version"]["probed_tracks"] == 0
+    assert stage["upstream_version"]["skipped_fresh_packages"] == 1
+    assert (
+        not stage["rpm_spec"]["committed"]
+        and not stage["obs_build"]["committed"]
+        and not stage["upstream_version"]["committed"]
+    )
     assert obs.requests == [_RESULT]
+    assert nv_log.read_text(encoding="utf-8").splitlines() == ["openssl"]
     headers = {"If-None-Match": etag}
     assert web.get(_LISTING, headers=headers).status_code == 304
 
@@ -447,6 +483,8 @@ def test_m1_end_to_end_cli_collect_and_serve_lifecycle(
     monkeypatch.chdir(repo_root)
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(repo_root / "src"), str(repo_root)]))
     monkeypatch.setenv("no_proxy", "127.0.0.1")
+    bin_dir, nv_log = _install_local_nvchecker_stub(tmp_path)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]))
     origin = tmp_path / "origin"
     obs = FakeObsServer("openruyi", dict(shipped_catalog.streams["creek"].targets))
     _seed_git_and_obs(origin, obs)
@@ -466,6 +504,6 @@ def test_m1_end_to_end_cli_collect_and_serve_lifecycle(
             encoding="utf-8",
         )
         with _web_server([*cli, "serve", *args]) as web:
-            revision = _check_unchanged_then_git_outage(web, command, obs, origin)
+            revision = _check_unchanged_then_git_outage(web, command, obs, origin, nv_log)
             revision = _check_partial_publication(web, command, obs, origin, revision)
             _check_crash_recovery(web, command, obs, origin, revision)
