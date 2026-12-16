@@ -622,36 +622,104 @@ def _execute_page_items(
         f"{with_prefix}SELECT {_ITEM_SELECT_COLUMNS} "
         f"FROM {from_sql}{joins_sql}{where_sql} {order_sql} LIMIT ? OFFSET ?"
     )
-    rows = conn.execute(sql, (*params, *scope_params, limit, offset)).fetchall()
+    rows = conn.execute(sql, (*params, *scope_params, limit, offset))
+    return tuple(_projected_row(row, ts) for row in rows)
 
-    items: list[ProjectedPackageRow] = []
-    for row in rows:
-        min_stale_raw = row["min_stale_at"]
-        min_stale = None if min_stale_raw is None else int(min_stale_raw)
-        items.append(
-            ProjectedPackageRow(
-                pkg_id=int(row["pkg_id"]),
-                stream_id=str(row["stream_id"]),
-                name=str(row["name"]),
-                buildsystem=str(row["buildsystem"]),
-                source_state=str(row["source_state"]),
-                build_state=str(row["build_state"]),
-                version_state=str(row["version_state"]),
-                security_state=str(row["security_state"]),
-                eol_state=str(row["eol_state"]),
-                license_state=str(row["license_state"]),
-                yanked_state=str(row["yanked_state"]),
-                requires_state=str(row["requires_state"]),
-                reverse_dep_count=int(row["reverse_dep_count"]),
-                has_active_observation=bool(row["has_active_observation"]),
-                has_check_error=bool(row["has_check_error"]),
-                min_stale_at=min_stale,
-                is_stale=(min_stale is not None and min_stale <= ts),
-                updated_at=int(row["updated_at"]),
-                summary_json=str(row["summary_json"]),
-            )
+
+def _projected_row(row: sqlite3.Row, ts: int) -> ProjectedPackageRow:
+    values = dict(row)
+    for column in ("has_active_observation", "has_check_error"):
+        values[column] = bool(values[column])
+    deadline = values["min_stale_at"]
+    return ProjectedPackageRow(**values, is_stale=deadline is not None and deadline <= ts)
+
+
+def read_projected_package(
+    conn: sqlite3.Connection, stream_id: str, name: str, *, now: int
+) -> ProjectedPackageRow | None:
+    """Resolve the public key using packages' unique index, not a stream projection scan."""
+    row = conn.execute(
+        f"SELECT {_ITEM_SELECT_COLUMNS} FROM packages AS k "
+        "JOIN package_projection AS p USING (pkg_id) WHERE k.stream_id = ? AND k.name = ?",
+        (stream_id, name),
+    ).fetchone()
+    return None if row is None else _projected_row(row, now)
+
+
+@dataclass(frozen=True, slots=True)
+class PackageQuery:
+    """Canonical listing inputs, validated before a cache hit can skip SQL execution."""
+
+    stream_id: str
+    q: str = ""
+    filters: FilterQuery = EMPTY_FILTERS
+    sort: SortOrder = "name"
+    page: int = 1
+    per_page: int = 100
+
+    def __post_init__(self) -> None:
+        stream = _clean_query_token(
+            self.stream_id, "stream_id", max_len=MAX_FACET_NAME_LEN, forbid_whitespace=True
         )
-    return tuple(items)
+        object.__setattr__(self, "stream_id", stream)
+        object.__setattr__(self, "q", _clean_search_text(self.q))
+        if self.sort not in _SORT_ORDERS:
+            raise QueryError(f"sort must be 'name' or 'impact', got {self.sort!r}")
+        if isinstance(self.page, bool) or self.page < 1:
+            raise QueryError("page must be an integer >= 1")
+        if isinstance(self.per_page, bool) or not 1 <= self.per_page <= MAX_PER_PAGE:
+            raise QueryError(f"per_page must be an integer in 1..{MAX_PER_PAGE}")
+
+    def in_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        revision: int,
+        now: int,
+        facets: Collection[str] | None = None,
+    ) -> PackageQueryResult:
+        """Reuse the caller's WAL read transaction, revision and clock sample."""
+        if not conn.in_transaction:
+            raise StorageError("a package listing requires an active read transaction")
+        requested = None if facets is None else {normalize_facet_name(f) for f in facets}
+        total, counts = _execute_total_and_facets(
+            conn,
+            stream_id=self.stream_id,
+            query_text=self.q,
+            filters=self.filters,
+            requested=requested,
+            ts=now,
+        )
+        pages = max(1, (total + self.per_page - 1) // self.per_page)
+        page = min(self.page, pages)
+        items = (
+            _execute_page_items(
+                conn,
+                stream_id=self.stream_id,
+                query_text=self.q,
+                filters=self.filters,
+                sort=self.sort,
+                limit=self.per_page,
+                offset=(page - 1) * self.per_page,
+                ts=now,
+            )
+            if total
+            else ()
+        )
+        return PackageQueryResult(
+            revision=revision,
+            stream_id=self.stream_id,
+            query_text=self.q,
+            filters=self.filters,
+            sort=self.sort,
+            now=now,
+            items=items,
+            total=total,
+            page=page,
+            per_page=self.per_page,
+            pages=pages,
+            facet_counts=counts,
+        )
 
 
 def query_packages(
@@ -667,59 +735,11 @@ def query_packages(
     now: int | None = None,
 ) -> PackageQueryResult:
     """Execute a parameterized listing and disjunctive facet query on one WAL snapshot."""
-    clean_stream = _clean_query_token(
-        stream_id, "stream_id", max_len=MAX_FACET_NAME_LEN, forbid_whitespace=True
-    )
-    clean_q = _clean_search_text(q)
-    if sort not in _SORT_ORDERS:
-        raise QueryError(f"sort must be 'name' or 'impact', got {sort!r}")
-    if isinstance(page, bool) or page < 1:
-        raise QueryError("page must be an integer >= 1")
-    if isinstance(per_page, bool) or not 1 <= per_page <= MAX_PER_PAGE:
-        raise QueryError(f"per_page must be an integer in 1..{MAX_PER_PAGE}")
-    requested = None if facets is None else {normalize_facet_name(f) for f in facets}
-    ts = now_sec(now)
-
+    query = PackageQuery(stream_id, q, filters, sort, page, per_page)
     try:
-        tx_scope = nullcontext(conn) if conn.in_transaction else read_tx(conn)
-        with tx_scope:
-            revision = read_meta_state(conn).revision
-            total, facet_counts = _execute_total_and_facets(
-                conn,
-                stream_id=clean_stream,
-                query_text=clean_q,
-                filters=filters,
-                requested=requested,
-                ts=ts,
+        with nullcontext(conn) if conn.in_transaction else read_tx(conn):
+            return query.in_snapshot(
+                conn, revision=read_meta_state(conn).revision, now=now_sec(now), facets=facets
             )
-            pages = max(1, (total + per_page - 1) // per_page)
-            effective_page = min(page, pages)
-            items: tuple[ProjectedPackageRow, ...] = ()
-            if total > 0:
-                items = _execute_page_items(
-                    conn,
-                    stream_id=clean_stream,
-                    query_text=clean_q,
-                    filters=filters,
-                    sort=sort,
-                    limit=per_page,
-                    offset=(effective_page - 1) * per_page,
-                    ts=ts,
-                )
     except sqlite3.Error as err:
         raise StorageError(f"package query failed: {err}") from err
-
-    return PackageQueryResult(
-        revision=revision,
-        stream_id=clean_stream,
-        query_text=clean_q,
-        filters=filters,
-        sort=sort,
-        now=ts,
-        items=items,
-        total=total,
-        page=effective_page,
-        per_page=per_page,
-        pages=pages,
-        facet_counts=facet_counts,
-    )
