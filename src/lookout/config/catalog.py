@@ -49,20 +49,22 @@ class ResolvedCatalog:
     track_options: Mapping[str, ScalarValue]
     catalog_digest: str
 
-    def policy_for(
-        self,
-        package_name: str,
-        stream_id: str | None = None,
-    ) -> PackagePolicy:
-        """Return the effective single-stream or shared PackagePolicy for package_name."""
+    def declared_policy_for(
+        self, package_name: str, stream_id: str | None = None
+    ) -> PackagePolicy | None:
+        """Resolve explicit rules without synthesizing a default comparison track."""
         validate_package_name(package_name, "policy_for.package_name")
         if stream_id is not None and stream_id not in self.streams:
             raise ConfigError(f"policy_for.stream_id: unknown active stream '{stream_id}'")
 
         rules = self.packages.get(package_name)
-        if rules is None:
-            return PackagePolicy(package_name=package_name, comparison_track=package_name)
-        return rules.resolve(stream_id)
+        return rules.resolve(stream_id) if rules is not None else None
+
+    def policy_for(self, package_name: str, stream_id: str | None = None) -> PackagePolicy:
+        """Undeclared packages compare against their namesake track."""
+        return self.declared_policy_for(package_name, stream_id) or PackagePolicy(
+            package_name=package_name, comparison_track=package_name
+        )
 
 
 @dataclass(frozen=True, slots=True)
