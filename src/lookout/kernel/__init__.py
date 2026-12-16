@@ -16,7 +16,6 @@ from lookout.kernel.db import (
     read_meta_state,
     read_tx,
     reconcile_meta_watermarks,
-    sync_catalog_streams,
     write_tx,
 )
 from lookout.kernel.dependency import (
@@ -60,6 +59,7 @@ from lookout.kernel.query import (
     normalize_facet_name,
     query_packages,
 )
+from lookout.kernel.streams import sync_catalog_streams
 
 __all__ = [
     "CapabilitySpec",

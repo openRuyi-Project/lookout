@@ -24,6 +24,7 @@ from lookout.kernel import (
     PackageSourceWrite,
     StorageError,
     commit_package_batch,
+    drain_dirty_capabilities,
     open_writer,
     read_meta_state,
     sync_catalog_streams,
@@ -1022,3 +1023,37 @@ def test_degraded_to_ok_health_recovery_cascades_identically_for_304_and_200(
     recover_200 = commit_package_batch(writer, observations=(good,), now=160)
     assert recover_200.invalidated_downstream_count == 2
     assert dual_target_graph.due_map() == {"consumer-rv": 160, "consumer-x86": 160}
+
+
+def test_repointing_one_repository_expires_its_build_and_only_its_consumers(
+    dual_target_graph: _DualTargetGraph,
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    writer = dual_target_graph.writer
+    commit_package_batch(
+        writer,
+        builds=[PackageBuildWrite("creek", "hub", {"rva23": "succeeded", "x86_64": "failed"})],
+        now=120,
+    )
+    dual_target_graph.reset_due(125)
+    creek = shipped_catalog.streams["creek"]
+    moved = replace(creek.targets["rva23"], repository="new_repo")
+    stream = replace(creek, targets={**creek.targets, "rva23": moved})
+    catalog = assemble_resolved_catalog(
+        {**shipped_catalog.streams, "creek": stream},
+        shipped_catalog.packages,
+        shipped_catalog.tracks,
+        shipped_catalog.track_options,
+    )
+    sync_catalog_streams(writer, catalog, now=130)
+    assert dict(writer.execute("SELECT target_id, build_state FROM package_builds")) == {
+        "x86_64": "failed"
+    }
+    summary = writer.execute(
+        "SELECT summary_json FROM package_projection WHERE name='hub'"
+    ).fetchone()[0]
+    assert json.loads(summary)["targets"] == {"x86_64": "failed"}
+    assert read_meta_state(writer).dirty_count == 1
+    assert drain_dirty_capabilities(writer, now=140) == 1
+    assert dual_target_graph.due_map() == {"consumer-rv": 140, "consumer-x86": 900}
+    assert read_meta_state(writer).dirty_count == 0

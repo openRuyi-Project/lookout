@@ -15,11 +15,9 @@ import tempfile
 import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
-
-from lookout.config import ResolvedCatalog, StreamConfig
 
 SCHEMA_VERSION: Final[int] = 1
 SQL_CHUNK_SIZE: Final[int] = 500
@@ -584,139 +582,6 @@ def read_meta_state(conn: sqlite3.Connection) -> MetaState:
         dirty_count=_require_meta_int(row, "dirty_count", min_value=0),
         updated_at=_require_meta_int(row, "updated_at"),
     )
-
-
-def _encode_targets_json(stream: StreamConfig) -> str:
-    # Preserve target declaration order without sort_keys so UI column order survives round-trip.
-    payload = {tid: asdict(target) for tid, target in stream.targets.items()}
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-
-
-def _streams_already_synced(
-    conn: sqlite3.Connection,
-    catalog: ResolvedCatalog,
-    *,
-    prune_missing: bool,
-) -> bool:
-    if read_meta_state(conn).catalog_digest != catalog.catalog_digest:
-        return False
-    try:
-        rows = conn.execute("SELECT stream_id, stream_fingerprint FROM streams").fetchall()
-    except sqlite3.Error as err:
-        raise StorageError(f"cannot read streams: {err}") from err
-    existing = {str(row["stream_id"]): str(row["stream_fingerprint"]) for row in rows}
-    if any(existing.get(sid) != stream.fingerprint for sid, stream in catalog.streams.items()):
-        return False
-    return not (prune_missing and (existing.keys() - catalog.streams.keys()))
-
-
-def _verify_stream_target_transitions(conn: sqlite3.Connection, stream: StreamConfig) -> None:
-    row = conn.execute(
-        "SELECT targets_json FROM streams WHERE stream_id = ?",
-        (stream.stream_id,),
-    ).fetchone()
-    if row is None:
-        return
-    previous = json.loads(str(row[0]))
-    for tid, target in stream.targets.items():
-        if tid in previous:
-            prev_arch = previous[tid].get("architecture")
-            if prev_arch != target.architecture:
-                raise StorageError(
-                    f"target_id {tid!r} on stream {stream.stream_id!r} cannot rebind "
-                    f"architecture from {prev_arch!r} to {target.architecture!r}"
-                )
-            continue
-        has_stale_rows = (
-            conn.execute(
-                "SELECT 1 FROM package_capabilities WHERE stream_id = ? AND target_id = ? LIMIT 1",
-                (stream.stream_id, tid),
-            ).fetchone()
-            is not None
-            or conn.execute(
-                "SELECT 1 FROM package_builds WHERE stream_id = ? AND target_id = ? LIMIT 1",
-                (stream.stream_id, tid),
-            ).fetchone()
-            is not None
-        )
-        if has_stale_rows:
-            raise StorageError(
-                f"cannot enable target_id {tid!r} on stream {stream.stream_id!r} while uncleaned "
-                f"target capabilities or builds remain; complete target cleanup first"
-            )
-
-
-def sync_catalog_streams(
-    conn: sqlite3.Connection,
-    catalog: ResolvedCatalog,
-    *,
-    now: int | None = None,
-    prune_missing: bool = False,
-) -> None:
-    """Reconcile active catalog streams idempotently without dropping disabled stream history."""
-    if _streams_already_synced(conn, catalog, prune_missing=prune_missing):
-        return
-    ts = now_sec(now)
-    with write_tx(conn, now=ts):
-        for stream in catalog.streams.values():
-            _verify_stream_target_transitions(conn, stream)
-            conn.execute(
-                """
-                INSERT INTO streams (
-                    stream_id, display_name, version_policy, git_repo_url, git_branch,
-                    obs_api_url, obs_project, obs_web_url, stream_fingerprint,
-                    updated_at, targets_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(stream_id) DO UPDATE SET
-                    display_name = excluded.display_name,
-                    version_policy = excluded.version_policy,
-                    git_repo_url = excluded.git_repo_url,
-                    git_branch = excluded.git_branch,
-                    git_head_commit = CASE
-                        WHEN streams.git_repo_url = excluded.git_repo_url
-                         AND streams.git_branch = excluded.git_branch
-                        THEN streams.git_head_commit
-                        ELSE NULL
-                    END,
-                    obs_api_url = excluded.obs_api_url,
-                    obs_project = excluded.obs_project,
-                    obs_web_url = excluded.obs_web_url,
-                    stream_fingerprint = excluded.stream_fingerprint,
-                    updated_at = excluded.updated_at,
-                    targets_json = excluded.targets_json
-                WHERE streams.stream_fingerprint != excluded.stream_fingerprint
-                """,
-                (
-                    stream.stream_id,
-                    stream.display_name,
-                    stream.version_policy,
-                    stream.git_repo_url,
-                    stream.git_branch,
-                    stream.obs_api_url,
-                    stream.obs_project,
-                    stream.obs_web_url,
-                    stream.fingerprint,
-                    ts,
-                    _encode_targets_json(stream),
-                ),
-            )
-        pruned_rows = 0
-        if prune_missing:
-            if catalog.streams:
-                placeholders = ",".join("?" for _ in catalog.streams)
-                cur = conn.execute(
-                    f"DELETE FROM streams WHERE stream_id NOT IN ({placeholders})",
-                    tuple(catalog.streams.keys()),
-                )
-            else:
-                cur = conn.execute("DELETE FROM streams")
-            pruned_rows = cur.rowcount
-        conn.execute(
-            "UPDATE meta_state SET catalog_digest = ? WHERE id = 1",
-            (catalog.catalog_digest,),
-        )
-        if pruned_rows > 0:
-            reconcile_meta_watermarks(conn)
 
 
 def reconcile_meta_watermarks(conn: sqlite3.Connection) -> None:

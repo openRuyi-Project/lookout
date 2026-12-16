@@ -28,9 +28,9 @@ from lookout.kernel.db import (
     open_writer,
     read_meta_state,
     read_tx,
-    sync_catalog_streams,
     write_tx,
 )
+from lookout.kernel.streams import sync_catalog_streams
 
 
 def test_writer_bootstraps_wal_schema_idempotently_and_reader_enforces_query_only(
