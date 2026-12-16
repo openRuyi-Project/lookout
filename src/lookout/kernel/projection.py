@@ -180,7 +180,27 @@ class VersionPoll:
             raise StorageError("version poll only accepts upstream_version evidence")
 
 
-type _Publication = SpecInventory | ObsPoll | VersionPoll
+@dataclass(frozen=True, slots=True)
+class RequiresEval:
+    """Bind both consumers and providers to the same database revision."""
+
+    stream_id: str
+    revision: int
+
+    def check_scope(
+        self,
+        sources: Sequence[PackageSourceWrite],
+        builds: Sequence[PackageBuildWrite],
+        observations: Sequence[ObservationWrite],
+        upstream: Sequence[UpstreamEvidenceWrite],
+    ) -> None:
+        if sources or builds or upstream:
+            raise StorageError("requires evaluation only accepts package observations")
+        if any(w.domain != "requires" for w in observations):
+            raise StorageError("publication only accepts requires evidence")
+
+
+type _Publication = SpecInventory | ObsPoll | VersionPoll | RequiresEval
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +247,21 @@ def _clean_fact_str(value: object) -> str | None:
         if cleaned:
             return cleaned
     return None
+
+
+def _requires_projection(
+    pkg: sqlite3.Row, obs: sqlite3.Row, pkg_obs: Sequence[sqlite3.Row]
+) -> str:
+    state = str(obs["fact_state"])
+    if state not in {"satisfied", "unmet"}:
+        return state
+    # A failed attempt can keep the previous fact without advancing the package commit.
+    if obs["anchor"] != pkg["spec_commit"] or any(
+        o["domain"] == "rpm_spec" and (o["changed_input"] or o["check_state"] == "error")
+        for o in pkg_obs
+    ):
+        return "unknown"
+    return state
 
 
 def _project_observation(
@@ -285,7 +320,10 @@ def _build_projection_row(
 
     for obs in pkg_obs:
         domain = str(obs["domain"])
-        fact_state = _project_observation(pkg_row, obs, need_fts=need_fts, fields=extracted)
+        if domain == "requires":
+            fact_state = _requires_projection(pkg_row, obs, pkg_obs)
+        else:
+            fact_state = _project_observation(pkg_row, obs, need_fts=need_fts, fields=extracted)
         check_state = str(obs["check_state"])
         stale_at = None if obs["stale_at"] is None else int(obs["stale_at"])
 
@@ -381,11 +419,13 @@ def _materialize_chunk(
     rev_counts = query_reverse_dep_counts(conn, sorted(recount)) if recount else {}
     rev_count_computed_pkgs.update(recount)
 
-    # Only version contributes a payload field outside the full-text index.
+    # Read only the dependency fact's SPEC anchor, not its (possibly long) issue lists.
     payloads = tuple(FTS_BEARING_DOMAINS) if rebuild_fts else ("upstream_version",)
     obs_by_pkg: dict[int, list[sqlite3.Row]] = defaultdict(list)
     for row in conn.execute(
         f"SELECT pkg_id, domain, fact_state, check_state, stale_at, "
+        "CASE WHEN domain = 'requires' THEN json_extract(fact_json, '$.spec_commit') END anchor, "
+        "attempt_fingerprint != input_fingerprint AS changed_input, "
         f"CASE WHEN domain IN ({','.join('?' * len(payloads))}) THEN fact_json END AS fact_json "
         f"FROM observations WHERE pkg_id IN ({placeholders}) ORDER BY pkg_id, domain",
         (*payloads, *params),
@@ -748,7 +788,7 @@ def read_synced_head(
 
 
 def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: int) -> None:
-    if isinstance(publication, VersionPoll):
+    if isinstance(publication, (VersionPoll, RequiresEval)):
         if read_meta_state(conn).revision != publication.revision:
             raise StalePublicationError("database changed during collection; rerun the pass")
         return
@@ -779,7 +819,9 @@ def commit_package_batch(
         raise StorageError("fanout_limit must be non-negative")
     _check_batch(publication, sources, builds, observations, upstream_evidence)
     has_non_obs = bool(
-        sources or upstream_evidence or isinstance(publication, (SpecInventory, VersionPoll))
+        sources
+        or upstream_evidence
+        or isinstance(publication, (SpecInventory, VersionPoll, RequiresEval))
     )
     if not (has_non_obs or builds or observations):
         return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, 0)

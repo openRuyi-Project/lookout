@@ -1115,30 +1115,34 @@ def test_identical_build_resubmit_revalidation_and_live_in_flight_batch(
             ).fetchone()[0]
             assert int(obs_fc) == expected_cnt
 
-        # 5. 'untracked' requires observation auto-activates when requires_* edges appear, while
-        #    explicitly policy-disabled 'not_applicable' stays suppressed and reports 0 advanced.
+        # 5. 'not_applicable' (0-edge) requires observation auto-activates when requires_* edges
+        #    appear, while policy-disabled 'untracked' never spins even with requires_* edges.
         commit_package_batch(
             writer,
             sources=(
-                PackageSourceWrite(stream_id="creek", name="untracked-pkg"),
-                PackageSourceWrite(stream_id="creek", name="disabled-pkg"),
+                PackageSourceWrite(stream_id="creek", name="zero-edge-pkg"),
+                PackageSourceWrite(
+                    stream_id="creek",
+                    name="disabled-pkg",
+                    capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
+                ),
             ),
             observations=(
                 ObservationWrite.inactive(
                     stream_id="creek",
-                    name="untracked-pkg",
+                    name="zero-edge-pkg",
                     domain="requires",
-                    state="untracked",
-                    input_fingerprint="none",
+                    state="not_applicable",
+                    input_fingerprint="zero-edges",
                     next_due_at=999,
                 ),
                 ObservationWrite.inactive(
                     stream_id="creek",
                     name="disabled-pkg",
                     domain="requires",
-                    state="not_applicable",
+                    state="untracked",
                     input_fingerprint="policy-off",
-                    next_due_at=999,
+                    next_due_at=0,
                 ),
             ),
             now=190,
@@ -1160,12 +1164,13 @@ def test_identical_build_resubmit_revalidation_and_live_in_flight_batch(
             ),
             now=195,
         )
+        assert query_due_dependency_checks(writer, stream_id="creek", now=196, limit=100) == []
         reactivated = commit_package_batch(
             writer,
             sources=(
                 PackageSourceWrite(
                     stream_id="creek",
-                    name="untracked-pkg",
+                    name="zero-edge-pkg",
                     capabilities=(CapabilitySpec("x", "requires_run", "rva23"),),
                 ),
                 PackageSourceWrite(
@@ -1178,7 +1183,7 @@ def test_identical_build_resubmit_revalidation_and_live_in_flight_batch(
         )
         assert reactivated.invalidated_downstream_count == 0
         assert query_due_dependency_checks(writer, stream_id="creek", now=205, limit=100) == [
-            ("creek", "untracked-pkg")
+            ("creek", "zero-edge-pkg")
         ]
     finally:
         writer.close()

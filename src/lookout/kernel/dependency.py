@@ -307,7 +307,7 @@ def query_due_dependency_checks(
             f") AND NOT EXISTS ("
             f"    SELECT 1 FROM observation_checks AS o "
             f"    WHERE o.pkg_id = p.pkg_id AND o.domain = 'requires' "
-            f"    AND o.check_state != 'untracked'"
+            f"    AND o.check_state != 'not_applicable'"
             f") {stream_filter}ORDER BY p.pkg_id ASC LIMIT ?",
             unseeded_params,
         ).fetchall()

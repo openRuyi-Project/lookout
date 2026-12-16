@@ -148,6 +148,7 @@ authority over the database. It is not an ordered script of edits.
 | `SpecInventory(stream_id, catalog, previous_head, head, names)` | Source writes and `rpm_spec` observations for names in the complete frozen set | Names missing from the set retire. Names with no write keep their prior state. `previous_head=None` requires an unset HEAD. |
 | `ObsPoll(stream_id, catalog)` | OBS checkpoints, full target snapshots and `obs_build` observations | A fresh fact requires its snapshot. A missing target in that snapshot is removed. No package is retired. |
 | `VersionPoll(revision, stream_ids)` | Shared `upstream_version` evidence and package observations on selected streams | No inventory edits. A changed revision invalidates the in-flight batch. |
+| `RequiresEval(stream_id, revision)` | Only `requires` observations on that stream | Any intervening write invalidates the batch, including provider-only changes. |
 | No publication | Trusted local writes, including partial target updates and other domains | No authority to prune a stream or advance Git HEAD. Not a substitute for a collector's scope. |
 
 * A version batch reads authorized inventories and cached tracks at one revision.
@@ -217,7 +218,7 @@ authority over the database. It is not an ordered script of edits.
 | `revalidated` | Must exist with non-null JSON and matching `input_fingerprint` (else raises `StorageError`) | `'ok'` | Preserves `observed_at` and JSON payload, advances `checked_at = ts` and `stale_at = ts + stale_after_sec`. Skips `FTS5` rebuilds. Skips downstream cascades when prior `check_state` was already `'ok'`; revalidating a `'degraded'` `rpm_spec` or `obs_build` observation back to `'ok'` schedules downstream re-evaluation across all provided targets. | `0` |
 | `failed` | Prior non-null JSON exists with **matching** `input_fingerprint` and `retain_prior_evidence=True` (default on `upstream_evidence`), or `retain_prior_fact=True` on `observations` | `'degraded'` | Retains prior JSON payload, `fact_state`, `input_fingerprint`, `observed_at`, and `stale_at`; updates `attempt_fingerprint` and `last_error`. | `1` when `attempt_fingerprint` changed; `failure_count + 1` on repeated failures of that same `attempt_fingerprint` |
 | `failed` | No prior JSON, `retain_prior_evidence=False` on `upstream_evidence` (refuted cache), or `input_fingerprint` **changed** with `retain_prior_fact=False` | `'error'` | Clears stale JSON payload, `observed_at`, `stale_at`, and `etag` so refuted or superseded evidence is never reused. | `1` on new `attempt_fingerprint`; `failure_count + 1` on repeated failures of that same `attempt_fingerprint` |
-| `inactive` | Any or none (`observations` only) | `'untracked'` or `'not_applicable'` | Clears `fact_json` and `stale_at = NULL`. Excluded from `has_active_observation` and `has_check_error`. | `0` |
+| `inactive` | Any or none (`observations` only) | `'untracked'` or `'not_applicable'` | Clears the stale deadline. Drops the fact by default. With `retain_prior_fact=True`, keeps the historical payload, fingerprint and observation times. Excluded from `has_active_observation` and `has_check_error`. | `0` |
 
 A heartbeat updates the check and verifies the fact key without reading or rewriting
 the JSON payload. A missing key or fingerprint mismatch rejects the transaction.
@@ -298,7 +299,22 @@ Changed `PackageBuildWrite` rows (insertions, state transitions, or `replace_all
 * **Distinct-package unit**: Consumer discovery deduplicates `pkg_id` per capability before applying `FANOUT_INLINE_LIMIT` or `DIRTY_DRAIN_BATCH_SIZE`, so packages declaring multiple version constraints or relations on the same capability never truncate fan-out slices.
 * **Inline path (`|D| <= FANOUT_INLINE_LIMIT`)**: `commit_package_batch()` pulls `observations.next_due_at` forward to `ts` for active future `requires` observations (`next_due_at > ts`) and reports the exact number of rows advanced in `invalidated_downstream_count`.
 * **Queued cursor path (`|D| > FANOUT_INLINE_LIMIT`)**: `commit_package_batch()` upserts one cursor row per changed `(stream_id, capability_name, target_id)` into `dirty_capabilities` (`meta_state.dirty_count` tracks pending capability cursors). If a capability mutates again while `cursor_pkg_id > 0`, `enqueue_dirty_capabilities()` sets `replay_required = 1` without resetting `cursor_pkg_id`, preventing tail starvation. `drain_dirty_capabilities(conn, batch_size=DIRTY_DRAIN_BATCH_SIZE)` advances up to `batch_size` distinct consumer packages per transaction until `dirty_capabilities` empties.
-* **Due discovery (`query_due_dependency_checks`)**: Selects packages with `requires_build` or `requires_run` edges whose `requires` observation is missing or `'untracked'`, followed by active `requires` observations with `next_due_at <= now`. Policy-disabled `'not_applicable'` observations remain suppressed until an active observation is written.
+* **Due discovery**: `query_due_dependency_checks` lists edge-bearing packages
+  missing an applicable check and active checks that are due. It cannot by itself
+  discover policy changes or a retained provider that expired without an edge edit.
+
+The local collector drains invalidations in groups of 500, then scans each selected
+stream at a synced revision. Its reuse key includes target identities, SPEC input,
+partial outcomes and affected providers with unconfirmed evidence. The trusted
+edge-only write path has no SPEC checks. Published SPEC checks take precedence
+whenever present. A disabled consumer does not suppress its provider declarations.
+
+Evaluation runs outside the write lock. Each publication (64 packages by default)
+checks the revision under the lock. An intervening writer aborts the pass. Earlier
+batches remain committed. Retry from a new scan, not the old provider cache.
+The detail view labels a due verdict as pending. A changed consumer SPEC commit
+or a failed attempt on different input also removes the old verdict from the
+satisfied/unmet filters without erasing the last dependency fact.
 
 ## 5. Read Queries, Facets, and Staleness Clock
 
