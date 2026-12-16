@@ -166,13 +166,12 @@ def sync_catalog_streams(
             conn.execute(
                 """
                 INSERT INTO streams (
-                    stream_id, display_name, version_policy, git_repo_url, git_branch,
+                    stream_id, display_name, git_repo_url, git_branch,
                     obs_api_url, obs_project, obs_web_url, stream_fingerprint,
                     updated_at, targets_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(stream_id) DO UPDATE SET
                     display_name = excluded.display_name,
-                    version_policy = excluded.version_policy,
                     git_repo_url = excluded.git_repo_url,
                     git_branch = excluded.git_branch,
                     git_head_commit = CASE
@@ -192,7 +191,6 @@ def sync_catalog_streams(
                 (
                     stream.stream_id,
                     stream.display_name,
-                    stream.version_policy,
                     stream.git_repo_url,
                     stream.git_branch,
                     stream.obs_api_url,

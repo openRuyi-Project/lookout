@@ -23,6 +23,11 @@ from lookout.domains.obs_build.models import (
 )
 from lookout.domains.obs_build.view import read_source_match
 from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact
+from lookout.domains.upstream_version.models import (
+    VERSION_DOMAIN_ID,
+    UpstreamVersionFact,
+    decode_upstream_version_fact,
+)
 from lookout.kernel import StorageError, read_meta_state, read_tx
 from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
@@ -117,6 +122,11 @@ class PackageDetailView:
     observations: tuple[ObservationStatusView, ...]
     spec: SpecFact | None
     obs_build: ObsDossierView | None
+    upstream_version: UpstreamVersionFact | None
+
+    @property
+    def version_check(self) -> ObservationStatusView | None:
+        return next((s for s in self.observations if s.domain == VERSION_DOMAIN_ID), None)
 
 
 def _to_obs_flavor_view(flavor: ObsFlavorBuild) -> ObsFlavorView:
@@ -242,17 +252,26 @@ def detail_snapshot(
             return etag, None
         bound = bound_build_targets(conn, stream)
         # A matching validator must not fetch a potentially long SPEC changelog.
-        spec = None
-        if "rpm_spec" in checks:
-            spec = conn.execute(
-                "SELECT fact_json FROM observation_facts WHERE pkg_id = ? AND domain = 'rpm_spec'",
+        facts: dict[str, str] = dict(
+            conn.execute(
+                "SELECT domain, fact_json FROM observation_facts "
+                "WHERE pkg_id = ? AND domain IN ('rpm_spec', 'upstream_version')",
                 (row.pkg_id,),
-            ).fetchone()
+            )
+        )
 
     try:
-        spec_fact = decode_spec_fact(spec[0]) if spec is not None else None
+        spec = decode_spec_fact(facts["rpm_spec"]) if "rpm_spec" in facts else None
     except ValueError as exc:
         raise StorageError(f"invalid SPEC evidence for {name!r}") from exc
+    try:
+        version = (
+            decode_upstream_version_fact(facts[VERSION_DOMAIN_ID], expected_name=name)
+            if VERSION_DOMAIN_ID in facts
+            else None
+        )
+    except ValueError as exc:
+        raise StorageError(f"invalid upstream_version evidence for {name!r}") from exc
     return etag, PackageDetailView(
         revision=meta.revision,
         stream_id=stream.stream_id,
@@ -262,6 +281,7 @@ def detail_snapshot(
         item=public_item(row, stream, bound),
         observations=statuses,
         # The JSON adapter accepts a dict, not the evidence model's read-only proxy.
-        spec=replace(spec_fact, targets=dict(spec_fact.targets)) if spec_fact else None,
+        spec=replace(spec, targets=dict(spec.targets)) if spec else None,
         obs_build=_obs_view(obs, match) if obs is not None else None,
+        upstream_version=version,
     )

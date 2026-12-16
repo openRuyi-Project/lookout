@@ -18,7 +18,6 @@ from lookout.config import CatalogManager, ConfigError, atomic_write_bytes, load
 _STREAMS_TOML = """
 [creek]
 display_name = "Creek"
-version_policy = "latest"
 git_repo_url = "https://example.invalid/openruyi.git"
 git_branch = "main"
 obs_api_url = "https://build.example.invalid/public"
@@ -361,7 +360,7 @@ def test_removing_overlay_restores_cached_base_and_rejects_masked_base_corruptio
 def test_reload_tracks_branch_specific_bindings_only_on_active_streams(tmp_path: Path) -> None:
     streams = (
         _STREAMS_TOML
-        + '\n["2027"]\ndisplay_name = "2027 LTS"\nversion_policy = "same_minor"\n'
+        + '\n["2027"]\ndisplay_name = "2027 LTS"\n'
         + 'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "2027-lts"\n'
         + 'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi:2027"\n\n'
         + '["2027".targets.x86_64]\nlabel = "x86_64"\n'

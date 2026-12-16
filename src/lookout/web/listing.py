@@ -13,7 +13,7 @@ from urllib.parse import urlencode
 
 from pydantic import BaseModel, ValidationError
 
-from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig, VersionPolicy
+from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
 from lookout.kernel import (
     MAX_QUERY_NODES,
     MAX_TARGET_FACETS,
@@ -35,7 +35,6 @@ class StreamTab:
 
     stream_id: str
     display_name: str
-    version_policy: VersionPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,9 +116,7 @@ class _Summary(BaseModel):
 
 
 def stream_tabs(catalog: ResolvedCatalog) -> tuple[StreamTab, ...]:
-    return tuple(
-        StreamTab(s.stream_id, s.display_name, s.version_policy) for s in catalog.streams.values()
-    )
+    return tuple(StreamTab(s.stream_id, s.display_name) for s in catalog.streams.values())
 
 
 def public_item(row: ProjectedPackageRow, stream: StreamConfig, bound: set[str]) -> PackageListItem:

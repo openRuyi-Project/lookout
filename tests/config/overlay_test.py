@@ -28,7 +28,6 @@ def _build_base_bundle(
     raw_streams: dict[str, Any] = {
         "creek": {
             "display_name": "Creek",
-            "version_policy": "latest",
             "git_repo_url": "https://example.invalid/openruyi.git",
             "git_branch": "main",
             "obs_api_url": "https://build.example.invalid/public",
@@ -43,7 +42,6 @@ def _build_base_bundle(
         },
         "2027": {
             "display_name": "2027 LTS",
-            "version_policy": "same_minor",
             "git_repo_url": "https://example.invalid/openruyi.git",
             "git_branch": "2027-lts",
             "obs_api_url": "https://build.example.invalid/public",
@@ -277,7 +275,6 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
         {
             "creek": {
                 "display_name": "Creek",
-                "version_policy": "same_minor",
                 "git_repo_url": "https://example.invalid/openruyi.git",
                 "git_branch": "main",
                 "obs_api_url": "https://build.example.invalid/public",
@@ -332,9 +329,9 @@ def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
     base_dir = tmp_path / "base"
     base_dir.mkdir()
     (base_dir / "streams.toml").write_text(
-        '[creek]\ndisplay_name = "Creek"\nversion_policy = "broken"\n'
+        '[creek]\ndisplay_name = "Creek"\n'
         'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "main"\n'
-        'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi"\n'
+        'obs_api_url = "not-a-valid-url"\nobs_project = "openruyi"\n'
         '[creek.targets.rva23]\nlabel = "RVA23"\nrepository = "riscv64"\n'
         'architecture = "riscv64"\n',
         encoding="utf-8",
@@ -344,7 +341,8 @@ def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
 
     overlay_path = tmp_path / "lookout.toml"
     overlay_path.write_text(
-        '[streams.creek]\nversion_policy = "latest"\n\n[packages.openssl]\ncompare = false\n',
+        '[streams.creek]\nobs_api_url = "https://build.example.invalid/public"\n\n'
+        "[packages.openssl]\ncompare = false\n",
         encoding="utf-8",
     )
     with pytest.raises(ConfigError) as exc_info:
@@ -379,9 +377,9 @@ def test_overlay_never_masks_corrupt_base_catalog(tmp_path: Path) -> None:
         pytest.param(
             {
                 "runtime": {"enabled_streams": ["creek"]},
-                "streams": {"2027": {"version_policy": "broken"}},
+                "streams": {"2027": {"obs_api_url": "not-a-url"}},
             },
-            "expected version policy",
+            "expected an HTTP",
             id="disabled-stream-still-validated",
         ),
         pytest.param(

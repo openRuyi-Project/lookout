@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict
 from lookout.config import ResolvedCatalog, StreamConfig
 from lookout.domains.obs_build.models import describe_obs_status
 from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
+from lookout.domains.upstream_version.models import describe_version_state
 from lookout.kernel import FilterQuery, QueryError, SortOrder
 from lookout.kernel.query import PackageQuery
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
@@ -51,6 +52,7 @@ def create_jinja_env() -> Environment:
     )
     filters = cast(dict[str, Any], env.filters)
     filters["obs_status"] = describe_obs_status
+    filters["version_status"] = describe_version_state
     filters["spec_versions_diverge"] = _spec_versions_diverge
     cast(dict[str, Any], env.globals)["detail_href"] = _detail_href
     return env

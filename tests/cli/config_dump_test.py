@@ -41,7 +41,7 @@ def test_config_dump_preserves_non_alphabetical_target_order(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     (tmp_path / "streams.toml").write_text(
-        '[creek]\ndisplay_name = "Creek"\nversion_policy = "latest"\n'
+        '[creek]\ndisplay_name = "Creek"\n'
         'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "main"\n'
         'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi"\n\n'
         '[creek.targets.z_first]\nlabel = "Z"\nrepository = "z"\narchitecture = "riscv64"\n\n'

@@ -206,7 +206,14 @@ def test_schema_guards_reject_corrupt_unversioned_or_future_databases_without_si
             "ALTER TABLE observations ADD COLUMN fact_json TEXT",
             "table 'observation_checks'",
         ),
-        ("DROP VIEW observations", "view 'observations'"),
+        (
+            "DROP VIEW observations",
+            "view 'observations'",
+        ),
+        (
+            "ALTER TABLE streams ADD COLUMN version_policy TEXT NOT NULL DEFAULT 'latest'",
+            r"column 'streams\.version_policy'",
+        ),
     ],
 )
 def test_incompatible_prerelease_layout_is_rejected_before_any_write(
@@ -224,7 +231,7 @@ def test_incompatible_prerelease_layout_is_rejected_before_any_write(
         lambda: open_reader(db),
         lambda: backup_database(db, backup),
     ):
-        with pytest.raises(StorageError, match=f"missing {missing}"):
+        with pytest.raises(StorageError, match=f"(?:missing|obsolete) {missing}"):
             fn()
     _assert_rejected_db_untouched(db, pristine)
     assert not backup.exists()

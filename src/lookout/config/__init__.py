@@ -17,7 +17,7 @@ from lookout.config.catalog import ResolvedCatalog, load_catalog_dir
 from lookout.config.manager import CatalogManager, atomic_write_bytes
 from lookout.config.packages import PackagePolicy, PackageRules
 from lookout.config.runtime import RuntimeSettings, SecretToken
-from lookout.config.streams import BuildTarget, StreamConfig, VersionPolicy
+from lookout.config.streams import BuildTarget, StreamConfig
 from lookout.config.versions import VersionTrack
 
 __all__ = [
@@ -32,7 +32,6 @@ __all__ = [
     "ScalarValue",
     "SecretToken",
     "StreamConfig",
-    "VersionPolicy",
     "VersionTrack",
     "atomic_write_bytes",
     "canonical_digest",

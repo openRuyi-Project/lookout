@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 from lookout.config._common import (
@@ -26,12 +26,9 @@ from lookout.config._common import (
     validate_package_name,
 )
 
-type VersionPolicy = Literal["latest", "same_minor"]
-
 _STREAM_KEYS = frozenset(
     {
         "display_name",
-        "version_policy",
         "git_repo_url",
         "git_branch",
         "obs_api_url",
@@ -60,7 +57,6 @@ class StreamConfig:
 
     stream_id: str
     display_name: str
-    version_policy: VersionPolicy
     git_repo_url: str
     git_branch: str
     obs_api_url: str
@@ -83,16 +79,9 @@ class StreamConfig:
                 "obs_web_url": self.obs_web_url,
                 "spec_macro_packages": self.spec_macro_packages,
                 "targets": [asdict(target) for target in self.targets.values()],
-                "version_policy": self.version_policy,
             }
         )
         object.__setattr__(self, "fingerprint", fp)
-
-
-def _parse_version_policy(value: object, context: str) -> VersionPolicy:
-    if isinstance(value, str) and value in ("latest", "same_minor"):
-        return value
-    raise ConfigError(f"{context}: expected version policy 'latest' or 'same_minor', got {value!r}")
 
 
 def _split_url_safely(raw: str, context: str) -> SplitResult:
@@ -176,7 +165,6 @@ def _parse_stream(stream_id: str, raw: Mapping[str, Any], context: str) -> Strea
     return StreamConfig(
         stream_id=stream_id,
         display_name=required_field(raw, "display_name", context, require_trimmed_str),
-        version_policy=required_field(raw, "version_policy", context, _parse_version_policy),
         git_repo_url=required_field(raw, "git_repo_url", context, _parse_git_ref_or_repo),
         git_branch=required_field(raw, "git_branch", context, _parse_git_ref_or_repo),
         obs_api_url=required_field(raw, "obs_api_url", context, _parse_obs_base_url),

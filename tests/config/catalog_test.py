@@ -18,7 +18,6 @@ from lookout.config import ConfigError, ResolvedCatalog, load_catalog_dir
 _MINIMAL_STREAMS = """
 [creek]
 display_name = "openRuyi Creek"
-version_policy = "latest"
 git_repo_url = "https://example.invalid/openruyi.git"
 git_branch = "main"
 obs_api_url = "https://build.example.invalid/public"
@@ -66,7 +65,6 @@ def test_parser_models_targets_bindings_and_golden_track_fingerprint(tmp_path: P
     streams = """
 [creek]
 display_name = "openRuyi Creek"
-version_policy = "latest"
 git_repo_url = "https://example.invalid/openruyi.git"
 git_branch = "main"
 obs_api_url = "https://build.example.invalid/public"
@@ -89,7 +87,6 @@ architecture = "x86_64"
 
 ["2027"]
 display_name = "openRuyi 2027 LTS"
-version_policy = "same_minor"
 git_repo_url = "https://example.invalid/openruyi.git"
 git_branch = "2027-lts"
 obs_api_url = "https://build.example.invalid/public"
@@ -124,7 +121,7 @@ architecture = "x86_64"
     assert creek.targets["rva20"].repository == "rva20"
     assert creek.targets["rva23"].architecture == creek.targets["rva20"].architecture == "riscv64"
     assert len(creek.fingerprint) == 32
-    assert catalog.streams["2027"].version_policy == "same_minor"
+    assert catalog.streams["2027"].git_branch == "2027-lts"
 
     assert "__config__" not in catalog.tracks
     assert dict(catalog.track_options) == {"max_concurrency": 16}
@@ -514,6 +511,15 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
             "unknown track 'missing_track'",
             id="branch-dangling-compare-track",
         ),
+        pytest.param(
+            "streams.toml",
+            _MINIMAL_STREAMS.replace(
+                'display_name = "openRuyi Creek"\n',
+                'display_name = "openRuyi Creek"\nversion_policy = "latest"\n',
+            ),
+            "unknown configuration keys: version_policy",
+            id="obsolete-stream-version-policy",
+        ),
     ],
 )
 def test_invalid_catalog_entries_are_rejected(
@@ -533,7 +539,7 @@ def test_branch_exceptions_and_centralized_policy_resolution_cover_four_states(
 ) -> None:
     streams = (
         _MINIMAL_STREAMS
-        + '\n["2027"]\ndisplay_name = "2027 LTS"\nversion_policy = "same_minor"\n'
+        + '\n["2027"]\ndisplay_name = "2027 LTS"\n'
         + 'git_repo_url = "https://example.invalid/openruyi.git"\ngit_branch = "2027-lts"\n'
         + 'obs_api_url = "https://build.example.invalid/public"\nobs_project = "openruyi:2027"\n\n'
         + '["2027".targets.x86_64]\nlabel = "x86_64"\n'

@@ -42,6 +42,13 @@ from lookout.domains.rpm_spec.models import (
     TargetSpecSummary,
     encode_spec_fact,
 )
+from lookout.domains.upstream_version.models import (
+    VERSION_DOMAIN_ID,
+    SourceRevisionEvidence,
+    UpstreamVersionFact,
+    WatchedTrackFact,
+    encode_upstream_version_fact,
+)
 from lookout.kernel import (
     CapabilitySpec,
     ObservationWrite,
@@ -61,7 +68,6 @@ def _make_catalog(*, display_name: str = "openRuyi Creek") -> ResolvedCatalog:
     stream = StreamConfig(
         stream_id="creek",
         display_name=display_name,
-        version_policy="latest",
         git_repo_url="https://git.example.org/openruyi/specs.git",
         git_branch="creek",
         obs_api_url="https://obs.example.org",
@@ -588,7 +594,6 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
         (
             b"[creek]\n"
             b'display_name = "openRuyi Creek"\n'
-            b'version_policy = "latest"\n'
             b'git_repo_url = "https://git.example.org/openruyi/specs.git"\n'
             b'git_branch = "creek"\n'
             b'obs_api_url = "https://obs.example.org"\n'
@@ -865,3 +870,107 @@ def test_malformed_projection_is_not_a_valid_vendoring_claim(tmp_path: Path) -> 
             result = client.get(route)
             assert result.status_code == 503
             assert "has_bundled_vendor" not in result.text
+
+
+def _seed_upstream_comparison(db: Path, catalog: ResolvedCatalog) -> None:
+    ver_fact = UpstreamVersionFact(
+        name="glibc",
+        fact_state="changed",
+        packaged_version="2.39+git20260101.123456a",
+        spec_commit="a" * 40,
+        comparison_track="glibc@commits",
+        comparison_source="gitea",
+        comparison_track_fingerprint="fp-track",
+        track_label="2.39-branch",
+        latest_version=None,
+        upstream_id="forge.sourceware.org/glibc/glibc-mirror",
+        revision=SourceRevisionEvidence(
+            repository="https://forge.sourceware.org/glibc/glibc-mirror",
+            branch="master",
+            current_commit="123456" + "a" * 34,
+            latest_commit="abcdef" + "b" * 34,
+            packaged_date="2026-01-01",
+            latest_committed_at="2026-02-01T00:00:00+00:00",
+            forge="gitea",
+        ),
+        watches=(
+            WatchedTrackFact(
+                track_id="glibc",
+                source="anitya_stable",
+                track_fingerprint="fp-watch",
+                version="2.40",
+                observed_at=100,
+                stale_at=3700,
+            ),
+        ),
+    )
+    with closing(open_writer(db, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite(
+                    "creek",
+                    "glibc",
+                    spec_commit=ver_fact.spec_commit,
+                    packaged_version=ver_fact.packaged_version,
+                    packaged_release="1",
+                )
+            ],
+            observations=[
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="glibc",
+                    domain=VERSION_DOMAIN_ID,
+                    fact_state=ver_fact.fact_state,
+                    fact_json=encode_upstream_version_fact(ver_fact),
+                    input_fingerprint="fp-ver",
+                    stale_after_sec=3600,
+                    next_due_at=3700,
+                )
+            ],
+            now=100,
+        )
+
+
+def test_web_renders_upstream_version_commit_and_watch_evidence(tmp_path: Path) -> None:
+    db = tmp_path / "lookout.db"
+    catalog = _make_catalog()
+    _seed_upstream_comparison(db, catalog)
+    now = 120
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
+        api_detail = client.get("/api/v1/packages/glibc").raise_for_status().json()
+        assert api_detail["item"]["version_state"] == "changed"
+        assert api_detail["upstream_version"]["comparison_track"] == "glibc@commits"
+        assert api_detail["upstream_version"]["watches"][0]["version"] == "2.40"
+
+        page = client.get("/packages/glibc").raise_for_status()
+        _assert_valid_html(client.get("/").raise_for_status().text)
+        _assert_valid_html(page.text)
+        assert "Commit changed" in page.text and "glibc@commits" in page.text
+        assert "2.40" in page.text and "Stale evidence" not in page.text
+
+        now = 3700
+        stale = client.get("/packages/glibc", headers={"If-None-Match": page.headers["etag"]})
+        assert stale.status_code == 200
+        assert "Stale evidence" in stale.text and "2.40" in stale.text
+
+
+def test_previous_spec_comparison_is_history_not_a_current_facet(tmp_path: Path) -> None:
+    db = tmp_path / "lookout.db"
+    catalog = _make_catalog()
+    _seed_upstream_comparison(db, catalog)
+    with closing(open_writer(db)) as writer:
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", "glibc", spec_commit="b" * 40)],
+            now=110,
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: 120)) as client:
+        assert client.get("/api/v1/packages?select=version=changed").json()["total"] == 0
+        detail = client.get("/api/v1/packages/glibc").raise_for_status().json()
+        assert detail["item"]["version_state"] == "unknown"
+        assert detail["upstream_version"]["fact_state"] == "changed"
+        page = client.get("/packages/glibc").raise_for_status().text
+        assert "Historical evidence" in page and "2.40" in page
+        assert "Commit changed" not in page and "Commit changed" not in client.get("/").text

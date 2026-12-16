@@ -60,7 +60,6 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     CREATE TABLE streams (
         stream_id           TEXT PRIMARY KEY,
         display_name        TEXT NOT NULL,
-        version_policy      TEXT NOT NULL CHECK (version_policy IN ('latest', 'same_minor')),
         git_repo_url        TEXT NOT NULL,
         git_branch          TEXT NOT NULL,
         git_head_commit     TEXT,
@@ -382,6 +381,12 @@ def _verify_required_columns(conn: sqlite3.Connection, db_path: Path) -> None:
                 f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
                 f"(missing column '{table}.{column}'); recreate database"
             )
+    streams_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(streams)")}
+    if "version_policy" in streams_cols:
+        raise StorageError(
+            f"{db_path}: incompatible schema v{SCHEMA_VERSION} layout "
+            "(obsolete column 'streams.version_policy'); recreate database"
+        )
 
 
 def _verify_initialized_schema(conn: sqlite3.Connection, db_path: Path) -> None:

@@ -141,6 +141,86 @@ SPDX-License-Identifier: MulanPSL-2.0
       <p class="meta-text">No confirmed OBS build fact recorded.</p>
     {% endif %}
   </section>
+  <section class="panel" aria-labelledby="version-heading">
+    <h2 id="version-heading">Upstream Version Evidence</h2>
+    {% set fact = detail.upstream_version %}
+    {% set check = detail.version_check %}
+    {% set ver = detail.item.version_state | version_status %}
+    <p>
+      Comparison: <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
+      {% if check and check.is_stale %}<span class="badge badge-warn">Stale evidence</span>{% endif %}
+      {% if check and check.check_state in ("error", "degraded") %}
+        <span class="badge badge-warn">Check {{ check.check_state }}</span>
+        {{ check.last_error or "" }}
+      {% endif %}
+    </p>
+    {% if fact %}
+      {% if fact.fact_state != detail.item.version_state %}
+        <p class="badge badge-warn">
+          Historical evidence for SPEC <code>{{ fact.spec_commit }}</code>. Comparison pending.
+        </p>
+      {% endif %}
+      {% if fact.comparison_track %}
+        <p>
+          Track: <code>{{ fact.comparison_track }}</code>
+          {% if fact.comparison_source %}
+            (<code>{{ fact.comparison_source }}</code>)
+          {% endif %}
+          {% if fact.track_label %}· Series: <code>{{ fact.track_label }}</code>{% endif %}
+          {% if fact.latest_version %}· Observed release: <code>{{ fact.latest_version }}</code>{% endif %}
+        </p>
+      {% endif %}
+      {% if fact.revision %}
+        <p>
+          Repository: <code>{{ fact.revision.repository }}</code>
+          (branch <code>{{ fact.revision.branch }}</code>) ·
+          Source0 commit: <code>{{ fact.revision.current_commit }}</code> ·
+          Upstream branch tip:
+          {% if fact.revision.latest_commit %}
+            <code>{{ fact.revision.latest_commit }}</code>
+          {% else %}
+            <span class="meta-text">Unknown</span>
+          {% endif %}
+        </p>
+      {% endif %}
+      {% if fact.source_release %}
+        <p class="meta-text">
+          Source0 registry identity:
+          <code>{{ fact.source_release.ecosystem }}:{{ fact.source_release.name }}</code>
+          (<code>{{ fact.source_release.version }}</code>)
+        </p>
+      {% endif %}
+      {% if fact.reason %}
+        <p class="meta-text">Note: {{ fact.reason }}</p>
+      {% endif %}
+      {% if fact.watches %}
+        <table aria-label="Watched auxiliary upstream tracks">
+          <thead>
+            <tr>
+              <th scope="col">Watch Track</th>
+              <th scope="col">Source</th>
+              <th scope="col">Observed Value</th>
+              <th scope="col">Diagnostic</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for w in fact.watches %}
+              <tr>
+                <th scope="row"><code>{{ w.track_id }}</code></th>
+                <td><code>{{ w.source }}</code></td>
+                <td>
+                  {% if w.version %}<code>{{ w.version }}</code>{% endif %}
+                  {% if w.revision and w.revision != w.version %}<code>{{ w.revision }}</code>{% endif %}
+                  {% if not w.version and not w.revision %}<span class="meta-text">Unknown</span>{% endif %}
+                </td>
+                <td>{{ w.error or "None" }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      {% endif %}
+    {% endif %}
+  </section>
   <section class="panel" aria-labelledby="checks-heading">
     <h2 id="checks-heading">Observation Health</h2>
     {% if detail.observations %}
@@ -148,7 +228,7 @@ SPDX-License-Identifier: MulanPSL-2.0
         <thead>
           <tr>
             <th scope="col">Domain</th>
-            <th scope="col">Fact State</th>
+            <th scope="col">Stored Fact State</th>
             <th scope="col">Check Health</th>
             <th scope="col">Diagnostic</th>
           </tr>

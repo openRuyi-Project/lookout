@@ -9,7 +9,6 @@
 
 [creek]
 display_name = "openRuyi Creek"
-version_policy = "latest"
 git_repo_url = "https://github.com/openRuyi-Project/openRuyi.git"
 git_branch = "main"
 obs_api_url = "https://build.openruyi.cn/public"
@@ -36,7 +35,6 @@ architecture = "x86_64"
 
 ["2027"]
 display_name = "openRuyi 2027 LTS"
-version_policy = "same_minor"
 git_repo_url = "https://github.com/openRuyi-Project/openRuyi.git"
 git_branch = "2027-lts"
 obs_api_url = "https://build.openruyi.cn/public"

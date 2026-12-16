@@ -17,9 +17,7 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% for tab, href in stream_links %}
       <li>
         <a href="{{ href }}"
-           {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>
-          {{ tab.display_name }} ({{ tab.version_policy }})
-        </a>
+           {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
       </li>
     {% endfor %}
   </ul>
@@ -73,6 +71,7 @@ SPDX-License-Identifier: MulanPSL-2.0
           <tr>
             <th scope="col">Package</th>
             <th scope="col">SPEC Version</th>
+            <th scope="col">Last upstream comparison</th>
             <th scope="col">Source</th>
             <th scope="col">Last build</th>
             {% for target in view.targets %}
@@ -100,6 +99,11 @@ SPDX-License-Identifier: MulanPSL-2.0
                 {% else %}
                   <span class="meta-text">Unresolved</span>
                 {% endif %}
+              </td>
+              {% set ver = pkg.version_state | version_status %}
+              <td>
+                <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
+                {% if pkg.upstream_version %}<code>{{ pkg.upstream_version }}</code>{% endif %}
               </td>
               <td><span class="badge">{{ pkg.source_state }}</span></td>
               {% set build = pkg.build_state | obs_status %}
