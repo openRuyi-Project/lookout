@@ -36,10 +36,27 @@ Rejected files leave the primary `<db_path>` bytes untouched (and keep `journal_
 | :--- | :--- | :--- |
 | Missing file or `0`-byte empty file (`user_version = 0`, no tables) | Creates parent directories, switches to `WAL`, initializes Schema v1, sets `revision = 0`. | Raises `StorageError`. |
 | Non-empty file with `user_version = 0` and foreign tables | Raises `StorageError` without modifying `<db_path>` bytes or `journal_mode`. | Raises `StorageError`. |
-| `PRAGMA user_version != 1`, missing required tables, missing `package_projection.has_active_observation` or `observations.attempt_fingerprint`, or missing required capability index names (`idx_capabilities_providers` and `idx_capabilities_consumers` partial indexes, plus `idx_capabilities_pkg`) | Raises `StorageError` without modifying `<db_path>` bytes. | Raises `StorageError`. |
+| `PRAGMA user_version != 1`, missing required tables or the `observations` view, missing `package_projection.has_active_observation`, `observation_checks.attempt_fingerprint` or `observation_facts.fact_json`, or missing required capability index names (`idx_capabilities_providers` and `idx_capabilities_consumers` partial indexes, plus `idx_capabilities_pkg`) | Raises `StorageError` without modifying `<db_path>` bytes. | Raises `StorageError`. |
 | Initialized Schema v1 database | Opens `WAL` writer (`synchronous = NORMAL`, `foreign_keys = ON`, `trusted_schema = OFF`). | Opens read-only connection (`mode=ro`, `query_only = ON`, `trusted_schema = OFF`). |
 
-Because Lookout NextGen is pre-release and all SQLite state is derived from upstream Git, OBS, and monitor probes, pre-release development databases created with earlier Schema v1 layouts are detected by required table, column, and index names (`recreate database`) rather than carrying full DDL introspection or in-place migration code.
+Reopening an initialized writer runs [SQLite planner maintenance](https://www.sqlite.org/pragma.html#pragma_optimize).
+It skips lock contention and does not advance the business revision.
+For a long-lived writer, run `PRAGMA optimize` outside a transaction after the first large
+import and during idle maintenance. Never run this in the page reader.
+
+### Upgrading a development database
+
+The writer requires SQLite JSON functions and FTS5 with the trigram tokenizer.
+An earlier pre-release v1 file with an **observations table** is incompatible,
+even though its version number matches. Readers, writers and the backup helper
+reject it. There is no automatic migration or destructive rebuild.
+
+Before switching, use the **old** release to take and verify a backup. Stop both
+processes and retain the old database and its sidecars. Start the new writer on a
+**new path**, synchronize the catalog, collect SPEC, then run a full OBS poll.
+Point the matching reader at that database. A fresh collection does not recreate
+lost historical evidence. If that history must stay online, defer the upgrade.
+To roll back, restore the old binaries and their matching database together.
 
 ## 2. Online Backup and Recovery
 
@@ -114,12 +131,34 @@ Stage and verify the new file before retiring the old file set:
 ```text
 PackageSourceWrite ---+
 PackageBuildWrite ----+--> commit_package_batch() --> packages / package_capabilities / package_builds
-UpstreamEvidenceWrite +      (BEGIN IMMEDIATE)    --> upstream_evidence / observations
+UpstreamEvidenceWrite +      (BEGIN IMMEDIATE)    --> upstream_evidence / observation_checks / observation_facts
 ObservationWrite -----+                           --> package_projection / package_fts / dirty_capabilities
 ```
 
 Every write runs inside `with write_tx(conn, now=ts):`, which executes `BEGIN IMMEDIATE`, increments `meta_state.revision` by `1`, and updates `meta_state.updated_at = ts` before `COMMIT`.
 If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBACK` and leaves `revision` unchanged.
+
+### Publication scope
+
+Pass one `publication` to `commit_package_batch`. It identifies the stream and
+the immutable catalog used at dispatch. It is not an ordered script of edits.
+
+| Scope | Allowed input | Meaning of absence |
+| :--- | :--- | :--- |
+| `SpecInventory(stream_id, catalog, previous_head, head, names)` | Source writes and `rpm_spec` observations for names in the complete frozen set | Names missing from the set retire. Names with no write keep their prior state. `previous_head=None` requires an unset HEAD. |
+| `ObsPoll(stream_id, catalog)` | OBS checkpoints, full target snapshots and `obs_build` observations | A fresh fact requires its snapshot. A missing target in that snapshot is removed. No package is retired. |
+| No publication | Trusted local writes, including partial target updates and other domains | No authority to prune a stream or advance Git HEAD. Not a substitute for a collector's scope. |
+
+* **Before I/O and again under the write lock**, `read_synced_head` checks active
+  membership, stream fingerprint and catalog digest. SPEC also compares the previous
+  HEAD before replacing it. A retired stream can still have a row. A changed catalog,
+  even for unrelated policy edits, requires a new poll. Do not retry the old write.
+* Reject duplicate sources or builds per `(stream_id, name)`, observations per
+  `(stream_id, name, domain)` and upstream evidence per `(domain, subject_key)`.
+  Put all targets of a package in one mapping, including for a partial update.
+  Cross-stream collector writes and conflicting anchors fail before mutation.
+* One stale **package** is not a stale **stream**. A superseded package and its
+  paired build result can be dropped while the rest of an authorized poll commits.
 
 ### Table Ownership
 
@@ -131,7 +170,9 @@ If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBA
 | `package_capabilities` | None (indexed edges) | `PackageSourceWrite` | Target-scoped `provides`, `requires_build`, and `requires_run` edges with constraints. |
 | `package_builds` | `(pkg_id, target_id)` | `PackageBuildWrite` | OBS-owned per-target build state isolated from SPEC metadata. |
 | `upstream_evidence` | `(domain, subject_key)` | `UpstreamEvidenceWrite` | Stream-independent upstream probe payloads, `etag`, staleness, and failure backoff. |
-| `observations` | `(pkg_id, domain)` | `ObservationWrite` | Per-package domain `fact_state`, `check_state`, `input_fingerprint` (retained fact), `attempt_fingerprint` (latest attempt), `fact_json`, and `next_due_at`. |
+| `observation_checks` | `(pkg_id, domain)` | `ObservationWrite`, dependency scheduling | State, attempt and retained fingerprints, timing, retries. |
+| `observation_facts` | `(pkg_id, domain)` | `ObservationWrite` | Fact JSON. A child of the check, removed on cascade or explicit invalidation. |
+| `observations` | `(pkg_id, domain)` | Read-only view | Check with optional fact. Use this for details, not scheduling. |
 | `package_projection` | `pkg_id` | `commit_package_batch` | Denormalized read-model row with domain states, `reverse_dep_count`, and `summary_json`. |
 | `package_fts` | `rowid` (`= pkg_id`) | `commit_package_batch`, `trg_packages_fts_delete` | `FTS5 trigram` search index over `name`, `subpackages`, `upstream_id`, and `advisory_ids`. |
 | `dirty_capabilities` | `(stream_id, capability_name, target_id)` | `commit_package_batch`, `drain_dirty_capabilities` | Cursor queue (`cursor_pkg_id`, `replay_required`) for super-node dependency fan-out. |
@@ -139,7 +180,7 @@ If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBA
 ### Stream Sync and Inventory Isolation
 
 * **Stream preservation and target lifecycle**: `sync_catalog_streams(conn, catalog, prune_missing=False)` updates active streams idempotently, preserves `streams.git_head_commit` unless `git_repo_url` or `git_branch` changes, and retains rows for temporarily disabled streams. On an existing stream, `sync_catalog_streams()` raises `StorageError` (rolling back `revision`) if a `target_id` changes its `architecture` (allocate a new `target_id` instead) or if a previously removed `target_id` is re-enabled while uncleaned `(stream_id, target_id)` rows still exist in `package_capabilities` or `package_builds`. Passing `prune_missing=True` deletes absent streams (`ON DELETE CASCADE` plus `trg_packages_fts_delete` cleans child rows and `package_fts`) and reconciles `meta_state.dirty_count` and `meta_state.next_stale_at`.
-* **SPEC vs OBS ownership isolation**: `PackageSourceWrite` never deletes `package_builds`. `PackageBuildWrite` never overwrites `spec_commit` or `package_capabilities`. By default (`replace_all_targets=False`), `PackageBuildWrite` upserts only supplied targets; set `replace_all_targets=True` only when committing a full target snapshot. Within one `commit_package_batch()` call, each `(stream_id, name, target_id)` may appear at most once across `builds` (and `replace_all_targets=True` cannot be combined with another `PackageBuildWrite` for the same package). Resubmitting unchanged target build states performs zero `package_builds` row updates (the `write_tx()` commit still advances `meta_state.revision`), skips projection rebuilds, and triggers zero downstream invalidations.
+* **Target ownership**: Source writes never delete builds. Build writes never replace SPEC metadata or capabilities. Local `PackageBuildWrite` defaults to a patch. A full snapshot uses `replace_all_targets=True`. Identical target states alone cause no build writes, projection rebuilds or dependency invalidations.
 * **`PackageSourceWrite` capability completeness** (`CapabilitySpec.target_id` always binds an explicit concrete build target; identical target profiles share evaluation in `SandboxPool` without collapsing persisted target identities):
 
 | Input Condition | `package_capabilities` Storage Behavior |
@@ -171,11 +212,63 @@ If any validation error or `sqlite3.Error` occurs, `write_tx()` executes `ROLLBA
 | `failed` | No prior JSON, `retain_prior_evidence=False` on `upstream_evidence` (refuted cache), or `input_fingerprint` **changed** with `retain_prior_fact=False` | `'error'` | Clears stale JSON payload, `observed_at`, `stale_at`, and `etag` so refuted or superseded evidence is never reused. | `1` on new `attempt_fingerprint`; `failure_count + 1` on repeated failures of that same `attempt_fingerprint` |
 | `inactive` | Any or none (`observations` only) | `'untracked'` or `'not_applicable'` | Clears `fact_json` and `stale_at = NULL`. Excluded from `has_active_observation` and `has_check_error`. | `0` |
 
+A heartbeat updates the check and verifies the fact key without reading or rewriting
+the JSON payload. A missing key or fingerprint mismatch rejects the transaction.
+A single-domain batch of healthy renewals can update only projection clocks.
+It still advances `updated_at`, the domain deadline and the earliest package deadline
+in the same transaction. Missing projections and health transitions use the full
+projection builder. SQL chunks do not split publication into separate revisions.
+
 ### `rpm_spec` Domain Evaluation and Scheduling Contracts
+
+| Situation | Contract |
+| :--- | :--- |
+| Remote fetch | Supply a dedicated bare repository or an empty or new directory. A worktree is not a fetch cache. Fetch and resolve the same `refs/heads/<git_branch>`. |
+| Offline scan | Use a local repository root and its exact local branch. No tracking-ref preference, revision expressions or tag lookup. |
+| No packages in the tree | Fail the automatic scan without advancing HEAD or clearing the stream. Retire a whole stream explicitly through catalog administration. |
+| Multiple direct SPEC entries under `SPECS/<name>/` | Prefer `<name>.spec`. Otherwise require exactly one. Ambiguity fails that package without selecting the first filename. No direct SPEC means this directory is not a package. |
 
 * **Git changelog alignment**: `SpecFact.changelog` captures the authoritative last `changelog_limit` Git commits touching `SPECS/<package>/` reachable from `SpecFact.spec_commit` whenever a package is evaluated. Net-zero SPEC content reverts that skip `librpm` retain the prior `SpecFact` (and its self-consistent `spec_commit`) until the package's next actual evaluation. Detail views must display `SpecFact.spec_commit` as the observation provenance anchor. If `git log` fails transiently during a valid SPEC evaluation, `packages` and `package_capabilities` commit immediately while `SpecFact.changelog` stores `None` (`"changelog": null`, distinct from confirmed empty `[]`), `observations.check_state` enters `'degraded'`, and the collector retries after `retry_base_sec` to backfill history.
 * **Target applicability vs partial failure vs full failure**: Targets excluded by `ExclusiveArch` or `ExcludeArch` (`RPMSPEC_NONE` vs `RPMSPEC_ANYARCH`) record `TargetSpecSummary.status = 'not_applicable'` with zero target capabilities and do not count as failures; packages excluded on all stream targets record `ObservationWrite.inactive(state='not_applicable')`. Partial target parse failures (`fact_state = 'partial'`, at least one target `'ok'` and at least one `'error'`) preserve last-known-good sibling target capabilities on unchanged commits and retry at a fixed `retry_base_sec` cadence without per-target scheduling tables. Full evaluation failures across all applicable targets retain the prior `SpecFact` (`retain_prior_fact=True`) and apply bounded exponential backoff via `attempt_fingerprint` and `failure_count`.
 * **Cross-target version consensus**: When all `'ok'` targets agree on `version` (and other scalar preamble fields), `SpecFact` and `packages.packaged_version` record that consensus value. When `'ok'` targets diverge across architectures, package-level `version` is `None` (never treated as a collection failure or dependent on target declaration order) while per-target versions remain intact in `SpecFact.targets`.
+
+SPEC capabilities are declarations visible to the parser in a target macro environment.
+They identify candidates for dependency evaluation. They do not include every dependency
+generated from installed files and do not establish repository availability.
+
+### OBS status and source evidence
+
+Use `lookout.domains.obs_build.view.read_source_matches(conn, stream, names, now=...)`
+for current answers. It reads a batch in one SQLite snapshot. The stored
+`ObsBuildFact.source_success` describes the last assembled evidence, not its age.
+A build fact requires both `obs_api_url` and `obs_project`. Old facts missing the
+service URL fail decoding. Never infer the origin from today's settings. If such
+records exist, [start a new database](#upgrading-a-development-database).
+
+* Status heartbeats renew only the status observation. A missing, stale or mismatched
+  project, source index or status cannot certify a current match.
+* A matching source hash remains positive evidence across a history outage. A negative
+  needs fresh history for that target. A stream timer does not prove that a new package
+  participated in an earlier poll. An `unchanged` record does not date a new artifact.
+* Pair each fresh OBS fact with its checked target snapshot, even when only the source or
+  details changed. The kernel compares the snapshot in the transaction and writes only
+  differences. Omitting the snapshot means the affected targets are unknown.
+  A missing target row prevents the fast path from confirming the old projection.
+* Collector fingerprint version 2 invalidates version 1 scheduling checkpoints. Run a
+  full poll after a fingerprint change. This does not make older database layouts compatible.
+
+**Missing, invalid and unavailable are different.** No stored project payload means
+no evidence. A present payload must encode an inventory of distinct flavor names,
+a source index of revision/hash pairs, a check time and an optional error. A
+malformed checkpoint or a decoded fact naming another package raises `ValueError`.
+Do not replace it with an empty success or retry it as a network failure.
+A genuine upstream outage uses the failure rules above. For example, on the first
+source-index failure an empty index with no check time and a diagnostic is valid,
+but cannot establish a match.
+
+The reader can reuse decoded project metadata by exact content, not the current answer.
+A status heartbeat does not extend source or history deadlines. Do not issue HTTP 304
+for a source-match view solely from the package projection watermark in Section 5.
 
 ### Bounded Capability Fan-Out
 

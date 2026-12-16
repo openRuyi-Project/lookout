@@ -176,7 +176,7 @@ Target declaration order is significant because it defines UI column order, whil
 | `display_name` | `str` | Yes | Trimmed non-empty label. |
 | `version_policy` | `"latest" \| "same_minor"` | Yes | Selects mainline or same-minor comparison rules. |
 | `git_repo_url` | `str` | Yes | Printable URL without credentials or a leading `-`. |
-| `git_branch` | `str` | Yes | Printable Git ref without credentials or a leading `-`. |
+| `git_branch` | `str` | Yes | Local branch name, e.g. `main` or `release/2027`, not a ref path, tag or revision expression. The collector uses only `refs/heads/<git_branch>`. |
 | `obs_api_url` | `str` | Yes | HTTP(S) base URL without credentials, query, or fragment. |
 | `obs_web_url` | `str` | No | HTTP(S) base URL without credentials, query, or fragment. |
 | `obs_project` | `str` | Yes | Trimmed non-empty OBS project name. |

@@ -17,8 +17,43 @@ The checker verifies direct imports against rules R1–R3.
 | Package | Owns | External Network / Sandbox IO |
 | :--- | :--- | :--- |
 | `lookout.kernel` | Storage, scheduling, HTTP pool, sandbox, query compiler, UI primitives. | Allowed in `http`, `sandbox`, `scheduler`. |
-| `lookout.domains.<domain>` | One monitoring dimension (`models.py`, `collector.py`, `view.py`). | Allowed in `collector.py` only. |
+| `lookout.domains.<domain>` | One monitoring dimension (models, collector, view). | Allowed in the collector package only. |
 | `lookout.web` | Read-only HTTP API, SSR pages, caching, health probes. | Forbidden. |
+
+## Pre-release compatibility
+
+Before launch, change internal APIs and stored formats together with their actual
+callers. Do not maintain aliases, dual readers or automatic migrations just for
+earlier development snapshots. Document any reset required. Never silently erase
+state. A transport outage or a failed build target is a live condition, not a
+legacy format.
+
+Import domain types and codecs from `lookout.domains.<domain>.models`, not the
+domain root. Import collection entry points from `collector`. Its private Git,
+XML and assembly helpers are not cross-domain APIs.
+
+## Collection contracts
+
+A collector takes one synchronized catalog, reads local state in a short snapshot,
+then releases the snapshot before doing Git, HTTP or sandbox work. The writer checks
+the same scope again. A successful poll says nothing about another stream.
+
+| Input | Authorized output | Not implied |
+| :--- | :--- | :--- |
+| Git branch and complete SPEC tree | `SpecInventory`: membership, HEAD, source metadata, target capabilities | A parser failure does not retire a package. A declaration does not prove repository availability. |
+| OBS project and target results | `ObsPoll`: OBS checkpoints, target build states, build facts | Build success does not identify the current source. A status poll does not renew source history. |
+| Committed checks, facts and projections | Read-only view at a supplied time | A read never fetches missing evidence or schedules repairs. |
+
+**Choose the failure boundary first.** Reject an ambiguous command or malformed local
+record. Discard a stale publication without replaying it. Isolate an upstream failure
+to the affected package or target when its identity is known. A valid but insufficient
+body of evidence yields an unknown answer, not a negative answer.
+
+For example, if a package builds for two targets and only x86_64 changes state,
+only consumers of the affected capabilities on x86_64 need earlier checks. A
+source-only change with the same checked target states does not wake either group.
+If the entire stream was retired during the request, publish nothing, even if its
+historical row still exists. See [publication scope](storage.md#publication-scope).
 
 ## Import Boundary Rules
 
