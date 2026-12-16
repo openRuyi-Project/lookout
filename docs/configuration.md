@@ -149,6 +149,44 @@ Validate `lookout.toml` against the built-in catalog before deployment:
 lookout config-dump --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
 ```
 
+### Run a single collection pass and a reader
+
+Use the same catalog, overlay and database path for both processes. Start the
+collector on a host with the native Linux SPEC sandbox. Run one writer at a time.
+The reader does not create databases or start a background collector.
+
+```sh
+lookout collect --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml --stream creek
+lookout serve --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
+```
+
+* Repeat `--stream` to select streams in first-occurrence order. Omit it to collect
+  all active streams. Selection limits network and SPEC work, not catalog sync or
+  draining the database-wide dependency queue. Unknown IDs fail before opening
+  the database.
+* A pass publishes each SPEC inventory before polling OBS. A reader can see the
+  new SPEC and the previous build evidence together. Rerun `collect` after an
+  interruption. Do not assume the entire pass committed or rolled back as a unit.
+* If Git is offline, OBS may still poll a previously published inventory for the
+  same repository and branch. A new source has no such authority. Its first
+  successful inventory must establish its own SPEC provenance even for identical
+  files. Branches with the same Git URL share the bare object store, not HEADs.
+* `serve` uses one Uvicorn worker. `--host` and `--port` override the runtime
+  settings for that process only. An unavailable database leaves `/healthz` live
+  and `/readyz` unavailable. Restart to pick up configuration changes.
+
+`collect` writes one JSON report to stdout when it can finish the pass. Diagnostics
+go to stderr. A null stage means no summary was produced. A committed stage may
+have recorded failures. `retry_pending_packages` counts prior failed checks still
+waiting for retry, not fresh skips. `drained_dirty_packages` counts visits, not
+distinct packages across capabilities.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | All selected stages produced usable results. Observed build failures, partial target results and isolated package errors are not stage outages. |
+| `1` | A stage was blocked, failed, or had no usable package checks. Other streams continue. Fatal storage errors stop the pass and can prevent a report. |
+| `2` | Invalid command arguments, catalog, overlay or selection. |
+
 ## 4. Catalog Reference
 
 Catalog maintainers edit `streams.toml`, `versions.toml`, and `packages.toml` inside a catalog directory and validate changes directly with `lookout config-dump --catalog-dir catalog/openruyi`.
