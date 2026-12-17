@@ -1,0 +1,346 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Offline operational checks. A difference is evidence to inspect, not a verdict."""
+
+import json
+import zipfile
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+
+from lookout.config import ResolvedCatalog
+from scripts import p1_preflight as pre
+from scripts import shadow_reconcile as rec
+from tests.domains.rpm_spec.conftest import init_origin_repo, run_git
+
+
+@pytest.mark.parametrize("suffix", ["", "-shm", "-wal", "-journal"])
+def test_fresh_location_rejects_even_empty_files(tmp_path: Path, suffix: str) -> None:
+    db = tmp_path / "lookout.sqlite3"
+    assert pre.probe_host_and_paths(db, tmp_path, expect_empty_db=True).status == "ok"
+    assert not list(tmp_path.iterdir())
+    db.with_name(db.name + suffix).touch()
+    assert pre.probe_host_and_paths(db, tmp_path, expect_empty_db=True).status == "fail"
+
+
+def test_preflight_git_requires_exact_branch(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog
+) -> None:
+    origin = tmp_path / "origin"
+    init_origin_repo(origin, "release/main")
+    run_git(origin, "commit", "--allow-empty", "-m", "init")
+    stream = replace(fixture_catalog.streams["creek"], git_repo_url=str(origin))
+    assert pre.probe_git_remote(stream).status == "fail"  # main != release/main
+    assert pre.probe_git_remote(replace(stream, git_branch="release/main")).status == "ok"
+    error = pre.probe_git_remote(replace(stream, git_repo_url=str(origin / "private")))
+    assert error.status == "fail" and "private" not in error.detail
+
+
+def test_preflight_obs_requires_all_target_coordinates(
+    monkeypatch: pytest.MonkeyPatch, fixture_catalog: ResolvedCatalog
+) -> None:
+    stream = fixture_catalog.streams["creek"]
+    targets = [
+        f'<repository name="{t.repository}"><arch>{t.architecture}</arch></repository>'
+        for t in stream.targets.values()
+    ]
+
+    def payload(_client: object, _path: str) -> bytes:
+        return f'<project name="{stream.obs_project}">{"".join(targets)}</project>'.encode()
+
+    monkeypatch.setattr(pre.UrllibObsClient, "get_bytes", payload)
+    assert pre.probe_obs_api(stream).status == "ok"
+    targets.pop()
+    assert pre.probe_obs_api(stream).status == "fail"
+
+
+def test_preflight_counts_http_status_not_object_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        _, name, version, _ = request.url.path.rsplit("/", 3)
+        if name == "requests" and request.headers.get("if-none-match"):
+            return httpx2.Response(304)
+        headers = {} if name == "pytest" else {"ETag": '"v1"'}
+        raw = json.dumps({"info": {"name": name, "version": version, "requires_dist": []}})
+        return httpx2.Response(200, headers=headers, stream=httpx2.ByteStream(raw.encode()))
+
+    def mock_client() -> httpx2.Client:
+        return httpx2.Client(transport=httpx2.MockTransport(respond))
+
+    monkeypatch.setattr(pre, "open_pypi_client", mock_client)
+    outcome = pre.probe_pypi_pool()
+    assert outcome.status == "ok" and "etags=2 http_200=4 revalidated_304=1" in outcome.detail
+
+
+def test_failed_local_check_does_not_contact_network(
+    tmp_path: Path,
+    fixture_catalog_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    overlay = tmp_path / "runtime.toml"
+    overlay.write_text(
+        f'[runtime]\ndb_path="{tmp_path}/db"\ndata_dir="{tmp_path}"\n', encoding="utf-8"
+    )
+    (tmp_path / "db-wal").touch()
+
+    def fail_network(stream: object) -> None:
+        pytest.fail("unexpected network")
+
+    def sandbox(stream: object) -> pre.ProbeOutcome:
+        return pre.ProbeOutcome("rpm_sandbox", "ok", 1, "")
+
+    monkeypatch.setattr(pre, "probe_git_remote", fail_network)
+    monkeypatch.setattr(pre, "probe_rpm_sandbox", sandbox)
+    assert (
+        pre.main(
+            [
+                "--catalog-dir",
+                str(fixture_catalog_dir),
+                "--overlay",
+                str(overlay),
+                "--expect-empty-db",
+                "--json",
+            ]
+        )
+        == 1
+    )
+    assert json.loads(capsys.readouterr().out)["scope"] == "local"
+    assert not (tmp_path / "db").exists()
+
+
+def test_status_retried_with_pages_and_no_duplicate_or_incomplete_inventory(
+    fixture_catalog: ResolvedCatalog,
+) -> None:
+    stream = fixture_catalog.streams["creek"]
+    targets = [
+        dict(target_id=k, repository=v.repository, architecture=v.architecture)
+        for k, v in stream.targets.items()
+    ]
+    item: rec.Row = dict(
+        name="a",
+        stream_id="creek",
+        is_stale=False,
+        has_check_error=False,
+        packaged_version="1",
+        spec_commit="abc",
+        target_builds={},
+        upstream_version="2",
+        version_state="outdated",
+    )
+    page: rec.Row = dict(
+        revision=10,
+        stream_id="creek",
+        total=2,
+        pages=2,
+        per_page=1,
+        page=1,
+        sort="name",
+        targets=targets,
+        items=[item],
+    )
+    status: rec.Row = dict(stream_id="creek", total=2, domains=[], now=1, revision=10)
+    coords = {k: (v.repository, v.architecture) for k, v in stream.targets.items()}
+    old = rec.Snapshot({"total": 1}, coords, {"a": {"monitors": {}}})
+    second = dict(page, page=2, items=[dict(item, name="b")])
+    calls: list[str] = []
+    answers = iter([status, page, dict(second, revision=11), dict(status, now=2), page, second])
+
+    def fetch(url: str) -> rec.Row:
+        calls.append(url)
+        return next(answers)
+
+    report = rec.compare_live(old, "http://localhost", stream, fetch)
+    assert report["ng_sampled_at"] == 2 and report["only_in_ng"] == ["b"]
+    assert len(calls) == 6 and calls[0] == calls[3]
+    for invalid in (
+        dict(second, items=[item]),
+        dict(second, items=[]),
+        dict(second, page=1),
+        dict(second, targets=[]),
+        dict(second, revision=11),
+    ):
+        answers = iter([status, page, invalid])
+        with pytest.raises(ValueError):
+            rec.load_ng_snapshot("http://localhost", stream, fetch)
+    answers = iter([dict(status, revision=9), page] * 3)
+    with pytest.raises(rec.SnapshotDriftError):
+        rec.compare_live(old, "http://localhost", stream, fetch)
+
+
+def test_reject_wrong_legacy_branch_and_duplicate_packages(
+    fixture_catalog: ResolvedCatalog,
+) -> None:
+    stream = fixture_catalog.streams["creek"]
+    source = dict(url=stream.git_repo_url, branch=stream.git_branch, revision="h")
+    export: rec.Row = dict(
+        schema=2,
+        collection=dict(packages=1, generation=1, source_repository=source, last_attempt=None),
+        targets=[dict(id="a", repository="repo", architecture="riscv64")],
+        packages=[{"name": "x"}],
+    )
+
+    def fetch(url: str) -> rec.Row:
+        assert url.endswith("/api/v2/export")
+        return export
+
+    assert rec.load_legacy_export("http://localhost", fetch, stream).packages.keys() == {"x"}
+    with pytest.raises(ValueError, match="branch"):
+        rec.load_legacy_export("http://localhost", fetch, replace(stream, git_branch="other"))
+    export["packages"] *= 2
+    with pytest.raises(ValueError, match="duplicate"):
+        rec.load_legacy_export("http://localhost", fetch, stream)
+
+
+@pytest.fixture
+def evidence() -> tuple[rec.Snapshot, rec.Snapshot, rec.Row]:
+    def monitor(**data: Any) -> rec.Row:
+        return dict(check=dict(status="ok", stale=False), data=data)
+
+    coord = {"rva23": ("riscv64", "riscv64"), "rva20": ("rva20", "riscv64")}
+    build = [
+        dict(
+            target=k,
+            repository=r,
+            architecture=a,
+            raw_status="failed",
+            stale=k == "rva20",
+            matches_source=True,
+        )
+        for k, (r, a) in coord.items()
+    ]
+    requirement = monitor(
+        current_version="1",
+        target_version="2",
+        findings=[],
+        requirements=[
+            dict(
+                kind="runtime",
+                relationship="requires",
+                satisfaction="satisfied",
+                target_satisfaction="unsatisfied",
+            )
+        ],
+    )
+    version = monitor(
+        relation="outdated",
+        latest="2",
+        source_release=dict(ecosystem="PyPI", name="demo", version="1"),
+    )
+    monitors = dict(
+        source=monitor(version="1", head="a"),
+        build=monitor(targets=build),
+        version=version,
+        requires=requirement,
+    )
+    legacy = rec.Snapshot({"total": 1}, coord, {"demo": {"monitors": monitors}})
+    item: rec.Row = dict(
+        name="demo",
+        packaged_version="1",
+        spec_commit="a",
+        is_stale=False,
+        has_check_error=False,
+        target_builds=dict.fromkeys(coord, "succeeded"),
+        upstream_version="2",
+        version_state="outdated",
+        upstream_requirements_state="blocked",
+        requires_state="ok",
+    )
+    ng = rec.Snapshot(
+        dict(total=1, stream_id="creek", revision=3, now=0, domains=[]), coord, {"demo": item}
+    )
+    detail: rec.Row = dict(
+        item=item,
+        stream_id="creek",
+        revision=3,
+        upstream_requirements_historical=False,
+        observations=[dict(domain="upstream_requirements", check_state="ok", is_stale=False)],
+        upstream_requirements=dict(
+            ecosystem="PyPI",
+            upstream_name="demo",
+            spec_commit="a",
+            current=dict(version="1", status="ok"),
+            upgrade=dict(version="2", status="ok"),
+            fact_state="blocked",
+        ),
+    )
+
+    return legacy, ng, detail
+
+
+type Evidence = tuple[rec.Snapshot, rec.Snapshot, rec.Row]
+
+
+def _dimensions(evidence: Evidence) -> rec.Row:
+    legacy, ng, detail = evidence
+    return rec.reconcile_snapshots(legacy, ng, lambda _: detail)["dimensions"]
+
+
+def test_obs_discrepancy_does_not_assign_blame_or_drop_other_targets(evidence: Evidence) -> None:
+    legacy, ng, detail = evidence
+    dims = _dimensions(evidence)
+    assert dims["obs_target"]["different"] == 1 and dims["obs_target"]["not_comparable"] == 1
+    assert dims["obs_target"]["differences"][0]["target"] == "rva23"
+    ng.packages["demo"]["has_check_error"] = True
+    legacy.packages["demo"]["monitors"]["build"]["data"]["targets"][1]["stale"] = False
+    detail["observations"].append(dict(domain="obs_build", check_state="degraded", is_stale=False))
+    detail["obs_build"] = {
+        "targets": {"rva23": {"status_error": "missing"}, "rva20": {"status_error": None}}
+    }
+    assert _dimensions(evidence)["obs_target"]["differences"][0]["target"] == "rva20"
+
+
+def test_compare_current_declarations_not_local_requires_or_list_placeholders(
+    evidence: Evidence,
+) -> None:
+    legacy, _, detail = evidence
+    assert _dimensions(evidence)["upgrade_requirements"]["agreement_pct"] == 100
+    detail["upstream_requirements_historical"] = True
+    assert _dimensions(evidence)["upgrade_requirements"]["agreement_pct"] is None
+    detail["upstream_requirements_historical"] = False
+    data = legacy.packages["demo"]["monitors"]["requires"]["data"]
+    data.pop("findings")
+    data["requirements"] = []
+    assert _dimensions(evidence)["upgrade_requirements"]["compared"] == 0
+
+
+def test_candidate_change_or_failed_check_is_not_an_agreement(evidence: Evidence) -> None:
+    legacy, ng, detail = evidence
+    detail["revision"] = 4
+    with pytest.raises(rec.SnapshotDriftError):
+        _dimensions(evidence)
+    detail["revision"] = 3
+    ng.packages["demo"]["upstream_version"] = "3"
+    dims = _dimensions(evidence)
+    assert dims["upstream_release"]["different"] == 1 and dims["upstream_version"]["compared"] == 0
+    assert dims["upgrade_requirements"]["compared"] == 0
+    ng.packages["demo"]["upstream_version"] = "2"
+    legacy.packages["demo"]["monitors"]["version"]["check"]["status"] = "error"
+    assert _dimensions(evidence)["upstream_version"]["compared"] == 0
+
+
+def test_mixed_legacy_generations_never_form_a_snapshot(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog
+) -> None:
+    path = tmp_path / "snapshot.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        for n in (1, 2):
+            page = dict(
+                page=n,
+                pages=2,
+                total=2,
+                per_page=1,
+                targets=[],
+                pagination_version="stable",
+                collection={"generation": n},
+                items=[{"name": str(n)}],
+            )
+            z.writestr(f"{n:03d}.json", json.dumps(page))
+    with pytest.raises(rec.SnapshotDriftError, match="generation"):
+        rec.load_legacy_export(path, lambda url: pytest.fail(url), fixture_catalog.streams["creek"])
