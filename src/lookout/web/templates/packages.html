@@ -7,31 +7,46 @@ SPDX-License-Identifier: MulanPSL-2.0
 #}
 {% extends "base.html" %}
 {% block title %}{{ view.stream_display_name }} Packages - openRuyi Lookout{% endblock %}
+{% block header_nav %}
+  <nav class="streams" aria-label="Streams">
+    {% for tab, href in stream_links %}
+      <a href="{{ href }}" {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+    {% endfor %}
+  </nav>
+{% endblock %}
+{% block heading %}
+  <div class="heading">
+    <h1>Packages</h1>
+    <span class="sr">{{ view.stream_display_name }}</span>
+  </div>
+{% endblock %}
 {% block content %}
-  <h1>{{ view.stream_display_name }} Packages</h1>
-  <form id="package-filter-form"
-        class="search-bar"
-        action="/"
-        method="get"
-        hx-get="/"
-        hx-target="#package-results"
-        hx-push-url="true">
-    <input type="hidden" name="stream" value="{{ view.stream_id }}">
-    <input type="hidden" name="per_page" value="{{ view.per_page }}">
-    <label for="package-search">Search</label>
-    <input id="package-search"
-           type="search"
-           name="q"
-           value="{{ view.q }}"
-           maxlength="100"
-           placeholder="Filter by package, subpackage, upstream, or CVE">
-    <label for="package-sort">Sort</label>
-    <select id="package-sort" name="sort">
-      <option value="name" {% if view.sort == "name" %}selected{% endif %}>Name</option>
-      <option value="impact" {% if view.sort == "impact" %}selected{% endif %}>Reverse dependency impact</option>
-    </select>
-    <button type="submit">Apply</button>
-    <a href="{{ reset_href }}">Reset</a>
-  </form>
-  <div id="package-results" hx-target="#package-results" hx-push-url="true">{% include "_package_results.html" %}</div>
+  <section class="panel workspace" aria-label="Package explorer">
+    <form id="package-filter-form" class="toolbar" action="/" method="get"
+          hx-get="/" hx-target="#package-results" hx-push-url="true">
+      <input type="hidden" name="stream" value="{{ view.stream_id }}">
+      <input type="hidden" name="per_page" value="{{ view.per_page }}">
+      <label class="search">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
+        </svg>
+        <span class="sr">Search packages</span>
+        <input id="package-search" type="search" name="q" value="{{ view.q }}"
+               maxlength="100" placeholder="{{ 'Package name' if summary_only else 'Package, subpackage, upstream or CVE' }}"
+               title="One or two characters match package prefixes.">
+      </label>
+      {% if not summary_only %}
+      <label class="sort">
+        Sort by
+        <select id="package-sort" name="sort">
+          <option value="name" {% if view.sort == "name" %}selected{% endif %}>Name</option>
+          <option value="impact" {% if view.sort == "impact" %}selected{% endif %}>Most dependents</option>
+        </select>
+      </label>
+      {% endif %}
+      <button type="submit">Search</button>
+      <a class="reset" href="{{ reset_href }}">Reset</a>
+    </form>
+    <div id="package-results" hx-target="#package-results" hx-push-url="true">{% include "_package_results.html" %}</div>
+  </section>
 {% endblock %}

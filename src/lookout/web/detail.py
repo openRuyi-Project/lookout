@@ -28,6 +28,12 @@ from lookout.domains.requires.models import (
     decode_requires_fact,
 )
 from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact
+from lookout.domains.upstream_requirements.models import (
+    UPSTREAM_REQUIREMENTS_DOMAIN_ID,
+    RequirementAssessment,
+    UpstreamRequirementsFact,
+    decode_upstream_requirements_fact,
+)
 from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
     UpstreamVersionFact,
@@ -37,10 +43,10 @@ from lookout.kernel import StorageError, read_meta_state, read_tx
 from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
-from lookout.web.listing import PackageListItem, StreamTab, public_item, stream_tabs
+from lookout.web.listing import PackageListItem, StreamTab, public_item
 from lookout.web.proposal import RuleProposalView, build_rule_proposal
 
-_DOMAIN_LABELS: dict[str, str] = {
+DOMAIN_LABELS: dict[str, str] = {
     "rpm_spec": "RPM SPEC",
     "obs_build": "OBS Build",
     "upstream_version": "Upstream Version",
@@ -49,6 +55,7 @@ _DOMAIN_LABELS: dict[str, str] = {
     "license": "License",
     "yanked": "Yanked",
     "requires": "Dependencies",
+    "upstream_requirements": "Upstream Requirements",
 }
 
 
@@ -116,13 +123,44 @@ class ObsDossierView:
 
 
 @dataclass(frozen=True, slots=True)
+class StreamPeer(StreamTab):
+    """Last recorded source version. A present package may lack a cross-target consensus."""
+
+    present: bool
+    packaged_version: str | None = None
+    packaged_release: str | None = None
+    spec_commit: str | None = None
+
+
+def _stream_peers(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, name: str
+) -> tuple[StreamPeer, ...]:
+    # The database retains disabled streams. Only the current catalog defines the comparison.
+    slots = ",".join("?" for _ in catalog.streams)
+    rows = {
+        row["stream_id"]: row
+        for row in conn.execute(
+            "SELECT stream_id, packaged_version, packaged_release, spec_commit "
+            f"FROM packages WHERE name = ? AND stream_id IN ({slots})",
+            (name, *catalog.streams),
+        )
+    }
+    return tuple(
+        StreamPeer(display_name=stream.display_name, present=True, **rows[sid])
+        if sid in rows
+        else StreamPeer(sid, stream.display_name, present=False)
+        for sid, stream in catalog.streams.items()
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PackageDetailView:
     """Single-package evidence dossier evaluated in one consistent WAL snapshot."""
 
     revision: int
     stream_id: str
     stream_display_name: str
-    streams: tuple[StreamTab, ...]
+    streams: tuple[StreamPeer, ...]
     targets: tuple[BuildTarget, ...]
     item: PackageListItem
     observations: tuple[ObservationStatusView, ...]
@@ -132,6 +170,8 @@ class PackageDetailView:
     requires: RequiresFact | None
     requires_disabled: bool
     requires_pending: bool
+    upstream_requirements: UpstreamRequirementsFact | None
+    upstream_requirements_historical: bool
     rule_proposal: RuleProposalView
 
     @property
@@ -141,6 +181,17 @@ class PackageDetailView:
     @property
     def requires_check(self) -> ObservationStatusView | None:
         return next((s for s in self.observations if s.domain == REQUIRES_DOMAIN_ID), None)
+
+
+def release_comparison(
+    fact: UpstreamRequirementsFact,
+) -> list[tuple[RequirementAssessment | None, RequirementAssessment | None]]:
+    """Only pair like conditions. A changed marker must not inherit another row's verdict."""
+    current, candidate = (
+        {(r.dependency, r.extras, r.marker, r.target_ids): r for r in scope.assessments}
+        for scope in (fact.current, fact.upgrade)
+    )
+    return [(current.get(key), candidate.get(key)) for key in candidate | current]
 
 
 def _to_obs_flavor_view(flavor: ObsFlavorBuild) -> ObsFlavorView:
@@ -192,7 +243,7 @@ def _status(row: sqlite3.Row, ts: int) -> ObservationStatusView:
     deadline = row["stale_at"]
     return ObservationStatusView(
         domain=domain,
-        label=_DOMAIN_LABELS.get(domain, domain),
+        label=DOMAIN_LABELS.get(domain, domain),
         fact_state=row["fact_state"],
         check_state=row["check_state"],
         observed_at=row["observed_at"],
@@ -220,7 +271,12 @@ def _obs_evidence(
 
 def _decode_detail_facts(
     name: str, facts: dict[str, str]
-) -> tuple[SpecFact | None, UpstreamVersionFact | None, RequiresFact | None]:
+) -> tuple[
+    SpecFact | None,
+    UpstreamVersionFact | None,
+    RequiresFact | None,
+    UpstreamRequirementsFact | None,
+]:
     try:
         spec = decode_spec_fact(facts["rpm_spec"]) if "rpm_spec" in facts else None
     except ValueError as exc:
@@ -241,13 +297,46 @@ def _decode_detail_facts(
         )
     except ValueError as exc:
         raise StorageError(f"invalid requires evidence for {name!r}") from exc
-    return spec, version, requires
+    try:
+        upstream_reqs = (
+            decode_upstream_requirements_fact(
+                facts[UPSTREAM_REQUIREMENTS_DOMAIN_ID], expected_name=name
+            )
+            if UPSTREAM_REQUIREMENTS_DOMAIN_ID in facts
+            else None
+        )
+    except ValueError as exc:
+        raise StorageError(f"invalid upstream_requirements evidence for {name!r}") from exc
+    return spec, version, requires, upstream_reqs
 
 
 def _requires_due(check: sqlite3.Row | None, ts: int) -> bool:
     if check is None or check["check_state"] == "not_applicable":
         return False
     return check["check_state"] == "untracked" or check["next_due_at"] <= ts
+
+
+def _previous_assessment(
+    fact: UpstreamRequirementsFact | None,
+    item: PackageListItem,
+    catalog: ResolvedCatalog,
+    statuses: tuple[ObservationStatusView, ...],
+    pending: bool,
+    disabled: bool,
+) -> bool:
+    if fact is None:
+        return False
+    return (
+        disabled
+        or fact.spec_commit != item.spec_commit
+        or fact.fact_state != item.upstream_requirements_state
+        or fact.mapping_fingerprint != catalog.dependencies.fingerprint
+        or (
+            fact.upgrade.version is not None
+            and (pending or fact.upgrade.version != item.upstream_version)
+        )
+        or any(s.is_stale for s in statuses if s.domain == UPSTREAM_REQUIREMENTS_DOMAIN_ID)
+    )
 
 
 def detail_snapshot(
@@ -293,7 +382,7 @@ def detail_snapshot(
             meta.revision,
             catalog,
             stream.stream_id,
-            representation,
+            f"{representation}:stream-versions",
             theme,
             name,
             row.is_stale,
@@ -307,17 +396,19 @@ def detail_snapshot(
         )
         if if_none_match_satisfied(if_none_match, etag):
             return etag, None
+        streams = _stream_peers(conn, catalog, name)
         bound = bound_build_targets(conn, stream)
         # A matching validator must not fetch a potentially long SPEC changelog.
         facts: dict[str, str] = dict(
             conn.execute(
                 "SELECT domain, fact_json FROM observation_facts "
-                "WHERE pkg_id = ? AND domain IN ('rpm_spec', 'upstream_version', 'requires')",
+                "WHERE pkg_id = ? AND domain IN "
+                "('rpm_spec', 'upstream_version', 'requires', 'upstream_requirements')",
                 (row.pkg_id,),
             )
         )
 
-    spec, version, requires = _decode_detail_facts(name, facts)
+    spec, version, requires, upstream_reqs = _decode_detail_facts(name, facts)
     item = public_item(row, stream, bound)
     different_inputs = requires is not None and (
         requires.fact_state != item.requires_state
@@ -340,7 +431,7 @@ def detail_snapshot(
         revision=meta.revision,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
-        streams=stream_tabs(catalog),
+        streams=streams,
         targets=tuple(stream.targets.values()),
         item=item,
         observations=statuses,
@@ -351,5 +442,10 @@ def detail_snapshot(
         requires=requires,
         requires_disabled=disabled,
         requires_pending=not disabled and (requires_due or different_inputs),
+        upstream_requirements=upstream_reqs,
+        upstream_requirements_historical=_previous_assessment(
+            upstream_reqs, item, catalog, statuses, proposal.pending_collection,
+            UPSTREAM_REQUIREMENTS_DOMAIN_ID in policy.disabled_monitors,
+        ),
         rule_proposal=proposal,
     )

@@ -26,6 +26,7 @@ from lookout.config.runtime import DEFAULT_RULE_REPO_URL, parse_rule_repo_url
 from lookout.kernel import QueryError, StorageError, open_reader, read_meta_state
 from lookout.web.packages import create_jinja_env, resolve_theme
 from lookout.web.packages import router as packages_router
+from lookout.web.status import router as status_router
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 
@@ -186,15 +187,9 @@ def create_app(
     app.state.lookout = _WebRuntimeState(db_path, current_snapshot, create_jinja_env(), clock)
     _register_exception_handlers(app)
     _register_probe_routes(app)
-    app.include_router(
-        packages_router,
-        responses={
-            304: {"description": "Not Modified"},
-            404: _PROBLEM,
-            422: _PROBLEM,
-            503: _PROBLEM,
-        },
-    )
+    errors: dict[int | str, dict[str, object]] = {404: _PROBLEM, 422: _PROBLEM, 503: _PROBLEM}
+    app.include_router(packages_router, responses={304: {"description": "Not Modified"}, **errors})
+    app.include_router(status_router, responses=errors)
 
     # FastAPI attaches additional response models to the success media type.
     for path in app.openapi()["paths"].values():

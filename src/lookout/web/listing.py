@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from pydantic import BaseModel, ValidationError
 
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
+from lookout.domains.obs_build.models import ObsStatusMeta, describe_obs_status
 from lookout.kernel import (
     MAX_QUERY_NODES,
     MAX_TARGET_FACETS,
@@ -57,6 +58,7 @@ class PackageListItem:
     license_state: str
     yanked_state: str
     requires_state: str
+    upstream_requirements_state: str
     reverse_dep_count: int
     has_active_observation: bool
     has_check_error: bool
@@ -141,6 +143,7 @@ def public_item(row: ProjectedPackageRow, stream: StreamConfig, bound: set[str])
         license_state=row.license_state,
         yanked_state=row.yanked_state,
         requires_state=row.requires_state,
+        upstream_requirements_state=row.upstream_requirements_state,
         reverse_dep_count=row.reverse_dep_count,
         has_active_observation=row.has_active_observation,
         has_check_error=row.has_check_error,
@@ -214,18 +217,43 @@ def listing_snapshot(
     )
 
 
-def listing_controls(view: PackageListView) -> dict[str, object]:
+def build_groups(targets: dict[str, str]) -> list[tuple[ObsStatusMeta, list[str]]]:
+    """Group equal outcomes, keeping catalog order within each group and worst first."""
+    groups: dict[str, list[str]] = {}
+    for target, code in targets.items():
+        groups.setdefault(code, []).append(target)
+    rows = [(describe_obs_status(code), names) for code, names in groups.items()]
+    return sorted(rows, key=lambda row: row[0].rank)
+
+
+_BUILD_ERRORS = ("broken", "failed", "unresolvable")
+_QUEUES = (
+    ("Build errors", "build", _BUILD_ERRORS),
+    ("Blocked", "build", ("blocked",)),
+    ("Upstream changes", "version", ("changed", "outdated")),
+    ("Unmet RPM deps", "requires", ("unmet",)),
+    ("New upgrade gaps", "upstream_requirements", ("blocked",)),
+)
+
+
+def listing_controls(view: PackageListView, *, summary_only: bool = False) -> dict[str, object]:
+    priority: SortOrder = "name" if summary_only else "impact"
+
     def href(
         selections: tuple[str, ...] = view.select_params,
         *,
         page: int = 1,
         stream: str = view.stream_id,
+        sort: SortOrder = view.sort,
     ) -> str:
+        if stream != view.stream_id:
+            # Target bindings are verified for the current stream only.
+            selections = tuple(p for p in selections if not p.startswith("build:"))
         return "/?" + urlencode(
             {
                 "stream": stream,
                 "q": view.q,
-                "sort": view.sort,
+                "sort": sort,
                 "page": page,
                 "per_page": view.per_page,
                 "select": selections,
@@ -251,7 +279,41 @@ def listing_controls(view: PackageListView) -> dict[str, object]:
             options.append(FacetOptionView(value, count, token in removal, link))
         return options
 
+    clear = href(())
+
+    def issue_views() -> list[tuple[str, str, bool, int | None]]:
+        presets: list[tuple[str, str, bool, int | None]] = [
+            ("All", clear, not params, view.total if not params else None)
+        ]
+        for title, facet, values in _QUEUES:
+            if summary_only and facet not in {"build", "version"}:
+                continue
+            tokens = tuple(f"{facet}={value}" for value in values)
+            # One aggregate state per package. Target counts would double-count mixed failures.
+            buckets = view.facet_counts.get(facet, {})
+            count = None if params else sum(buckets.get(value, 0) for value in values)
+            if count != 0:
+                presets.append((title, href(tokens, sort=priority), params == tokens, count))
+        return presets
+
+    def target_failures() -> dict[str, tuple[int, str]]:
+        if params:  # Facets ignore their own predicates, so counts cannot label a reset link.
+            return {}
+        links: dict[str, tuple[int, str]] = {}
+        for target in view.targets:
+            key = f"build:{target.target_id}"
+            buckets = view.facet_counts.get(key, {})
+            count = sum(buckets.get(value, 0) for value in _BUILD_ERRORS)
+            if count:
+                tokens = tuple(f"{key}={value}" for value in _BUILD_ERRORS)
+                links[target.target_id] = count, href(tokens, sort=priority)
+        return links
+
     return {
+        "target_failures": target_failures(),
+        "presets": issue_views(),
+        "clear_href": clear,
+        "api_href": "/api/v1/packages" + href(page=view.page)[1:],
         "facet_groups": [
             (facet, facet_options(facet, buckets))
             for facet, buckets in sorted(view.facet_counts.items())
@@ -265,5 +327,5 @@ def listing_controls(view: PackageListView) -> dict[str, object]:
         "prev_href": href(page=view.page - 1) if view.page > 1 else None,
         "next_href": href(page=view.page + 1) if view.page < view.pages else None,
         "reset_href": "/?" + urlencode({"stream": view.stream_id}),
-        "stream_links": [(tab, href((), stream=tab.stream_id)) for tab in view.streams],
+        "stream_links": [(tab, href(stream=tab.stream_id)) for tab in view.streams],
     }

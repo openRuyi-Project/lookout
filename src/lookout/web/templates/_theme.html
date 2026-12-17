@@ -1,0 +1,219 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: light-dark(#f7f9fa,#0c1621);
+    --card: light-dark(#fff,#142230);
+    --soft: light-dark(#f6f8fa,#192c3b);
+    --ink: light-dark(#16283b,#e3ebf5);
+    --dim: light-dark(#526479,#aec1d5);
+    --line: light-dark(#dce4eb,#2e4355);
+    --edge: light-dark(#becbd6,#52687c);
+    --accent: light-dark(#00695e,#65dfc3);
+    --mint: light-dark(#e4f6f0,#123e38);
+    --red: light-dark(#a82d38,#ffabb1);
+    --rose: light-dark(#ffedf0,#502834);
+    --amber: light-dark(#884708,#ffce80);
+    --sand: light-dark(#fff2d6,#493319);
+    --blue: light-dark(#2857aa,#9cc0ff);
+    --ice: light-dark(#eaf2ff,#243a5c);
+    --focus: light-dark(#135fcd,#94c6ff);
+    --gutter: clamp(.75rem,2.2vw,2rem);
+  }
+  :root[data-theme=light] { color-scheme: light }
+  :root[data-theme=dark] { color-scheme: dark }
+  * { box-sizing: border-box }
+  html { scroll-padding-top: 1rem }
+  body {
+    margin: 0;
+    background: #f7f9fa;
+    background: var(--paper);
+    color: var(--ink);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: .2em }
+  nav a, .toolbar a, .matrix a, .identity, .filter-grid a, .chips a { text-decoration: none }
+  a:hover { text-decoration: underline }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; border-radius: 4px }
+  h1,h2,p { margin: 0 }
+  h1 { font-size: clamp(1.25rem,2vw,1.5rem); letter-spacing: -.026em; line-height: 1.18 }
+  h2 { font-size: 1.05rem; letter-spacing: -.02em }
+  small, .meta-text, .meta { color: var(--dim); font-size: .8rem }
+  code, pre { font: .93em/1.45 ui-monospace, SFMono-Regular, Consolas, monospace }
+  pre { white-space: pre-wrap; padding: 14px; background: var(--soft); border-radius: 8px }
+  .wrap { width: min(1520px,100% - 2 * var(--gutter)); margin-inline: auto }
+  .sr, .skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+  .skip-link:focus { position: fixed; inset: 1rem auto auto 1rem; z-index: 5; padding: 12px; background: var(--card) }
+  .mast { position: relative; background: #122438; color: white; --focus: #96ffe6 }
+  .landscape { position: absolute; right: 0; bottom: 0; width: min(310px,28%); height: 100%; pointer-events: none }
+  .mast .wrap { position: relative }
+  .topline,.identity,.primary,.heading,.context,.streams,.return,.toolbar,.search,.sort,.meta,.pager,.chips { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+  .topline { gap: 32px; min-height: 52px }
+  .mast a { color: inherit }
+  .identity { font-size: 18px; font-weight: 700; letter-spacing: -.025em; gap: 5px }
+  .identity svg { margin-right: 3px; width: 28px }
+  .identity span,.sample { font-weight: 460; color: #c3d4e4 }
+  .primary { gap: 22px; font-size: 14px; color: #cee0ee }
+  .primary a { padding-block: 15px 12px; border-bottom: 3px solid transparent }
+  .primary a[aria-current] { color: white; border-color: #71e6c5; font-weight: 600 }
+  .sample { font-size: 12px; padding-inline-start: 18px; border-left: 1px solid #496075 }
+  main.wrap { padding-bottom: 2rem }
+  .context { justify-content: space-between; padding-block: 16px }
+  .scope,.footnote { color: var(--dim); font-size: 13px }
+  .streams { gap: 2px 4px; font-size: 13px }
+  .streams a { padding: 5px 12px; border: 1px solid transparent; border-radius: 4px; font-weight: 560 }
+  .streams [aria-current] { background: var(--card); border-color: var(--edge); color: var(--ink) }
+  .return { gap: 18px; font-size: 13px }
+  .panel { background: var(--card); border: 1px solid var(--line); border-radius: 6px }
+  .toolbar { padding: 14px 16px 5px; gap: 10px }
+  button,input,select { font: inherit; color: var(--ink); background: var(--card); border: 1px solid var(--edge); border-radius: 4px; min-height: 38px; min-width: 0; padding: 7px 11px }
+  button, summary, select { cursor: pointer }
+  button { color: white; background: #087468; border-color: #087468; font-weight: 620; padding-inline: 22px }
+  button:hover { background: #045e55 }
+  .search { position: relative; flex: 1 1 19rem; color: var(--dim) }
+  .search svg { position: absolute; left: 13px; pointer-events: none }
+  .search input { width: 100%; padding-left: 42px }
+  input::placeholder { color: var(--dim); opacity: 1 }
+  .sort { color: var(--dim); font-size: 13px; gap: 8px }
+  select { font-weight: 550 }
+  .reset { color: var(--dim); padding: 7px }
+  .controls { position: relative; border-bottom: 1px solid var(--line) }
+  .presets { display: flex; flex-wrap: wrap; gap: 0 clamp(10px,1.6vw,26px); padding: 0 124px 0 16px }
+  .presets a, summary { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); font-size: 13px; font-weight: 580 }
+  .presets a { border-bottom: 3px solid transparent; padding: 10px 0; min-height: 44px }
+  .presets [aria-current] { color: var(--accent); border-color: currentColor }
+  .presets span { font-size: 12px; font-weight: 520; color: var(--dim) }
+  .filter-grid a[aria-current], .chips a:not(:last-child) { background: var(--mint); color: var(--accent) }
+  .filters summary { position: absolute; top: 6px; right: 16px; border: 1px solid var(--edge); border-radius: 4px; padding: 5px 10px }
+  summary::-webkit-details-marker { display:none }
+  .filters[open] summary,.filters summary:hover,.pager a:hover { background: var(--mint); color: var(--accent); border-color: currentColor }
+  .filter-grid { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit,minmax(min(180px,100%),1fr)); padding: 18px; background: var(--soft) }
+  .filter-grid h2 { font-size: 14px; margin: 0 7px 5px }
+  .filter-grid a { color: var(--ink); display: flex; justify-content: space-between; gap: 6px; padding: 5px 7px; border-radius: 5px; font-size: 13px }
+  .filter-grid a span { margin-left: auto; color: var(--dim) }
+  .filter-grid a[aria-current]::before { content: "✓" }
+  .chips { gap: 8px; padding: 9px 16px 0; font-size: 13px }
+  .chips a { padding: 3px 8px; border-radius: 6px }
+  .meta { gap: 16px; padding: 8px 16px }
+  .meta strong { color: var(--ink); font-weight: 620; margin-right: 14px }
+  .pager { margin-left: auto }
+  .pager a { border: 1px solid var(--line); padding: 4px 9px; border-radius: 4px }
+  table { border-collapse: separate; border-spacing: 0; width: 100%; text-align: left; font-size: 13px }
+  th,td { padding: 8px; border-top: 1px solid var(--line); font-weight: 450 }
+  thead th { font-size: 12px; background: var(--soft); color: var(--dim); font-weight: 610 }
+  tbody th { font-weight: 620 }
+  .matrix thead th { position: sticky; top: 0; z-index: 1; box-shadow: 0 1px var(--line) }
+  .matrix tr > :first-child { padding-left: 16px }
+  .matrix tr > :last-child { padding-right: 16px }
+  .matrix tbody tr:is(:hover,:focus-within) { background: var(--soft) }
+  .matrix { table-layout: fixed }
+  .matrix tr > :first-child { width: 26% }
+  .matrix tr > :last-child { width: 39% }
+  .matrix th.package > a:first-child { font-size: 14px; font-weight: 600 }
+  .matrix .package small,.matrix .package a + a { margin-inline-start: 5px }
+  .matrix code { font-size: 12.5px }
+  .hint { font-weight: 400; margin-inline-start: 8px }
+  .quiet,.systems { color: var(--dim); font-size: 12.5px }
+  .systems { color: var(--ink) }
+  .quality { font-weight: 500; color: var(--amber); font-size: 12px }
+  .targets { display: flex; flex-wrap: wrap; gap: 6px 14px }
+  .targets a { font-weight: 550 }
+  .build-group { display: inline-block; max-width: 100% }
+  .build-group + .build-group { margin-inline-start: 12px }
+  .matrix .build-group .working { font-weight: 500; color: var(--blue); padding: 0; background: transparent }
+  .meta.bottom { border-top: 1px solid var(--line) }
+  .state { color: var(--dim); display: block; font-size: 12.5px }
+  .badge,.state:is(.error,.warn,.working) { display: inline-block; font-weight: 600; font-size: 12px; padding: 1px 5px; border-radius: 3px; background: var(--soft) }
+  .badge-ok { color: var(--accent); background: var(--mint) }
+  .state.error,.badge-error { color: var(--red); background: var(--rose) }
+  .state.warn,.badge-warn { color: var(--amber); background: var(--sand) }
+  .state.working,.badge-working { color: var(--blue); background: var(--ice) }
+  .matrix td a.state:hover { text-decoration: underline }
+  .empty { padding: 45px 15px; text-align: center; border-top: 1px solid var(--line) }
+  .empty p { margin: 6px 0 16px; color: var(--dim) }
+  .dossier { display: grid; grid-template-columns: clamp(210px,20vw,265px) minmax(0,1fr); gap: 20px; align-items: start }
+  .anchors { position: sticky; top: 12px; display: grid; align-content: start; max-height: calc(100vh - 24px); overflow: auto; padding: 4px }
+  .anchors a { display: flex; gap: 6px; align-items: center; justify-content: space-between; flex-wrap: wrap; color: var(--ink); font-size: 13px; font-weight: 560; padding: 10px 8px; border-bottom: 1px solid var(--line) }
+  .anchors small { padding: 10px 8px }
+  .anchors a:hover,.anchors a:focus-visible { color: var(--accent); background: var(--mint) }
+  .record { min-width: 0 }
+  .evidence { padding: 17px 20px }
+  .evidence + .evidence { margin-top: 12px }
+  .evidence:has(h2:target) { border-color: var(--accent) }
+  .evidence:has(h2:target) h2 { color: var(--accent) }
+  .evidence p { margin: 10px 0; line-height: 1.7 }
+  .table-box { overflow: auto }
+  .evidence .table-box { margin-top: 14px; border: 1px solid var(--line); border-radius: 4px }
+  .evidence table { min-width: 640px }
+  .evidence thead th { border-top: 0 }
+  .comparison small { display: block; margin-top: 3px; font-weight: 440 }
+  .comparison .state { display: block; width: fit-content; margin-top: 3px }
+  .comparison th:first-child { position: sticky; left: 0; width: 24%; background: var(--soft) }
+  .peers table { min-width: 0; margin-top: 10px }
+  .peers tr:has([aria-current]) { background: var(--mint) }
+  .health .meta { padding: 15px 16px }
+  .health .api { margin-left: auto }
+  .health table { min-width: 960px; text-align: right }
+  .health th:first-child { position: sticky; left: 0; width: 16%; text-align: left; padding-left: 16px; background: var(--soft) }
+  .health tr > :last-child { padding-right: 16px }
+  .health td { padding-block: 12px }
+  .health tbody tr:hover { background: var(--soft) }
+  .health time { white-space: nowrap }
+  .notes { border-top: 1px solid var(--line); padding: 14px 16px; line-height: 1.8; font-size: 13px; color: var(--dim) }
+  .footnote { margin-top: 12px }
+  .comparison tr:has(.state.error) { background: color-mix(in srgb,var(--rose) 40%,transparent) }
+  .evidence time { white-space: nowrap }
+  .evidence td,.evidence th { padding: 10px 12px }
+  @media (max-width: 1020px) {
+    .dossier { grid-template-columns: minmax(0,1fr); gap: 10px }
+    .anchors { position: static; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 15px; max-height: none }
+    .anchors small { display: none }
+    .build-group { display: block }
+    .build-group + .build-group { margin: 2px 0 0 }
+  }
+  @media (max-width: 720px) {
+    .matrix,.matrix tbody { display: block }
+    .matrix thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+    .matrix tbody tr { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px 12px; padding: 12px 14px; border-top: 1px solid var(--line) }
+    .matrix tbody tr > :is(td,th) { display: block; border: 0; padding: 0; width: auto; min-width: 0 }
+    .matrix .package,.matrix td:last-child { grid-column: 1/-1 }
+    .matrix td::before { display: block; content: attr(data-key); font-size: 11px; color: var(--dim) }
+    .matrix .build-group { display: inline-block; margin-right: 8px }
+    .targets { order: 1; flex-basis: 100% }
+    .landscape { display: none }
+    .topline { gap: 0 18px; padding-top: 8px }
+    .identity { font-size: 17px }
+    .primary { order: 1; flex-basis: 100% }
+    .primary a { padding-block: 9px 7px }
+    .sample { margin-left: auto; border: none; padding-left: 0 }
+    .context,.heading { gap: 6px 12px }
+    .context { padding-block: 11px }
+    .scope { flex-basis: 100% }
+    .streams a { font-size: 12px; padding: 5px 8px }
+    .toolbar { padding: 14px; gap: 10px }
+    .search { flex-basis: 100% }
+    .sort { flex: 1; min-width: 85px; font-size: 0; gap: 0 }
+    select { width: 100%; font-size: 14px }
+    .search input { font-size: 16px }
+    button { padding-inline: 16px }
+    .reset { padding: 0 }
+    .presets { padding: 0 14px; gap: 4px 16px }
+    .presets a { min-height: 36px; padding: 5px 0; font-size: 12px; gap: 4px }
+    .filters { padding: 8px 14px }
+    .filters summary { position: static; min-height: 36px }
+    .filter-grid { margin: 8px -14px -8px; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 12px; gap: 12px }
+    .meta { padding: 12px 14px; gap: 8px; font-size: 12px }
+    .evidence { padding: 12px }
+    .peers th,.peers td { padding: 7px 5px; font-size: 12px }
+    .anchors { gap: 0 8px }
+    .anchors a { font-size: 12px; padding: 6px 8px }
+  }
+</style>

@@ -5,151 +5,171 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 
 SPDX-License-Identifier: MulanPSL-2.0
 #}
-{# Facets replace the submitted filter values without replacing the focused search field. #}
+{% macro pager() %}
+  <nav class="pager" aria-label="Pagination">
+    {% if prev_href %}<a href="{{ prev_href }}" hx-get="{{ prev_href }}">Previous</a>{% endif %}
+    <span>Page {{ view.page }} of {{ view.pages }}</span>
+    {% if next_href %}<a href="{{ next_href }}" hx-get="{{ next_href }}">Next</a>{% endif %}
+  </nav>
+{% endmacro %}
 {% for sel in view.select_params %}
-  <input type="hidden"
-         form="package-filter-form"
-         name="select"
-         value="{{ sel }}">
+  <input type="hidden" form="package-filter-form" name="select" value="{{ sel }}">
 {% endfor %}
-<nav aria-label="Streams">
-  <ul class="stream-nav">
-    {% for tab, href in stream_links %}
-      <li>
-        <a href="{{ href }}"
-           {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
-      </li>
+<div class="controls">
+  <nav class="presets" aria-label="Package views" title="Switch views to replace filters, keeping your search.">
+    {% for title, href, active, count in presets %}
+      <a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>
+        {{ title }}
+        {% if count is not none %}<span>{{ count }}</span>{% endif %}
+      </a>
     {% endfor %}
-  </ul>
-</nav>
-<p class="meta-text" role="status">Snapshot revision {{ view.revision }} · matching packages: {{ view.total }}</p>
-<div class="layout-grid">
-  <aside class="panel" aria-label="Facet filters">
-    <h2>Filters</h2>
-    {% if facet_groups %}
+  </nav>
+  <details class="filters">
+    <summary>
+      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+        <path d="M2 5h4m4 0h8M2 15h8m4 0h4" /><circle cx="8" cy="5" r="2" /><circle cx="12" cy="15" r="2" />
+      </svg>
+      Filters{% if active_chips %} ({{ active_chips | length }}){% endif %}
+    </summary>
+    <div class="filter-grid">
       {% for facet, options in facet_groups %}
-        <div class="facet-group">
-          <h3>{{ facet }}</h3>
-          <ul class="facet-list">
-            {% for opt in options %}
-              <li>
-                {% if opt.toggle_href %}
-                  <a href="{{ opt.toggle_href }}"
-                     hx-get="{{ opt.toggle_href }}"
-                     aria-label="{{ 'Remove' if opt.selected else 'Add' }} {{ facet }}: {{ opt.value }} ({{ opt.count }})">
-                    <span aria-hidden="true">{{ "[x]" if opt.selected else "[ ]" }}</span>
-                    {{ opt.value }} ({{ opt.count }})
-                  </a>
-                {% else %}
-                  <span class="meta-text"
-                        title="Remove a filter before adding another">{{ opt.value }} ({{ opt.count }})</span>
-                {% endif %}
-              </li>
-            {% endfor %}
-          </ul>
-        </div>
-      {% endfor %}
-    {% else %}
-      <p class="meta-text">No facet buckets available.</p>
-    {% endif %}
-  </aside>
-  <section class="panel" aria-label="Package results">
-    {% if active_chips %}
-      <ul class="filter-chips" aria-label="Active filters">
-        {% for chip in active_chips %}
-          <li>
-            <a class="badge"
-               href="{{ chip.remove_href }}"
-               hx-get="{{ chip.remove_href }}">{{ chip.facet }}={{ chip.value }} (remove)</a>
-          </li>
-        {% endfor %}
-      </ul>
-    {% endif %}
-    {% if view.items %}
-      <table aria-label="Packages in {{ view.stream_display_name }}">
-        <thead>
-          <tr>
-            <th scope="col">Package</th>
-            <th scope="col">SPEC Version</th>
-            <th scope="col">Last upstream comparison</th>
-            <th scope="col">Source</th>
-            <th scope="col">Last dependency check</th>
-            <th scope="col">Last build</th>
-            {% for target in view.targets %}
-              <th scope="col">{{ target.label }}</th>
-            {% endfor %}
-            <th scope="col">Impact</th>
-            <th scope="col">Health</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for pkg in view.items %}
-            <tr>
-              <th scope="row">
-                <a href="{{ detail_href(pkg.name, view.stream_id) }}"><code>{{ pkg.name }}</code></a>
-                {% if pkg.buildsystem != "unknown" %}
-                  <span class="meta-text">({{ pkg.buildsystem }})</span>
-                {% endif %}
-                {% if pkg.has_bundled_vendor %}
-                  <span class="badge badge-warn">Bundled</span>
-                {% endif %}
-              </th>
-              <td>
-                {% if pkg.packaged_version %}
-                  <code>{{ pkg.packaged_version }}{% if pkg.packaged_release %}-{{ pkg.packaged_release }}{% endif %}</code>
-                {% else %}
-                  <span class="meta-text">Unresolved</span>
-                {% endif %}
-              </td>
-              {% set ver = pkg.version_state | version_status %}
-              <td>
-                <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
-                {% if pkg.upstream_version %}<code>{{ pkg.upstream_version }}</code>{% endif %}
-              </td>
-              <td><span class="badge">{{ pkg.source_state }}</span></td>
-              {% set req = pkg.requires_state | requires_status %}
-              <td><span class="badge badge-{{ req.kind }}">{{ req.text }}</span></td>
-              {% set build = pkg.build_state | obs_status %}
-              <td><span class="badge badge-{{ build.kind }}">{{ build.text }}</span></td>
-              {% for target in view.targets %}
-                {% set status = pkg.target_builds.get(target.target_id, "unknown") | obs_status %}
-                <td><span class="badge badge-{{ status.kind }}">{{ status.text }}</span></td>
-              {% endfor %}
-              <td>{{ pkg.reverse_dep_count }}</td>
-              <td>
-                {% if pkg.has_check_error %}
-                  <span class="badge badge-error">Check error</span>
-                {% endif %}
-                {% if pkg.is_stale %}
-                  <span class="badge badge-warn">Stale</span>
-                {% endif %}
-                {% if pkg.has_active_observation and not pkg.has_check_error and not pkg.is_stale %}
-                  <span class="badge badge-ok">OK</span>
-                {% elif not pkg.has_active_observation and not pkg.has_check_error %}
-                  <span class="badge">Untracked</span>
-                {% endif %}
-              </td>
-            </tr>
+        <section>
+          <h2>{{ facet | replace("build:", "Target: ") | replace("_", " ") | capitalize }}</h2>
+          {% for opt in options %}
+            {% if opt.toggle_href %}
+              <a href="{{ opt.toggle_href }}" hx-get="{{ opt.toggle_href }}"
+                 {% if opt.selected %}aria-current="true"{% endif %}
+                 aria-label="{{ 'Remove' if opt.selected else 'Add' }} {{ facet }}: {{ opt.value }} ({{ opt.count }})">
+                {{ opt.value }} <span>{{ opt.count }}</span>
+              </a>
+            {% else %}
+              <span class="meta-text" title="Remove a filter before adding another">{{ opt.value }} ({{ opt.count }})</span>
+            {% endif %}
           {% endfor %}
-        </tbody>
-      </table>
-    {% else %}
-      <p>No matching packages.</p>
-    {% endif %}
-    <nav aria-label="Pagination">
-      <ul class="pagination">
-        <li><span class="meta-text">Page {{ view.page }} of {{ view.pages }} ({{ view.total }} total)</span></li>
-        {% if prev_href %}
-          <li>
-            <a href="{{ prev_href }}" hx-get="{{ prev_href }}">Previous</a>
-          </li>
-        {% endif %}
-        {% if next_href %}
-          <li>
-            <a href="{{ next_href }}" hx-get="{{ next_href }}">Next</a>
-          </li>
-        {% endif %}
-      </ul>
+        </section>
+      {% else %}
+        <p>No facet buckets available.</p>
+      {% endfor %}
+    </div>
+  </details>
+</div>
+{% if active_chips %}
+  <div class="chips" role="group" aria-label="Active filters">
+    {% for chip in active_chips %}
+      <a href="{{ chip.remove_href }}" hx-get="{{ chip.remove_href }}"
+         aria-label="{{ chip.facet }}={{ chip.value }} (remove)">{{ chip.facet }}: {{ chip.value }} <span aria-hidden="true">×</span></a>
+    {% endfor %}
+    <a href="{{ clear_href }}">Clear filters</a>
+  </div>
+{% endif %}
+<div class="meta">
+  <span role="status" aria-label="matching packages: {{ view.total }}">
+    <strong>{{ view.total }} {{ "package" if view.total == 1 else "packages" }}</strong>
+
+  </span>
+  {% if target_failures %}
+    <nav class="targets" aria-label="Build errors by target">
+      <span>Build errors:</span>
+      {% for target, (count, href) in target_failures.items() %}
+        <a class="failures" href="{{ href }}">{{ target }} {{ count }}</a>
+      {% endfor %}
     </nav>
-  </section>
+  {% endif %}
+  {% if view.pages > 1 %}{{ pager() }}{% endif %}
+</div>
+{% if view.items %}
+  <table class="matrix" aria-label="Packages in {{ view.stream_display_name }}">
+    <thead>
+      <tr>
+        <th scope="col">Package</th>
+        <th scope="col" title="Declared version and release">SPEC version</th>
+        <th scope="col" title="Latest observed comparison, not an upgrade recommendation">Upstream</th>
+        <th scope="col" title="Last OBS results, grouped by target status">OBS builds <span class="hint">All targets unless named</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for pkg in view.items %}
+        {% set url = detail_href(pkg.name, detail_query) %}
+        <tr>
+          <th scope="row" class="package">
+            <a href="{{ url }}">{{ pkg.name }}</a>
+            {% if view.sort == "impact" and pkg.reverse_dep_count %}
+              <small>{{ pkg.reverse_dep_count }} dependents</small>
+            {% endif %}
+            {% if pkg.requires_state == "unmet" %}
+              <a class="state error" title="Last dependency check" href="{{ url }}#requires-heading">Unmet RPM deps</a>
+            {% endif %}
+            {% if pkg.upstream_requirements_state in ("blocked", "existing_gap", "clears_gap") %}
+              {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
+              <a class="state {{ impact.kind }}" href="{{ url }}#upstream-reqs-heading">{{ impact.text }}</a>
+            {% endif %}
+            {% if pkg.is_stale or pkg.has_check_error %}
+              <a class="quality" href="{{ url }}#checks-heading">
+                {% if pkg.is_stale %}Stale{% endif %}
+                {% if pkg.has_check_error %} Check error{% endif %}
+              </a>
+            {% endif %}
+          </th>
+          <td data-key="SPEC">
+            {%- if pkg.packaged_version -%}
+              <code>{{ pkg.packaged_version }}{% if pkg.packaged_release %}-{{ pkg.packaged_release }}{% endif %}</code>
+            {%- endif -%}
+            {% if pkg.source_state != "ok" or not pkg.packaged_version -%}
+              <a href="{{ url }}#spec-heading" class="quality">{{ pkg.source_state if pkg.packaged_version else "Unresolved" }}</a>
+            {%- endif -%}
+          </td>
+          <td data-key="Upstream">
+            {%- set ver = pkg.version_state | version_status -%}
+            {%- if pkg.version_state == "current" and pkg.upstream_version == pkg.packaged_version and pkg.packaged_version -%}
+              <span class="quiet">Current</span>
+            {%- elif pkg.upstream_version -%}
+              <a class="upstream" href="{{ url }}#version-heading" title="{{ ver.text }}">
+                {%- if pkg.version_state == "outdated" -%}
+                  <span aria-hidden="true">↑ </span><span class="sr">Outdated: </span>
+                {%- endif -%}
+                <code>{{ pkg.upstream_version }}</code>
+              </a>
+              {% if pkg.version_state != "outdated" %}<span class="quiet">{{ ver.text }}</span>{% endif %}
+            {%- else -%}
+              <span class="quiet">{{ ver.text }}</span>
+            {%- endif -%}
+          </td>
+          <td data-key="OBS builds">
+            {%- set groups = pkg.target_builds | build_groups -%}
+            {%- if groups -%}
+              {% for result, names in groups -%}
+                <span class="build-group">
+                  {%- if result.is_issue -%}
+                    <a class="state {{ result.kind }}" href="{{ url }}#obs-heading">{{ result.text }}</a>
+                  {%- else -%}
+                    <span class="quiet">{{ result.text }}</span>
+                  {%- endif -%}
+                  {% if groups | length > 1 %} <span class="systems">{{ names | join(", ") }}</span>{% endif %}
+                </span>
+              {%- endfor %}
+            {%- else -%}
+              <span class="quiet">No targets</span>
+            {%- endif -%}
+          </td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+{% else %}
+  <div class="empty">
+    {% if not view.total and not view.q and not view.select_params %}
+      <h2>No packages in this stream yet.</h2>
+      <p>There is no inventory to filter.</p>
+      <a href="/status?stream={{ view.stream_id }}">Check collection</a>
+    {% else %}
+    <h2>No matching packages.</h2>
+    <p>Try a shorter name or remove a filter. One or two characters match only the start of a package name.</p>
+    <a href="{{ reset_href }}">Clear filters and search</a>
+    {% endif %}
+  </div>
+{% endif %}
+<div class="meta bottom">
+  <span>Revision {{ view.revision }}</span>
+  <a class="api" href="{{ api_href }}">JSON <span aria-hidden="true">↗</span></a>
+  {% if view.pages > 1 %}{{ pager() }}{% endif %}
 </div>

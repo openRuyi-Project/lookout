@@ -1,0 +1,88 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+{% extends "base.html" %}
+{% set collection = true %}
+{% macro stamp(ts) -%}
+  {%- if ts is not none -%}
+    {% set value = ts | utc_clock %}
+    <time datetime="{{ value }}">{{ value[:16] | replace("T", " ") }}</time>
+  {%- else -%}
+    <span class="meta-text">None</span>
+  {%- endif -%}
+{%- endmacro %}
+{% block title %}Collection · {{ view.stream_display_name }} · openRuyi Lookout{% endblock %}
+{% block heading %}
+  <div class="heading">
+    <h1>Collection</h1>
+    <span class="sr">{{ view.stream_display_name }}</span>
+  </div>
+{% endblock %}
+{% block header_nav %}
+  <nav class="streams" aria-label="Streams">
+    {% for tab in view.streams %}
+      <a href="/status?stream={{ tab.stream_id }}"
+         {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+    {% endfor %}
+  </nav>
+{% endblock %}
+{% block content %}
+  <section class="panel health" aria-label="Collection status">
+    <div class="meta">
+      <span><strong>{{ view.total }} packages</strong> {{ view.active_packages }} with active checks</span>
+      <a href="/?stream={{ view.stream_id }}&amp;select=check%3Derror&amp;sort=impact">{{ view.error_packages }} with errors</a>
+      <a href="/?stream={{ view.stream_id }}&amp;select=check%3Dstale&amp;sort=impact">{{ view.stale_packages }} with stale evidence</a>
+      <a class="api" href="/api/v1/status?stream={{ view.stream_id }}">JSON <span aria-hidden="true">↗</span></a>
+    </div>
+    {% if view.domains %}
+      <div class="table-box" tabindex="0" role="region" aria-label="Checks by domain">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Check</th>
+              <th scope="col">Errors</th>
+              <th scope="col">Stale</th>
+              <th scope="col">Active</th>
+              <th scope="col">Unknown fact</th>
+              <th scope="col">Untracked</th>
+              <th scope="col">Not applicable</th>
+              <th scope="col">No record</th>
+              <th scope="col">Last attempt (UTC)</th>
+              <th scope="col">Latest OK (UTC)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for d in view.domains %}
+              <tr>
+                <th scope="row">{{ d.label }}</th>
+                <td>{% if d.errors %}<strong class="state error">{{ d.errors }}</strong>{% else %}0{% endif %}</td>
+                <td>{% if d.stale %}<strong class="state warn">{{ d.stale }}</strong>{% else %}0{% endif %}</td>
+                <td>{{ d.active }}</td>
+                <td>{{ d.unknown }}</td>
+                <td>{{ d.untracked }}</td>
+                <td>{{ d.not_applicable }}</td>
+                <td>{{ view.total - d.checks }}</td>
+                <td>{{ stamp(d.last_attempt_at) }}</td>
+                <td>{{ stamp(d.last_ok_at) }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <div class="notes">
+        <p>A successful check can report a failed build. Latest OK is the most recent verification among checks currently OK.</p>
+        <p>Counts overlap. A degraded check is both active and in error. Untracked includes disabled checks. Only recorded domains are shown.</p>
+      </div>
+    {% else %}
+      <div class="empty">
+        <h2>{{ "No checks recorded yet." if view.total else "No inventory in this stream yet." }}</h2>
+        <p>{{ "Packages exist, but no checks have been recorded." if view.total else "Inventory is required before package checks can run." }}</p>
+      </div>
+    {% endif %}
+  </section>
+  <p class="footnote">Revision {{ view.revision }} · As of {{ stamp(view.now) }} UTC</p>
+{% endblock %}

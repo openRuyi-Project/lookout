@@ -7,6 +7,7 @@
 
 """Package HTTP adapters. HTML and JSON share queries, not representation validators."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
 from urllib.parse import quote, urlencode
@@ -20,12 +21,13 @@ from lookout.config import ResolvedCatalog, StreamConfig
 from lookout.domains.obs_build.models import describe_obs_status
 from lookout.domains.requires.models import describe_requires_state
 from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
+from lookout.domains.upstream_requirements.models import describe_upstream_requirements_state
 from lookout.domains.upstream_version.models import describe_version_state
 from lookout.kernel import FilterQuery, QueryError, SortOrder
 from lookout.kernel.query import PackageQuery
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
-from lookout.web.detail import PackageDetailView, detail_snapshot
-from lookout.web.listing import PackageListView, listing_controls, listing_snapshot
+from lookout.web.detail import PackageDetailView, detail_snapshot, release_comparison
+from lookout.web.listing import PackageListView, build_groups, listing_controls, listing_snapshot
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _ALLOWED_THEMES = frozenset({"light", "dark"})
@@ -38,8 +40,12 @@ def _spec_versions_diverge(fact: SpecFact) -> bool:
     return len(versions) > 1
 
 
-def _detail_href(package_name: str, stream_id: str) -> str:
-    return f"/packages/{quote(package_name, safe='')}?{urlencode([('stream', stream_id)])}"
+def _detail_href(package_name: str, query: str) -> str:
+    return f"/packages/{quote(package_name, safe='')}{query}"
+
+
+def _utc_clock(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="minutes")
 
 
 def create_jinja_env() -> Environment:
@@ -52,11 +58,15 @@ def create_jinja_env() -> Environment:
         lstrip_blocks=True,
     )
     filters = cast(dict[str, Any], env.filters)
+    filters["release_comparison"] = release_comparison
+    filters["utc_clock"] = _utc_clock
+    filters["build_groups"] = build_groups
     filters["obs_status"] = describe_obs_status
     filters["requires_status"] = describe_requires_state
+    filters["upstream_requirements_status"] = describe_upstream_requirements_state
     filters["version_status"] = describe_version_state
     filters["spec_versions_diverge"] = _spec_versions_diverge
-    cast(dict[str, Any], env.globals)["detail_href"] = _detail_href
+    cast(dict[str, Any], env.globals).update(detail_href=_detail_href, summary_only=False)
     return env
 
 
@@ -74,7 +84,7 @@ def is_htmx_partial_request(request: Request) -> bool:
     )
 
 
-def _resolve_stream(catalog: ResolvedCatalog, stream_id: str | None) -> StreamConfig:
+def resolve_stream(catalog: ResolvedCatalog, stream_id: str | None) -> StreamConfig:
     if not catalog.streams:
         raise HTTPException(status_code=503, detail="no active streams configured in catalog")
     if stream_id is None:
@@ -99,13 +109,16 @@ class ListingParams(BaseModel):
     page: int = 1
     per_page: int = 100
 
+    def query(self) -> str:
+        return "?" + urlencode(self.model_dump(exclude_defaults=True), doseq=True)
+
 
 def _listing(
     request: Request, params: ListingParams, representation: str, theme: str = ""
 ) -> tuple[str, PackageListView | None]:
     state = request.app.state.lookout
     catalog, _ = state.current_snapshot()
-    stream = _resolve_stream(catalog, params.stream)
+    stream = resolve_stream(catalog, params.stream)
     query = PackageQuery(
         stream.stream_id,
         params.q,
@@ -133,7 +146,7 @@ def _detail(
         raise QueryError("invalid package name parameter")
     state = request.app.state.lookout
     catalog, rule_repo_url = state.current_snapshot()
-    selected = _resolve_stream(catalog, stream)
+    selected = resolve_stream(catalog, stream)
     with state.reader() as conn:
         return detail_snapshot(
             conn,
@@ -159,13 +172,20 @@ router = APIRouter()
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     partial = is_htmx_partial_request(request)
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "html-partial" if partial else "html-full", theme)
+    kind = "matrix-fragment-v4" if partial else "matrix-page-v4"
+    etag, view = _listing(request, params, kind, theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
+    context = ListingParams(
+        stream=view.stream_id, q=view.q, sort=view.sort, page=view.page,
+        per_page=view.per_page, select=view.select_params,
+    )
     template = "_package_results.html" if partial else "packages.html"
-    html = request.app.state.lookout.jinja.get_template(template).render(
-        view=view, theme=theme, **listing_controls(view)
+    env = request.app.state.lookout.jinja
+    html = env.get_template(template).render(
+        view=view, theme=theme, detail_query=context.query(),
+        **listing_controls(view, summary_only=env.globals["summary_only"]),
     )
     return HTMLResponse(html, headers=headers)
 
@@ -184,14 +204,20 @@ def list_packages_api(
 
 
 @router.get("/packages/{name}", response_class=HTMLResponse, include_in_schema=False)
-def get_package_detail_html(name: str, request: Request, stream: str | None = None) -> Response:
+def get_package_detail_html(
+    name: str, request: Request, params: Annotated[ListingParams, Query()]
+) -> Response:
     theme = resolve_theme(request)
-    etag, detail = _detail(request, name, stream, "html-detail", theme)
+    # Carry only listing parameters, never a caller-supplied return URL.
+    listing = params.query()
+    etag, detail = _detail(request, name, params.stream, f"dossier-v3:{listing}", theme)
     headers = _headers(etag, "Cookie")
     if detail is None:
         return Response(status_code=304, headers=headers)
     html = request.app.state.lookout.jinja.get_template("package_detail.html").render(
-        detail=detail, theme=theme, listing_href="/?" + urlencode({"stream": detail.stream_id})
+        detail=detail,
+        theme=theme,
+        listing_href="/" + listing,
     )
     return HTMLResponse(html, headers=headers)
 
@@ -201,7 +227,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail")
+    etag, detail = _detail(request, name, stream, "json-detail-v2")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)

@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Collection status counts packages and domain checks at distinct grains."""
+
+from contextlib import closing
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from lookout.config import load_catalog_dir
+from lookout.kernel import (
+    ObservationWrite,
+    PackageSourceWrite,
+    commit_package_batch,
+    open_writer,
+    sync_catalog_streams,
+)
+from lookout.web.app import create_app
+
+_CATALOG = Path(__file__).parents[1] / "fixtures/catalog"
+
+
+def test_empty_stream_and_packages_without_checks(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "empty.db"
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(writer, sources=[PackageSourceWrite("2027", "demo")], now=100)
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        for stream, count in (("creek", 0), ("2027", 1)):
+            data = client.get("/api/v1/status", params={"stream": stream}).raise_for_status().json()
+            assert data["total"] == count and not data["domains"]
+            assert data["active_packages"] == data["error_packages"] == data["stale_packages"] == 0
+            page = client.get("/status", params={"stream": stream}).raise_for_status()
+            assert page.headers["cache-control"] == "no-store"
+            assert data["stream_display_name"] in page.text
+        assert client.get("/api/v1/status?stream=missing").status_code == 404
+        assert client.get("/status?stream=").status_code == 422
+
+
+def test_domain_overlap_inactive_attempts_and_deadline(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "checks.db"
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", n) for n in ("a", "b", "c")],
+            observations=[
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="a",
+                    domain="obs_build",
+                    fact_state="failed",
+                    input_fingerprint="a",
+                    fact_json="{}",
+                    stale_after_sec=60,
+                    next_due_at=160,
+                )
+            ],
+            now=100,
+        )
+        commit_package_batch(
+            writer,
+            observations=[
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="b",
+                    domain="obs_build",
+                    fact_state="unknown",
+                    input_fingerprint="b",
+                    fact_json="{}",
+                    stale_after_sec=60,
+                    next_due_at=170,
+                    error="partial response",
+                ),
+                ObservationWrite.failed(
+                    stream_id="creek",
+                    name="b",
+                    domain="requires",
+                    input_fingerprint="b",
+                    stale_after_sec=60,
+                    next_due_at=170,
+                    error="failed",
+                ),
+            ],
+            now=110,
+        )
+        commit_package_batch(
+            writer,
+            observations=[
+                ObservationWrite.inactive(
+                    stream_id="creek",
+                    name="c",
+                    domain="obs_build",
+                    state="untracked",
+                    input_fingerprint="c",
+                    next_due_at=180,
+                ),
+                ObservationWrite.inactive(
+                    stream_id="creek",
+                    name="a",
+                    domain="requires",
+                    state="not_applicable",
+                    input_fingerprint="a",
+                    next_due_at=180,
+                ),
+            ],
+            now=120,
+        )
+    now = 159
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
+        before = client.get("/api/v1/status").raise_for_status().json()
+        assert before["stale_packages"] == 0
+        now = 160
+        response = client.get("/api/v1/status").raise_for_status()
+        assert response.headers["cache-control"] == "no-store"
+        data = response.json()
+        assert data["revision"] == before["revision"]
+        assert data["stream_id"] == "creek" and data["total"] == 3
+        assert data["active_packages"] == 2 and data["error_packages"] == 1
+        assert data["stale_packages"] == 1
+        build, deps = data["domains"]
+        assert build == {
+            "domain": "obs_build",
+            "label": "OBS Build",
+            "checks": 3,
+            "active": 2,
+            "errors": 1,
+            "stale": 1,
+            "unknown": 1,
+            "untracked": 1,
+            "not_applicable": 0,
+            "last_attempt_at": 110,
+            "last_ok_at": 100,
+        }
+        assert deps["errors"] == deps["unknown"] == deps["not_applicable"] == 1
+        assert deps["active"] == 0 and deps["last_ok_at"] is None
+        assert client.get("/api/v1/status?stream=2027").json()["domains"] == []
+        assert build["label"] in client.get("/status").raise_for_status().text

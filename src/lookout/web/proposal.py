@@ -59,9 +59,8 @@ def _is_pending_collection(
         (t.track_id, t.fingerprint) for t in catalog.active_watches(policy)
     )
     return (
-        fact.comparison_track != policy.comparison_track
+        not fact.matches_comparison(policy, track)
         or fact.track_label != policy.track_label
-        or fact.comparison_track_fingerprint != (track.fingerprint if track else None)
         or tuple((w.track_id, w.track_fingerprint) for w in fact.watches) != active_watches
     )
 

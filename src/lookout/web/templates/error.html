@@ -8,7 +8,7 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% extends "base.html" %}
 {% block title %}{{ problem.status }} {{ problem.title }} - openRuyi Lookout{% endblock %}
 {% block content %}
-  <section class="panel" aria-labelledby="error-heading">
+  <section class="panel empty" aria-labelledby="error-heading">
     <h1 id="error-heading">{{ problem.status }} {{ problem.title }}</h1>
     <p>{{ problem.detail }}</p>
     <p><a href="/">Return to package listing</a></p>
