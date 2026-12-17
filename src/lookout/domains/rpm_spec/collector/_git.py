@@ -16,6 +16,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import MappingProxyType
 from typing import Final
 
@@ -31,7 +32,10 @@ _RS: Final[str] = "\x1e"
 
 _COMMIT_OID_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _SAFE_GIT_OPS: Final[frozenset[str]] = frozenset(
-    {"init", "fetch", "rev-parse", "show-ref", "check-ref-format", "merge-base", "ls-tree", "log"}
+    {
+        "init", "fetch", "rev-parse", "show-ref", "check-ref-format",
+        "merge-base", "ls-remote", "ls-tree", "log",
+    }
 )
 _TRANSIENT_FETCH_SUFFIXES: Final[tuple[str, ...]] = (
     " (dns)",
@@ -156,6 +160,24 @@ def _ensure_bare_cache(repo_dir: Path, *, git_bin: str) -> None:
     )
     if bare is None or bare.strip() != "true":
         raise SpecCollectError("fetch requires an empty directory or a bare Git repository")
+
+
+def resolve_remote_head(stream: StreamConfig, *, git_bin: str = "git") -> str:
+    """Probe one exact branch without using the invoking repository or updating a cache."""
+    ref = f"refs/heads/{stream.git_branch}"
+    with TemporaryDirectory() as tmp:
+        output, error = _run_git_text(
+            Path(tmp),
+            ["ls-remote", "--exit-code", "--refs", "--", stream.git_repo_url, ref],
+            git_bin=git_bin,
+            timeout=30,
+        )
+    if output is None:
+        raise SpecCollectError(error or "Git remote unavailable")
+    oid, _, remote_ref = output.rstrip("\n").partition("\t")
+    if remote_ref != ref or not _COMMIT_OID_RE.fullmatch(oid):
+        raise SpecCollectError("remote did not return the exact requested branch")
+    return oid
 
 
 def fetch_stream_repo(
