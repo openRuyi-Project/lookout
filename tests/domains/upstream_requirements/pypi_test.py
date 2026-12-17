@@ -7,59 +7,75 @@
 """Offline checks at the exact-release HTTP boundary."""
 
 import json
-from email.message import Message
-from io import BytesIO
-from urllib.error import HTTPError
-from urllib.request import HTTPSHandler, Request
 
+import httpx2
 import pytest
 
 from lookout.domains.upstream_requirements.collector._pypi import (
-    PyPiTransportError,
-    UrllibPyPiClient,
+    MAX_PYPI_RESPONSE_BYTES,
     fetch_pypi_release_requirements,
     pypi_release_url,
 )
 
 
-class _Response:
-    def __init__(self, **identity: str) -> None:
-        self.data = json.dumps({"info": {"requires_dist": [], **identity}}).encode()
+@pytest.mark.parametrize(
+    ("identity", "valid"),
+    [
+        ({"version": "1.0"}, False),
+        ({"name": "My.Project"}, False),
+        ({"name": "other", "version": "1.0"}, False),
+        ({"name": "My.Project", "version": "1.0rc1"}, False),
+        ({"name": "My.Project", "version": "invalid"}, False),
+        ({"name": "My.Project", "version": "1.0.0"}, True),
+    ],
+)
+def test_pypi_identity_is_verified_before_sharing_the_requested_key(
+    identity: dict[str, str], valid: bool,
+) -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        data = json.dumps({"info": {"requires_dist": [], **identity}}).encode()
+        return httpx2.Response(200, stream=httpx2.ByteStream(data))
 
-    def get_json_bytes(self, url: str) -> bytes:
-        return self.data
+    with httpx2.Client(transport=httpx2.MockTransport(respond)) as client:
+        outcome = fetch_pypi_release_requirements(client, "my-project", "1.0")
+    if valid:
+        assert outcome.release and (outcome.release.name, outcome.release.version) == (
+            "my-project",
+            "1.0",
+        )
+    else:
+        assert outcome.release is None and outcome.error
 
 
-def test_pypi_identity_is_verified_before_sharing_the_requested_key() -> None:
-    release = fetch_pypi_release_requirements(
-        _Response(name="My.Project", version="1.0.0"), "my-project", "1.0"
-    ).release
-    assert release and (release.name, release.version) == ("my-project", "1.0")
-    for response in (
-        _Response(version="1.0"),
-        _Response(name="My.Project"),
-        _Response(name="other", version="1.0"),
-        _Response(name="My.Project", version="1.0rc1"),
-        _Response(name="My.Project", version="invalid"),
-    ):
-        result = fetch_pypi_release_requirements(response, "my-project", "1.0")
-        assert result.release is None and result.error
-
-
-def test_exact_endpoint_never_follows_redirects(monkeypatch: pytest.MonkeyPatch) -> None:
-    url = pypi_release_url("demo", "1.0")
+@pytest.mark.parametrize(
+    ("code", "error"),
+    [
+        (302, "PyPI HTTP 302"),
+        (304, "PyPI HTTP 304"),
+        (200, "PyPI response exceeded maximum allowed size"),
+        (0, "PyPI request failed"),
+    ],
+)
+def test_exact_endpoint_is_bounded_and_requires_a_cached_body_for_304(
+    code: int, error: str
+) -> None:
     calls: list[str] = []
 
-    def redirect(self: HTTPSHandler, req: Request) -> HTTPError:
-        calls.append(req.full_url)
-        headers = Message()
-        headers["Location"] = "https://elsewhere.invalid/demo"
-        return HTTPError(req.full_url, 302, "redirect", headers, BytesIO())
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        calls.append(str(request.url))
+        assert request.headers["accept-encoding"] == "identity"
+        assert "if-none-match" not in request.headers
+        if code == 0:
+            raise httpx2.ReadTimeout("not for display")
+        if code == 200:
+            return httpx2.Response(
+                code, stream=httpx2.ByteStream(b"x" * (MAX_PYPI_RESPONSE_BYTES + 1))
+            )
+        return httpx2.Response(code, headers={"Location": "https://elsewhere.invalid/demo"})
 
-    monkeypatch.setattr(HTTPSHandler, "https_open", redirect)
-    client = UrllibPyPiClient()
-    with pytest.raises(PyPiTransportError, match="^PyPI HTTP 302$"):
-        client.get_json_bytes(url)
-    with pytest.raises(PyPiTransportError, match="HTTPS"):
-        client.get_json_bytes(url.replace("https:", "http:"))
-    assert calls == [url]
+    with httpx2.Client(transport=httpx2.MockTransport(respond), follow_redirects=True) as client:
+        outcome = fetch_pypi_release_requirements(client, "demo", "1.0")
+        assert outcome.release is None and outcome.error == error
+        assert fetch_pypi_release_requirements(client, "../bad", "1.0").error
+        assert fetch_pypi_release_requirements(client, "demo", "../bad").error
+    assert calls == [pypi_release_url("demo", "1.0")]

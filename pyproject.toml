@@ -25,6 +25,7 @@ classifiers = [
 requires-python = ">=3.14"
 dependencies = [
     "fastapi>=0.115,<1",
+    "httpx2>=2.0,<3",
     "jinja2>=3.1,<4",
     "packaging>=26.4,<27",
     "pydantic>=2.12,<3",
@@ -41,7 +42,6 @@ lookout = "lookout.cli:main"
 [dependency-groups]
 dev = [
     "djlint>=1.36",
-    "httpx2>=2.0,<3",
     "hypothesis>=6.115",
     "pyright>=1.1.390",
     "pytest>=8.3",

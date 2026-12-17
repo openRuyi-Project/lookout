@@ -378,6 +378,22 @@ The detail API preserves the old fact and flags it as
 projection, not a live re-evaluation of changed configuration. Consult collection
 health for expiry. Recollect after rule changes.
 
+Only the parsed PyPI dependency declarations use the long refresh interval.
+[PyPI retains the initial upload metadata](https://docs.pypi.org/api/json/);
+do not apply this policy to yanks, advisories or release availability.
+After a successful check, a stable offset derived from the release key spreads
+rechecks across days 7–10.5. The hard expiry is 14 days. Existing rows keep
+their recorded deadlines until rechecked. Package assessments expire no later
+than the SPEC and candidate inputs used to derive them.
+
+Each nonempty batch shares one synchronous HTTPS client, outside the SQLite
+transactions. Requests do not follow redirects and accept only identity
+encoding, up to 2 MiB. When a cached declaration has an ETag, the next request
+uses [If-None-Match](https://docs.pypi.org/api/#caching). A conditional 304
+refreshes the check, not the observation time. A failed check, including 404,
+does not extend freshness or prove that a requirement disappeared. Retry after
+5 minutes, doubling up to one hour.
+
 The release retry clock belongs to the shared release, not the package.
 Re-reading the same failure during backoff must not advance the revision.
 The CLI reports `degraded_packages` per stream, including cached errors. Counts

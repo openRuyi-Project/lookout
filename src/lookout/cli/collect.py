@@ -38,10 +38,8 @@ from lookout.domains.rpm_spec.collector import (
     collect_stream_specs,
 )
 from lookout.domains.upstream_requirements.collector import (
-    PyPiTransport,
     UpstreamRequirementsCollectError,
     UpstreamRequirementsCollectionSummary,
-    UrllibPyPiClient,
     collect_upstream_requirements,
 )
 from lookout.domains.upstream_version.collector import (
@@ -255,15 +253,12 @@ def _attach_upstream_requirements(
     writer: sqlite3.Connection,
     catalog: ResolvedCatalog,
     reports: Sequence[StreamCollectReport],
-    pypi_client_factory: Callable[[], PyPiTransport],
 ) -> tuple[StreamCollectReport, ...]:
     authorized = [r.stream_id for r in reports if r.upstream_requirements_error is None]
     if not authorized:
         return tuple(reports)
     try:
-        summaries = collect_upstream_requirements(
-            writer, catalog, pypi_client_factory(), stream_ids=authorized
-        )
+        summaries = collect_upstream_requirements(writer, catalog, stream_ids=authorized)
     except UpstreamRequirementsCollectError as err:
         err_text = str(err)
         return tuple(
@@ -287,7 +282,6 @@ def collect_once(
     sandbox_factory: Callable[[], AbstractContextManager[SandboxPool]] = SandboxPool,
     obs_client_factory: Callable[[str], ObsTransport] = UrllibObsClient,
     version_runner_factory: Callable[[], TrackRunner] = NvcheckerRunner,
-    pypi_client_factory: Callable[[], PyPiTransport] = UrllibPyPiClient,
 ) -> CollectRunReport:
     """Synchronize catalog streams, run SPEC, OBS, and version passes, and drain dirty edges."""
     catalog = manager.current
@@ -312,7 +306,7 @@ def collect_once(
         )
         drained = drain_pending_requires(writer)
         reports = _attach_requires(writer, catalog, reports)
-        reports = _attach_upstream_requirements(writer, catalog, reports, pypi_client_factory)
+        reports = _attach_upstream_requirements(writer, catalog, reports)
         meta = read_meta_state(writer)
 
     return CollectRunReport(

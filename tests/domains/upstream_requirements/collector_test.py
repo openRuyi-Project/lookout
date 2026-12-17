@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
+import httpx2
 import pytest
 from djlint.lint import linter as djlint_linter
 from djlint.settings import Config as DjlintConfig
@@ -35,7 +36,6 @@ from lookout.domains.rpm_spec.models import (
     encode_spec_fact,
 )
 from lookout.domains.upstream_requirements.collector import (
-    PyPiTransportError,
     collect_upstream_requirements,
 )
 from lookout.domains.upstream_requirements.models import (
@@ -61,20 +61,25 @@ from lookout.web.app import create_app
 _BLOCKED = "/api/v1/packages?select=upstream_requirements=blocked"
 
 
-class _FakePyPiClient:
+class _FakePyPiClient(httpx2.Client):
     def __init__(self, payloads: dict[str, dict[str, object] | int]) -> None:
         self.payloads = payloads
         self.calls: list[str] = []
+        self.validators: list[str | None] = []
+        super().__init__(transport=httpx2.MockTransport(self._respond), trust_env=False)
 
-    def get_json_bytes(self, url: str) -> bytes:
+    def _respond(self, request: httpx2.Request) -> httpx2.Response:
+        url = str(request.url)
         self.calls.append(url)
-        item = self.payloads.get(url)
-        if item is None:
-            raise PyPiTransportError("PyPI HTTP 404", status_code=404)
+        self.validators.append(request.headers.get("if-none-match"))
+        item = self.payloads.get(url, 404)
         if isinstance(item, int):
-            raise PyPiTransportError(f"PyPI HTTP {item}", status_code=item)
+            return httpx2.Response(item)
         _, name, version, _ = url.rsplit("/", 3)
-        return json.dumps({"info": {"name": name, "version": version, **item}}).encode()
+        data = json.dumps({"info": {"name": name, "version": version, **item}}).encode()
+        return httpx2.Response(
+            200, headers={"ETag": f'"{version}"'}, stream=httpx2.ByteStream(data)
+        )
 
 
 def _catalog(
@@ -167,6 +172,7 @@ def _seed_stream(
     torch_ver: str,
     demo_latest: str | None,
     head: str,
+    input_ttl: int = 7200,
 ) -> None:
     pypi_url = "https://files.pythonhosted.org/packages/source/d/demo/demo-1.0.tar.gz"
     obs = [
@@ -177,7 +183,7 @@ def _seed_stream(
             fact_state="ok",
             fact_json=encode_spec_fact(_spec("python", python_ver, head)),
             input_fingerprint=f"spec-py-{stream_id}",
-            stale_after_sec=7200,
+            stale_after_sec=input_ttl,
             next_due_at=9000,
         ),
         ObservationWrite.fresh(
@@ -187,7 +193,7 @@ def _seed_stream(
             fact_state="ok",
             fact_json=encode_spec_fact(_spec("python-torch", torch_ver, head)),
             input_fingerprint=f"spec-torch-{stream_id}",
-            stale_after_sec=7200,
+            stale_after_sec=input_ttl,
             next_due_at=9000,
         ),
         ObservationWrite.fresh(
@@ -197,7 +203,7 @@ def _seed_stream(
             fact_state="ok",
             fact_json=encode_spec_fact(_spec("python-demo", "1.0", head, pypi_url)),
             input_fingerprint=f"spec-demo-{stream_id}",
-            stale_after_sec=7200,
+            stale_after_sec=input_ttl,
             next_due_at=9000,
         ),
     ]
@@ -222,7 +228,7 @@ def _seed_stream(
                 fact_state="outdated",
                 fact_json=encode_upstream_version_fact(vfact),
                 input_fingerprint=f"ver-demo-{stream_id}",
-                stale_after_sec=7200,
+                stale_after_sec=input_ttl,
                 next_due_at=9000,
             )
         )
@@ -293,6 +299,12 @@ def test_cross_stream_reuse_different_python_envs_and_zero_network_mapping_recom
                     (sid,),
                 ).fetchone()[0]
             )
+
+        # A long-lived release cannot prolong a decision past its local inputs.
+        assert tuple(writer.execute(
+            "SELECT stale_at, next_due_at FROM observation_checks "
+            "WHERE domain='upstream_requirements' AND check_state='ok' LIMIT 1"
+        ).fetchone()) == (7300, 7300)
 
         # One definite gap suffices even if another dependency is unmapped.
         assert state_for("creek") == "unknown"
@@ -462,3 +474,51 @@ def test_same_track_id_cannot_authorize_a_different_project(tmp_path: Path) -> N
         client = _FakePyPiClient({current: {"requires_python": ">=3.9"}})
         collect_upstream_requirements(writer, changed, client, now=200)
         assert client.calls == [current]
+
+
+def test_release_refresh_is_staggered_conditional_and_separate_from_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cat = _catalog(dep_packages={"python": "python"})
+    urls = [f"https://pypi.org/pypi/demo/{v}/json" for v in ("1.0", "2.0")]
+    client = _FakePyPiClient({url: {"requires_python": ">=3.9"} for url in urls})
+    factory = "lookout.domains.upstream_requirements.collector.open_pypi_client"
+    monkeypatch.setattr(factory, lambda: client)
+    day = 86400
+    with closing(open_writer(tmp_path / "refresh.db")) as writer:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4",
+            demo_latest="2.0", head="h", input_ttl=30 * day,
+        )
+        collect_upstream_requirements(writer, cat, now=200)
+        assert client.is_closed and client.calls == urls and client.validators == [None, None]
+        before = read_meta_state(writer).revision
+        monkeypatch.setattr(factory, lambda: pytest.fail("constructed an idle HTTP client"))
+        for dt in (day // 2, day, 7 * day - 1):
+            result = collect_upstream_requirements(writer, cat, now=200 + dt)["creek"]
+            assert result.tracked_packages == 1 and result.fetched_releases == 0
+            assert read_meta_state(writer).revision == before
+
+        sql = (
+            "SELECT * FROM upstream_evidence WHERE domain='upstream_requirements' "
+            "ORDER BY next_due_at"
+        )
+        first, second = writer.execute(sql).fetchall()
+        due = first["next_due_at"]
+        assert 200 + 7 * day <= due < second["next_due_at"] < first["stale_at"] == 200 + 14 * day
+        url = urls[0] if first["etag"] == '"1.0"' else urls[1]
+        with _FakePyPiClient({url: 503}) as borrowed:
+            report = collect_upstream_requirements(writer, cat, borrowed, now=due)["creek"]
+            assert report.degraded_packages == 1
+            failed = writer.execute(sql).fetchone()
+            assert failed["checked_at"] == 200 and failed["next_due_at"] == due + 300
+            assert failed["stale_at"] == first["stale_at"]
+            borrowed.payloads[url] = 304
+            report = collect_upstream_requirements(writer, cat, borrowed, now=due + 300)["creek"]
+            assert not borrowed.is_closed and report.degraded_packages == 0
+            assert borrowed.calls == [url, url] and borrowed.validators == [first["etag"]] * 2
+            refreshed = writer.execute(sql).fetchall()[-1]
+            assert refreshed["observed_at"] == 200 and refreshed["checked_at"] == due + 300
+            assert refreshed["evidence_json"] == first["evidence_json"]
+            assert refreshed["failure_count"] == 0

@@ -7,11 +7,9 @@
 """Bounded HTTPS client for PyPI exact-release JSON metadata."""
 
 import json
-import urllib.error
-import urllib.request
+import re
 from dataclasses import dataclass
-from http.client import HTTPException
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import quote
 
 from lookout.domains.upstream_requirements.models import (
@@ -20,25 +18,12 @@ from lookout.domains.upstream_requirements.models import (
 )
 
 if TYPE_CHECKING:
+    import httpx2
     from packaging.version import Version
 
 PYPI_JSON_BASE_URL: Final[str] = "https://pypi.org/pypi"
 MAX_PYPI_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
 DEFAULT_TIMEOUT_SEC: Final[float] = 15.0
-
-
-class PyPiTransportError(RuntimeError):
-    """Raised when PyPI metadata cannot be retrieved over HTTPS."""
-
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-
-
-class PyPiTransport(Protocol):
-    """Injectable transport boundary for PyPI JSON API fetches."""
-
-    def get_json_bytes(self, url: str) -> bytes: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,57 +32,61 @@ class ReleaseFetchOutcome:
 
     release: UpstreamReleaseRequirements | None = None
     error: str | None = None
+    etag: str | None = None
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Canonical exact-release endpoints require no redirect, even to another HTTPS host.
-    def redirect_request(self, *args: object, **kwargs: object) -> None:
-        return None
+def open_pypi_client() -> httpx2.Client:
+    """One sequential connection pool per nonempty batch."""
+    import httpx2
+
+    return httpx2.Client(
+        timeout=DEFAULT_TIMEOUT_SEC,
+        trust_env=False,
+        limits=httpx2.Limits(max_connections=1, max_keepalive_connections=1),
+        headers={"User-Agent": "openRuyi-Lookout/0.1 (+https://lookout.openruyi.cn)"},
+    )
 
 
-class UrllibPyPiClient:
-    """Stdlib HTTPS client with strict response-size and scheme bounds."""
+class _ResponseError(Exception):
+    """Safe to publish without request or response contents."""
 
-    def __init__(self, *, timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> None:
-        self._timeout_sec = timeout_sec
-        self._opener = urllib.request.build_opener(_NoRedirect)
 
-    def get_json_bytes(self, url: str) -> bytes:
-        if not url.startswith(f"{PYPI_JSON_BASE_URL}/"):
-            raise PyPiTransportError("Expected an HTTPS PyPI release URL")
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "User-Agent": "openRuyi-Lookout/0.1 (+https://lookout.openruyi.cn)",
-            },
-        )
-        try:
-            with self._opener.open(req, timeout=self._timeout_sec) as resp:
-                data = resp.read(MAX_PYPI_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as err:
-            err.close()
-            raise PyPiTransportError(f"PyPI HTTP {err.code}", status_code=err.code) from None
-        except (OSError, HTTPException, ValueError):
-            raise PyPiTransportError("PyPI request failed") from None
-        if len(data) > MAX_PYPI_RESPONSE_BYTES:
-            raise PyPiTransportError("PyPI response exceeded maximum allowed size")
-        return data
+def _download(client: httpx2.Client, url: str, etag: str | None) -> tuple[bytes | None, str | None]:
+    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+    if etag:
+        headers["If-None-Match"] = etag
+    with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
+        if response.status_code == 304 and etag:
+            return None, etag
+        if response.status_code != 200:
+            raise _ResponseError(f"PyPI HTTP {response.status_code}")
+        # Bound the actual bytes consumed, including responses without Content-Length.
+        if response.headers.get("content-encoding", "identity").lower() != "identity":
+            raise _ResponseError("Unexpected PyPI content encoding")
+        data = bytearray()
+        for chunk in response.iter_raw():
+            if len(data) + len(chunk) > MAX_PYPI_RESPONSE_BYTES:
+                raise _ResponseError("PyPI response exceeded maximum allowed size")
+            data.extend(chunk)
+        tag = response.headers.get("etag", "")
+        return bytes(data), tag if re.fullmatch(r'(?:W/)?"[!#-~]*"', tag) else None
 
 
 def pypi_release_url(canonical_name: str, version: str) -> str:
     """Return the exact-version PyPI JSON API URL."""
-    return (
-        f"{PYPI_JSON_BASE_URL}/{quote(canonical_name, safe='')}/{quote(version, safe='')}/json"
-    )
+    return f"{PYPI_JSON_BASE_URL}/{quote(canonical_name, safe='')}/{quote(version, safe='')}/json"
 
 
 def fetch_pypi_release_requirements(
-    client: PyPiTransport,
+    client: httpx2.Client,
     canonical_name: str,
     version: str,
+    *,
+    previous: UpstreamReleaseRequirements | None = None,
+    etag: str | None = None,
 ) -> ReleaseFetchOutcome:
     """Fetch and parse one exact PyPI release without throwing transport errors."""
+    import httpx2
     from packaging.utils import is_normalized_name
     from packaging.version import InvalidVersion, Version
 
@@ -110,11 +99,15 @@ def fetch_pypi_release_requirements(
 
     url = pypi_release_url(canonical_name, version)
     try:
-        raw = client.get_json_bytes(url)
+        raw, tag = _download(client, url, etag if previous is not None else None)
+        if raw is None:
+            return ReleaseFetchOutcome(release=previous, etag=tag)
         payload = json.loads(raw.decode("utf-8"))
-    except PyPiTransportError as err:
+    except httpx2.HTTPError, OSError:
+        return ReleaseFetchOutcome(error="PyPI request failed")
+    except _ResponseError as err:
         return ReleaseFetchOutcome(error=str(err))
-    except (ValueError, RecursionError):
+    except ValueError, RecursionError:
         return ReleaseFetchOutcome(error="PyPI returned malformed JSON")
 
     info = cast(dict[str, object], payload).get("info") if isinstance(payload, dict) else None
@@ -125,7 +118,7 @@ def fetch_pypi_release_requirements(
     if not _matches_release(metadata, canonical_name, expected):
         return ReleaseFetchOutcome(error="PyPI release identity missing or mismatched")
     release = parse_pypi_release_metadata(canonical_name, version, metadata, source_url=url)
-    return ReleaseFetchOutcome(release=release)
+    return ReleaseFetchOutcome(release=release, etag=tag)
 
 
 def _matches_release(info: dict[str, object], name: str, version: Version) -> bool:

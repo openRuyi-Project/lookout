@@ -10,9 +10,10 @@ import hashlib
 import sqlite3
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from itertools import batched
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from lookout.config import (
     PackagePolicy,
@@ -28,11 +29,9 @@ from lookout.domains.rpm_spec.models import (
     is_usable_rpm_version,
 )
 from lookout.domains.upstream_requirements.collector._pypi import (
-    PyPiTransport,
-    PyPiTransportError,
     ReleaseFetchOutcome,
-    UrllibPyPiClient,
     fetch_pypi_release_requirements,
+    open_pypi_client,
 )
 from lookout.domains.upstream_requirements.models import (
     UPSTREAM_REQUIREMENTS_DOMAIN_ID,
@@ -61,6 +60,9 @@ from lookout.kernel import (
 )
 from lookout.kernel.db import SQL_CHUNK_SIZE, StorageError, now_sec, read_tx
 
+if TYPE_CHECKING:
+    import httpx2
+
 
 class UpstreamRequirementsCollectError(RuntimeError):
     """Raised when an upstream_requirements pass cannot publish against current DB revision."""
@@ -70,8 +72,8 @@ class UpstreamRequirementsCollectError(RuntimeError):
 class UpstreamRequirementsScheduleConfig:
     """Freshness and exponential backoff settings for upstream release metadata."""
 
-    stale_after_sec: int = 86400
-    poll_interval_sec: int = 43200
+    stale_after_sec: int = 14 * 86400
+    poll_interval_sec: int = 7 * 86400
     retry_base_sec: int = 300
     retry_max_sec: int = 3600
 
@@ -86,6 +88,12 @@ class UpstreamRequirementsScheduleConfig:
                 raise ValueError(
                     f"UpstreamRequirementsScheduleConfig.{field_name} must be positive"
                 )
+
+    def refresh_delay(self, key: str) -> int:
+        # Spread a cold batch across later polls without extending the hard expiry.
+        offset = int.from_bytes(hashlib.sha256(key.encode()).digest()[:4])
+        spread = offset % (self.poll_interval_sec // 2 + 1)
+        return min(self.poll_interval_sec + spread, self.stale_after_sec)
 
     def retry_delay(self, prior_failures: int) -> int:
         shift = min(max(0, prior_failures), 16)
@@ -116,6 +124,7 @@ class _ReleaseSlot:
     next_due: int
     error: str | None
     failures: int = 0
+    etag: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +165,8 @@ _DEFAULT_SCHEDULE: Final = UpstreamRequirementsScheduleConfig()
 
 
 def _resolve_pypi_identity(
-    spec: SpecFact, track: VersionTrack | None,
+    spec: SpecFact,
+    track: VersionTrack | None,
 ) -> tuple[str, str] | None:
     release = extract_source_release(spec, None)
     if release is not None:
@@ -307,7 +317,7 @@ def _cached_releases(
         rows = conn.execute(
             f"""
             SELECT subject_key, observed_at, stale_at, failure_count,
-                   next_due_at, last_error, evidence_json
+                   next_due_at, last_error, evidence_json, etag
             FROM upstream_evidence
             WHERE domain = ? AND subject_key IN ({",".join("?" * len(group))})
             """,
@@ -331,6 +341,7 @@ def _cached_releases(
                 next_due=int(row["next_due_at"]),
                 error=row["last_error"],
                 failures=int(row["failure_count"]),
+                etag=row["etag"],
             )
     return cached
 
@@ -358,7 +369,7 @@ def _resolve_fetch(
             return replace(prior, next_due=due, error=err, failures=prior.failures + 1), write
         return _ReleaseSlot(None, None, None, due, err, 1), write
 
-    due = ts + schedule.poll_interval_sec
+    due = ts + schedule.refresh_delay(key)
     if prior is not None and prior.release == outcome.release and prior.observed_at is not None:
         write = UpstreamEvidenceWrite.revalidated(
             domain=UPSTREAM_REQUIREMENTS_DOMAIN_ID,
@@ -366,6 +377,7 @@ def _resolve_fetch(
             input_fingerprint=key,
             stale_after_sec=schedule.stale_after_sec,
             next_due_at=due,
+            etag=outcome.etag,
         )
         observed_at = prior.observed_at
     else:
@@ -376,16 +388,17 @@ def _resolve_fetch(
             evidence_json=encode_release_requirements(outcome.release),
             stale_after_sec=schedule.stale_after_sec,
             next_due_at=due,
+            etag=outcome.etag,
         )
         observed_at = ts
     expires = ts + schedule.stale_after_sec
-    return _ReleaseSlot(outcome.release, observed_at, expires, due, None), write
+    return _ReleaseSlot(outcome.release, observed_at, expires, due, None, etag=outcome.etag), write
 
 
 def _fetch_due_releases(
     needed: Mapping[str, tuple[str, str]],
     slots: dict[str, _ReleaseSlot],
-    client: PyPiTransport | None,
+    client: httpx2.Client | None,
     schedule: UpstreamRequirementsScheduleConfig,
     ts: int,
 ) -> dict[str, UpstreamEvidenceWrite]:
@@ -400,12 +413,17 @@ def _fetch_due_releases(
             due[key] = pair
     if not due:
         return {}
-    transport = client if client is not None else UrllibPyPiClient()
     writes: dict[str, UpstreamEvidenceWrite] = {}
-    for key in sorted(due):
-        cname, ver = due[key]
-        outcome = fetch_pypi_release_requirements(transport, cname, ver)
-        slots[key], writes[key] = _resolve_fetch(key, slots.get(key), outcome, schedule, ts)
+    with nullcontext(client) if client is not None else open_pypi_client() as transport:
+        for key in sorted(due):
+            prior = slots.get(key)
+            outcome = fetch_pypi_release_requirements(
+                transport,
+                *due[key],
+                previous=prior.release if prior else None,
+                etag=prior.etag if prior else None,
+            )
+            slots[key], writes[key] = _resolve_fetch(key, prior, outcome, schedule, ts)
     return writes
 
 
@@ -444,12 +462,17 @@ def _plan_observation_write(
 ) -> ObservationWrite | None:
     next_due = min(s.next_due for s in active_slots)
     expires = _release_deadline(plan, active_slots)
+    if expires is not None:
+        next_due = min(next_due, expires)
     stale_after = expires - ts if expires is not None else 0
-    error = " · ".join(
-        f"{role}: {slot.error}"
-        for role, slot in zip(("Current", "Candidate"), active_slots, strict=False)
-        if slot.error
-    ) or None
+    error = (
+        " · ".join(
+            f"{role}: {slot.error}"
+            for role, slot in zip(("Current", "Candidate"), active_slots, strict=False)
+            if slot.error
+        )
+        or None
+    )
     if error:
         counts.degraded += 1
     unchanged = plan.prior_fp == fp and plan.prior_check_state == ("degraded" if error else "ok")
@@ -523,9 +546,7 @@ def _evaluate_active_plan(
     # Check times control scheduling, not the identity of a local decision.
     fp = canonical_digest((target_scope, hashlib.sha256(fact_json.encode()).hexdigest()))
     active_slots = (cur_slot, tgt_slot) if tgt_slot is not None else (cur_slot,)
-    return _plan_observation_write(
-        plan, fact.fact_state, fact_json, fp, active_slots, ts, counts
-    )
+    return _plan_observation_write(plan, fact.fact_state, fact_json, fp, active_slots, ts, counts)
 
 
 def _evaluate_stream(
@@ -586,7 +607,7 @@ def _collect_needed_releases(
 def collect_upstream_requirements(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
-    client: PyPiTransport | None = None,
+    client: httpx2.Client | None = None,
     *,
     stream_ids: Sequence[str] | None = None,
     schedule: UpstreamRequirementsScheduleConfig = _DEFAULT_SCHEDULE,
@@ -635,12 +656,9 @@ def collect_upstream_requirements(
 
 
 __all__ = [
-    "PyPiTransport",
-    "PyPiTransportError",
     "ReleaseFetchOutcome",
     "UpstreamRequirementsCollectError",
     "UpstreamRequirementsCollectionSummary",
     "UpstreamRequirementsScheduleConfig",
-    "UrllibPyPiClient",
     "collect_upstream_requirements",
 ]

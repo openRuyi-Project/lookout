@@ -255,10 +255,12 @@ isolated. The check runs locally against SQLite without external network request
 `upstream_requirements` is separate from local RPM `requires` and can be disabled
 independently with `monitors.upstream_requirements = false`.
 
-* Raw release declarations are fetched once per exact `(ecosystem, name, version)`
+* Release declarations are cached per exact `(ecosystem, name, version)`
   and shared across streams in `upstream_evidence`. M3.2 covers PyPI JSON API
   release metadata (`requires_python` and `requires_dist`) and does not unpack
-  wheels or build sdists.
+  wheels or build sdists. Changing a mapping or target environment reuses
+  unexpired declarations; it does not change the release key. See the
+  [refresh and retry policy](storage.md#pypi-release-comparison).
 * PEP 508 markers are evaluated strictly via `Marker.evaluate_prepared` against
   each target's architecture and the stream's observed `python` version, using
   defaults from `dependencies.toml`. Missing environment variables produce
