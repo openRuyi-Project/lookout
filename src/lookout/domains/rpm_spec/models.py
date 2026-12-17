@@ -10,12 +10,16 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import cache
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit
 
 from lookout.kernel.db import parse_finite_json_float, reject_nonfinite_json
+
+if TYPE_CHECKING:
+    from pydantic import TypeAdapter
 
 PACKAGE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
 SPEC_DOMAIN_ID: Final[str] = "rpm_spec"
@@ -256,6 +260,32 @@ def _changelog_to_dict(entry: SpecChangelogEntry) -> dict[str, object]:
         "subject": entry.subject,
         "signed_off_by": list(entry.signed_off_by),
     }
+
+
+class _TargetOutcome(TypedDict):
+    architecture: str
+    status: SpecTargetStatus
+    error: NotRequired[str | None]
+
+
+class SpecOutcomes(TypedDict):
+    """The part of a SPEC snapshot needed to attribute target-scoped edges."""
+
+    name: str
+    spec_commit: str
+    targets: dict[str, _TargetOutcome]
+
+
+@cache
+def _outcomes_codec() -> TypeAdapter[SpecOutcomes]:
+    from pydantic import TypeAdapter
+
+    return TypeAdapter(SpecOutcomes)
+
+
+def decode_spec_outcomes(raw: str) -> SpecOutcomes:
+    """Read target outcomes without constructing file lists or Git history."""
+    return _outcomes_codec().validate_json(raw, strict=True)
 
 
 def encode_spec_fact(fact: SpecFact) -> str:
