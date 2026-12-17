@@ -75,6 +75,7 @@ PROJECTION_DOMAIN_COLUMNS: Final[Mapping[str, str]] = MappingProxyType(
         "license": "license_state",
         "yanked": "yanked_state",
         "requires": "requires_state",
+        "upstream_requirements": "upstream_requirements_state",
     }
 )
 
@@ -82,16 +83,18 @@ _UPSERT_PROJECTION_SQL: Final[str] = """
 INSERT INTO package_projection (
     pkg_id, stream_id, name, name_sort, buildsystem, source_state, build_state,
     version_state, security_state, eol_state, license_state, yanked_state, requires_state,
-    reverse_dep_count, has_active_observation, has_check_error, min_stale_at,
-    updated_at, summary_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    upstream_requirements_state, reverse_dep_count, has_active_observation, has_check_error,
+    min_stale_at, updated_at, summary_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(pkg_id) DO UPDATE SET
     stream_id = excluded.stream_id, name = excluded.name, name_sort = excluded.name_sort,
     buildsystem = excluded.buildsystem, source_state = excluded.source_state,
     build_state = excluded.build_state, version_state = excluded.version_state,
     security_state = excluded.security_state, eol_state = excluded.eol_state,
     license_state = excluded.license_state, yanked_state = excluded.yanked_state,
-    requires_state = excluded.requires_state, reverse_dep_count = excluded.reverse_dep_count,
+    requires_state = excluded.requires_state,
+    upstream_requirements_state = excluded.upstream_requirements_state,
+    reverse_dep_count = excluded.reverse_dep_count,
     has_active_observation = excluded.has_active_observation,
     has_check_error = excluded.has_check_error, min_stale_at = excluded.min_stale_at,
     updated_at = excluded.updated_at, summary_json = excluded.summary_json
@@ -200,7 +203,29 @@ class RequiresEval:
             raise StorageError("publication only accepts requires evidence")
 
 
-type _Publication = SpecInventory | ObsPoll | VersionPoll | RequiresEval
+@dataclass(frozen=True, slots=True)
+class UpstreamRequirementsPoll:
+    """One upstream-requirements batch sharing cached release metadata at one revision."""
+
+    revision: int
+    stream_ids: frozenset[str]
+
+    def check_scope(
+        self,
+        sources: Sequence[PackageSourceWrite],
+        builds: Sequence[PackageBuildWrite],
+        observations: Sequence[ObservationWrite],
+        upstream: Sequence[UpstreamEvidenceWrite],
+    ) -> None:
+        if sources or builds or any(w.stream_id not in self.stream_ids for w in observations):
+            raise StorageError("upstream requirements poll outside selected inventories")
+        if any(w.domain != "upstream_requirements" for w in chain(observations, upstream)):
+            raise StorageError("publication only accepts upstream_requirements evidence")
+
+
+type _Publication = (
+    SpecInventory | ObsPoll | VersionPoll | RequiresEval | UpstreamRequirementsPoll
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +259,10 @@ def _decode_fact_object(raw_json: str | None, pkg_id: int, domain: str) -> dict[
     return cast(dict[str, Any], parsed)
 
 
-def _join_string_tokens(value: object) -> str:
+def _fts_tokens(obs: sqlite3.Row | None, key: str) -> str:
+    if obs is None:
+        return ""
+    value = _decode_fact_object(obs["fact_json"], obs["pkg_id"], obs["domain"]).get(key)
     if not isinstance(value, list):
         return ""
     items = cast(list[object], value)
@@ -249,53 +277,55 @@ def _clean_fact_str(value: object) -> str | None:
     return None
 
 
-def _requires_projection(
-    pkg: sqlite3.Row, obs: sqlite3.Row, pkg_obs: Sequence[sqlite3.Row]
+def _dependency_projection(
+    pkg: sqlite3.Row,
+    obs: sqlite3.Row,
+    observations: Mapping[str, sqlite3.Row],
+    candidate: str | None,
 ) -> str:
     state = str(obs["fact_state"])
-    if state not in {"satisfied", "unmet"}:
+    if state in {"untracked", "not_applicable", "unknown"}:
         return state
     # A failed attempt can keep the previous fact without advancing the package commit.
-    if obs["anchor"] != pkg["spec_commit"] or any(
-        o["domain"] == "rpm_spec" and (o["changed_input"] or o["check_state"] == "error")
-        for o in pkg_obs
+    spec = observations.get("rpm_spec")
+    if obs["anchor"] != pkg["spec_commit"] or (
+        spec is not None and (spec["changed_input"] or spec["check_state"] == "error")
+    ):
+        return "unknown"
+    if obs["domain"] == "upstream_requirements" and (
+        candidate is None or obs["candidate"] != candidate or obs["changed_input"]
     ):
         return "unknown"
     return state
 
 
-def _project_observation(
+def _version_projection(
     pkg: sqlite3.Row,
-    obs: sqlite3.Row,
+    version: sqlite3.Row | None,
+    fields: dict[str, str | None],
     *,
     need_fts: bool,
-    fields: dict[str, str | None],
-) -> str:
-    domain, raw_json = obs["domain"], obs["fact_json"]
-    pkg_id, state = int(pkg["pkg_id"]), str(obs["fact_state"])
-    if domain == "upstream_version":
-        fact = _decode_fact_object(raw_json, pkg_id, domain)
-        fields["upstream_version"] = _clean_fact_str(fact.get("latest_version"))
-        if need_fts:
-            fields["upstream_id"] = _clean_fact_str(fact.get("upstream_id")) or ""
-        # SPEC can commit before the next poll. Keep the upstream value, not a
-        # comparison against an earlier package, in the indexed projection.
-        if state in {"current", "changed", "outdated", "ahead"} and any(
-            key in fact and fact[key] != pkg[key] for key in ("spec_commit", "packaged_version")
-        ):
-            return "unknown"
-    elif need_fts and domain == "rpm_spec":
-        fact = _decode_fact_object(raw_json, pkg_id, domain)
-        fields["subpackages"] = _join_string_tokens(fact.get("subpackages"))
-    elif need_fts and domain == "security":
-        fact = _decode_fact_object(raw_json, pkg_id, domain)
-        fields["advisory_ids"] = _join_string_tokens(fact.get("advisory_ids"))
-    return state
+) -> tuple[str, str | None]:
+    """Keep the observed latest release, but only authorize a current upgrade candidate."""
+    if version is None:
+        return "untracked", None
+    fact = _decode_fact_object(version["fact_json"], pkg["pkg_id"], "upstream_version")
+    fields["upstream_version"] = _clean_fact_str(fact.get("latest_version"))
+    if need_fts:
+        fields["upstream_id"] = _clean_fact_str(fact.get("upstream_id")) or ""
+    state = str(version["fact_state"])
+    if state in {"current", "changed", "outdated", "ahead"} and any(
+        key in fact and fact[key] != pkg[key] for key in ("spec_commit", "packaged_version")
+    ):
+        return "unknown", None
+    if state == "outdated" and not version["changed_input"]:
+        return state, fields["upstream_version"]
+    return state, None
 
 
 def _build_projection_row(
     pkg_row: sqlite3.Row,
-    pkg_obs: Sequence[sqlite3.Row],
+    pkg_obs: Mapping[str, sqlite3.Row],
     pkg_builds: Mapping[str, str],
     rev_count: int,
     ts: int,
@@ -311,19 +341,20 @@ def _build_projection_row(
     has_check_error = 0
     stale_candidates: list[int] = []
     extracted: dict[str, str | None] = {
-        "subpackages": "",
         "upstream_id": "",
-        "advisory_ids": "",
         "upstream_version": None,
     }
     domain_summaries: dict[str, dict[str, Any]] = {}
 
-    for obs in pkg_obs:
-        domain = str(obs["domain"])
-        if domain == "requires":
-            fact_state = _requires_projection(pkg_row, obs, pkg_obs)
-        else:
-            fact_state = _project_observation(pkg_row, obs, need_fts=need_fts, fields=extracted)
+    version_state, candidate = _version_projection(
+        pkg_row, pkg_obs.get("upstream_version"), extracted, need_fts=need_fts
+    )
+    for domain, obs in pkg_obs.items():
+        fact_state = str(obs["fact_state"])
+        if domain in {"requires", "upstream_requirements"}:
+            fact_state = _dependency_projection(pkg_row, obs, pkg_obs, candidate)
+        elif domain == "upstream_version":
+            fact_state = version_state
         check_state = str(obs["check_state"])
         stale_at = None if obs["stale_at"] is None else int(obs["stale_at"])
 
@@ -370,6 +401,7 @@ def _build_projection_row(
         col_states["license_state"],
         col_states["yanked_state"],
         col_states["requires_state"],
+        col_states["upstream_requirements_state"],
         rev_count,
         has_active_obs,
         has_check_error,
@@ -382,9 +414,9 @@ def _build_projection_row(
     return proj_tuple, (
         pkg_id,
         name,
-        extracted["subpackages"] or "",
+        _fts_tokens(pkg_obs.get("rpm_spec"), "subpackages"),
         extracted["upstream_id"] or "",
-        extracted["advisory_ids"] or "",
+        _fts_tokens(pkg_obs.get("security"), "advisory_ids"),
     )
 
 
@@ -419,18 +451,21 @@ def _materialize_chunk(
     rev_counts = query_reverse_dep_counts(conn, sorted(recount)) if recount else {}
     rev_count_computed_pkgs.update(recount)
 
-    # Read only the dependency fact's SPEC anchor, not its (possibly long) issue lists.
+    # Read only dependency anchors, not the (possibly long) issue lists.
     payloads = tuple(FTS_BEARING_DOMAINS) if rebuild_fts else ("upstream_version",)
-    obs_by_pkg: dict[int, list[sqlite3.Row]] = defaultdict(list)
+    obs_by_pkg: dict[int, dict[str, sqlite3.Row]] = defaultdict(dict)
     for row in conn.execute(
         f"SELECT pkg_id, domain, fact_state, check_state, stale_at, "
-        "CASE WHEN domain = 'requires' THEN json_extract(fact_json, '$.spec_commit') END anchor, "
+        "CASE WHEN domain IN ('requires', 'upstream_requirements') "
+        "THEN json_extract(fact_json, '$.spec_commit') END anchor, "
+        "CASE WHEN domain = 'upstream_requirements' "
+        "THEN json_extract(fact_json, '$.upgrade.version') END candidate, "
         "attempt_fingerprint != input_fingerprint AS changed_input, "
         f"CASE WHEN domain IN ({','.join('?' * len(payloads))}) THEN fact_json END AS fact_json "
         f"FROM observations WHERE pkg_id IN ({placeholders}) ORDER BY pkg_id, domain",
         (*payloads, *params),
     ):
-        obs_by_pkg[int(row["pkg_id"])].append(row)
+        obs_by_pkg[int(row["pkg_id"])][str(row["domain"])] = row
 
     builds_by_pkg = read_package_builds(conn, chunk_ids)
     proj_rows: list[tuple[Any, ...]] = []
@@ -439,7 +474,7 @@ def _materialize_chunk(
         pid = int(pkg_row["pkg_id"])
         p_tuple, f_tuple = _build_projection_row(
             pkg_row,
-            obs_by_pkg.get(pid, ()),
+            obs_by_pkg.get(pid, {}),
             builds_by_pkg.get(pid, {}),
             rev_counts.get(pid, 0) if pid in recount else pkg_row["reverse_dep_count"],
             ts,
@@ -760,7 +795,7 @@ def _check_batch(
     check_upstream_keys(upstream)
     if publication is None:
         return
-    if not isinstance(publication, VersionPoll) and any(
+    if not isinstance(publication, (VersionPoll, UpstreamRequirementsPoll)) and any(
         w.stream_id != publication.stream_id for w in chain(sources, builds, observations)
     ):
         raise StorageError("cross-stream publication")
@@ -788,7 +823,7 @@ def read_synced_head(
 
 
 def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: int) -> None:
-    if isinstance(publication, (VersionPoll, RequiresEval)):
+    if isinstance(publication, (VersionPoll, RequiresEval, UpstreamRequirementsPoll)):
         if read_meta_state(conn).revision != publication.revision:
             raise StalePublicationError("database changed during collection; rerun the pass")
         return
@@ -821,7 +856,9 @@ def commit_package_batch(
     has_non_obs = bool(
         sources
         or upstream_evidence
-        or isinstance(publication, (SpecInventory, VersionPoll, RequiresEval))
+        or isinstance(
+            publication, (SpecInventory, VersionPoll, RequiresEval, UpstreamRequirementsPoll)
+        )
     )
     if not (has_non_obs or builds or observations):
         return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, 0)

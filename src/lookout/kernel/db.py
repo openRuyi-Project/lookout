@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 SQL_CHUNK_SIZE: Final[int] = 500
 
 _REQUIRED_SCHEMA: Final[frozenset[tuple[str, str]]] = frozenset(
@@ -195,6 +195,7 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         license_state       TEXT NOT NULL,
         yanked_state        TEXT NOT NULL,
         requires_state      TEXT NOT NULL,
+        upstream_requirements_state TEXT NOT NULL,
         reverse_dep_count   INTEGER NOT NULL DEFAULT 0 CHECK (reverse_dep_count >= 0),
         has_active_observation INTEGER NOT NULL DEFAULT 0 CHECK (has_active_observation IN (0, 1)),
         has_check_error     INTEGER NOT NULL DEFAULT 0 CHECK (has_check_error IN (0, 1)),
@@ -216,6 +217,10 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
     "CREATE INDEX idx_proj_license ON package_projection (stream_id, license_state)",
     "CREATE INDEX idx_proj_yanked ON package_projection (stream_id, yanked_state)",
     "CREATE INDEX idx_proj_requires ON package_projection (stream_id, requires_state)",
+    (
+        "CREATE INDEX idx_proj_upstream_requirements "
+        "ON package_projection (stream_id, upstream_requirements_state)"
+    ),
     "CREATE INDEX idx_proj_buildsystem ON package_projection (stream_id, buildsystem)",
     (
         "CREATE INDEX idx_proj_check ON package_projection "

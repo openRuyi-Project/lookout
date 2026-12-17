@@ -332,10 +332,12 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
                 INSERT INTO package_projection (
                     pkg_id, stream_id, name, name_sort, source_state, build_state,
                     version_state, security_state, eol_state, license_state,
-                    yanked_state, requires_state, min_stale_at, updated_at, summary_json
+                    yanked_state, requires_state, upstream_requirements_state,
+                    min_stale_at, updated_at, summary_json
                 ) VALUES (
                     9, 'creek', 'zlib', 'zlib', 'ok', 'succeeded',
-                    'current', 'clean', 'active', 'ok', 'ok', 'satisfied', 5000, 220, '{}'
+                    'current', 'clean', 'active', 'ok', 'ok', 'satisfied',
+                    'not_applicable', 5000, 220, '{}'
                 )
                 """
             )
@@ -364,10 +366,12 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
                 INSERT INTO package_projection (
                     pkg_id, stream_id, name, name_sort, source_state, build_state,
                     version_state, security_state, eol_state, license_state,
-                    yanked_state, requires_state, min_stale_at, updated_at, summary_json
+                    yanked_state, requires_state, upstream_requirements_state,
+                    min_stale_at, updated_at, summary_json
                 ) VALUES (
                     10, '2027', 'openssl', 'openssl', 'ok', 'succeeded',
-                    'current', 'clean', 'active', 'ok', 'ok', 'satisfied', 3000, 220, '{}'
+                    'current', 'clean', 'active', 'ok', 'ok', 'satisfied',
+                    'not_applicable', 3000, 220, '{}'
                 )
                 """
             )

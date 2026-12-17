@@ -55,7 +55,8 @@ _SORT_ORDERS: Final[frozenset[str]] = frozenset({"name", "impact"})
 _ITEM_SELECT_COLUMNS: Final[str] = (
     "p.pkg_id, p.stream_id, p.name, p.buildsystem, p.source_state, p.build_state, "
     "p.version_state, p.security_state, p.eol_state, p.license_state, p.yanked_state, "
-    "p.requires_state, p.reverse_dep_count, p.has_active_observation, p.has_check_error, "
+    "p.requires_state, p.upstream_requirements_state, p.reverse_dep_count, "
+    "p.has_active_observation, p.has_check_error, "
     "p.min_stale_at, p.updated_at, p.summary_json"
 )
 
@@ -221,6 +222,7 @@ class ProjectedPackageRow:
     license_state: str
     yanked_state: str
     requires_state: str
+    upstream_requirements_state: str
     reverse_dep_count: int
     has_active_observation: bool
     has_check_error: bool

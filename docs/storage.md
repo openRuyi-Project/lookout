@@ -149,6 +149,7 @@ authority over the database. It is not an ordered script of edits.
 | `ObsPoll(stream_id, catalog)` | OBS checkpoints, full target snapshots and `obs_build` observations | A fresh fact requires its snapshot. A missing target in that snapshot is removed. No package is retired. |
 | `VersionPoll(revision, stream_ids)` | Shared `upstream_version` evidence and package observations on selected streams | No inventory edits. A changed revision invalidates the in-flight batch. |
 | `RequiresEval(stream_id, revision)` | Only `requires` observations on that stream | Any intervening write invalidates the batch, including provider-only changes. |
+| `UpstreamRequirementsPoll(revision, stream_ids)` | Shared `upstream_requirements` release metadata and per-stream package observations | No inventory edits. A changed revision invalidates the in-flight batch. |
 | No publication | Trusted local writes, including partial target updates and other domains | No authority to prune a stream or advance Git HEAD. Not a substitute for a collector's scope. |
 
 * A version batch reads authorized inventories and cached tracks at one revision.
@@ -360,3 +361,24 @@ Because a package can be both `error` (`degraded`) and `stale`, and unprobed pac
 * Normal links and forms need no JavaScript. A client sending `HX-Request: true`
   receives the results fragment, except on history restore. The distribution does
   not bundle an htmx client.
+
+## PyPI release comparison
+
+The release cache holds stream-independent declarations. A package fact stores
+the mapping fingerprint and each applicable or unresolved assessment in
+`current.assessments` and `upgrade.assessments`. Successful rows retain their
+constraint and observed version, not just a count. This changes the unreleased
+M3.2 fact format. Start a new database for this build and recollect. Keep any
+old database separately. No schema migration or historical import is implied.
+
+A new SPEC commit or a different candidate makes an old affirmative or negative
+upgrade decision `unknown` in both the indexed projection and the summary.
+The detail API preserves the old fact and flags it as
+`upstream_requirements_historical`. List facets describe the last published
+projection, not a live re-evaluation of changed configuration. Consult collection
+health for expiry. Recollect after rule changes.
+
+The release retry clock belongs to the shared release, not the package.
+Re-reading the same failure during backoff must not advance the revision.
+The CLI reports `degraded_packages` per stream, including cached errors. Counts
+of touched releases from different streams are not additive HTTP request counts.
