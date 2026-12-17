@@ -37,6 +37,13 @@ from lookout.domains.rpm_spec.collector import (
     SpecCollectionSummary,
     collect_stream_specs,
 )
+from lookout.domains.upstream_requirements.collector import (
+    PyPiTransport,
+    UpstreamRequirementsCollectError,
+    UpstreamRequirementsCollectionSummary,
+    UrllibPyPiClient,
+    collect_upstream_requirements,
+)
 from lookout.domains.upstream_version.collector import (
     NvcheckerRunner,
     TrackRunner,
@@ -69,6 +76,8 @@ class StreamCollectReport:
     upstream_version_error: str | None = None
     requires: RequiresCollectionSummary | None = None
     requires_error: str | None = None
+    upstream_requirements: UpstreamRequirementsCollectionSummary | None = None
+    upstream_requirements_error: str | None = None
 
     @property
     def has_stage_error(self) -> bool:
@@ -77,6 +86,7 @@ class StreamCollectReport:
             or self.obs_build_error is not None
             or self.upstream_version_error is not None
             or self.requires_error is not None
+            or self.upstream_requirements_error is not None
         )
 
 
@@ -103,6 +113,7 @@ def _public_fields(value: object) -> dict[str, object]:
             ObsCollectionSummary,
             VersionCollectionSummary,
             RequiresCollectionSummary,
+            UpstreamRequirementsCollectionSummary,
         ),
     ):
         payload = {
@@ -161,6 +172,7 @@ def _collect_one_stream(
                 skipped,
                 upstream_version_error=skipped,
                 requires_error=skipped,
+                upstream_requirements_error=skipped,
             )
 
     obs = None
@@ -239,6 +251,35 @@ def _attach_requires(
     return tuple(merged)
 
 
+def _attach_upstream_requirements(
+    writer: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    reports: Sequence[StreamCollectReport],
+    pypi_client_factory: Callable[[], PyPiTransport],
+) -> tuple[StreamCollectReport, ...]:
+    authorized = [r.stream_id for r in reports if r.upstream_requirements_error is None]
+    if not authorized:
+        return tuple(reports)
+    try:
+        summaries = collect_upstream_requirements(
+            writer, catalog, pypi_client_factory(), stream_ids=authorized
+        )
+    except UpstreamRequirementsCollectError as err:
+        err_text = str(err)
+        return tuple(
+            replace(r, upstream_requirements_error=err_text)
+            if r.upstream_requirements_error is None
+            else r
+            for r in reports
+        )
+    return tuple(
+        replace(item, upstream_requirements=summaries[item.stream_id])
+        if item.stream_id in summaries
+        else item
+        for item in reports
+    )
+
+
 def collect_once(
     manager: CatalogManager,
     *,
@@ -246,6 +287,7 @@ def collect_once(
     sandbox_factory: Callable[[], AbstractContextManager[SandboxPool]] = SandboxPool,
     obs_client_factory: Callable[[str], ObsTransport] = UrllibObsClient,
     version_runner_factory: Callable[[], TrackRunner] = NvcheckerRunner,
+    pypi_client_factory: Callable[[], PyPiTransport] = UrllibPyPiClient,
 ) -> CollectRunReport:
     """Synchronize catalog streams, run SPEC, OBS, and version passes, and drain dirty edges."""
     catalog = manager.current
@@ -270,6 +312,7 @@ def collect_once(
         )
         drained = drain_pending_requires(writer)
         reports = _attach_requires(writer, catalog, reports)
+        reports = _attach_upstream_requirements(writer, catalog, reports, pypi_client_factory)
         meta = read_meta_state(writer)
 
     return CollectRunReport(
@@ -294,6 +337,7 @@ def run(manager: CatalogManager, args: argparse.Namespace) -> int:
             ("obs_build", item.obs_build_error),
             ("upstream_version", item.upstream_version_error),
             ("requires", item.requires_error),
+            ("upstream_requirements", item.upstream_requirements_error),
         ):
             if error is not None:
                 print(f"error: [{item.stream_id}/{domain}] {error}", file=sys.stderr)

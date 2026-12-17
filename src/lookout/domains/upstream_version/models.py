@@ -187,6 +187,13 @@ class UpstreamVersionFact:
             raise ValueError(f"unsupported UpstreamVersionFact.fact_state {self.fact_state!r}")
         object.__setattr__(self, "watches", tuple(self.watches))
 
+    def matches_comparison(self, policy: PackagePolicy, track: VersionTrack | None) -> bool:
+        """A reused track ID need not refer to the same upstream."""
+        return (
+            self.comparison_track == policy.comparison_track
+            and self.comparison_track_fingerprint == (track.fingerprint if track else None)
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class VersionStatusMeta:
