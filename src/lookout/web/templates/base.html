@@ -12,6 +12,15 @@ SPDX-License-Identifier: MulanPSL-2.0
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="openRuyi Lookout package engineering observatory">
     <meta name="keywords" content="openRuyi, RPM, OBS, RISC-V, package observatory">
+    {% set brand_mark -%}
+      <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="5" fill="#122438" />
+        <path d="M1 26 13 6 19 16 16 21 13 16 7 26Z" fill="#68e6bd" />
+        <path d="M12 26 22 10 32 26H26L22 19 18 26Z" fill="white" />
+        <circle cx="22" cy="5" r="2.5" fill="#68e6bd" />
+      </svg>
+    {%- endset %}
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{{ brand_mark | urlencode }}">
     <title>{% block title %}openRuyi Lookout{% endblock %}</title>
     {% include "_theme.html" %}
   </head>
@@ -27,11 +36,7 @@ SPDX-License-Identifier: MulanPSL-2.0
       <div class="wrap">
         <div class="topline">
           <a class="identity" href="/" aria-label="openRuyi Lookout">
-            <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
-              <path d="M1 26 13 6 19 16 16 21 13 16 7 26Z" fill="#68e6bd" />
-              <path d="M12 26 22 10 32 26H26L22 19 18 26Z" fill="white" />
-              <circle cx="22" cy="5" r="2.5" fill="#68e6bd" />
-            </svg>
+            {{ brand_mark }}
             <span>openRuyi</span> Lookout
           </a>
           {% if detail is defined or view is defined %}
