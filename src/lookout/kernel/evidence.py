@@ -242,8 +242,8 @@ class ObservationWrite:
         }
         if shape not in allowed:
             raise StorageError(f"invalid payload/error combination for {self.kind!r} observation")
-        if self.retain_prior_fact and self.kind != "failed":
-            raise StorageError("retain_prior_fact is only valid for failed observations")
+        if self.retain_prior_fact and self.kind not in {"failed", "inactive"}:
+            raise StorageError("retain_prior_fact requires a failed or inactive observation")
         if self.error is not None:
             object.__setattr__(self, "error", require_token(self.error, "error"))
         if self.kind == "fresh" and self.fact_json is not None:
@@ -366,8 +366,9 @@ class ObservationWrite:
         input_fingerprint: str,
         next_due_at: int,
         fact_state: str | None = None,
+        retain_prior_fact: bool = False,
     ) -> ObservationWrite:
-        """Build an untracked or policy-disabled observation row with no staleness deadline."""
+        """Suppress scheduling, optionally keeping the last fact as history."""
         return cls(
             stream_id,
             name,
@@ -380,6 +381,7 @@ class ObservationWrite:
             None,
             None,
             state,
+            retain_prior_fact=retain_prior_fact,
         )
 
 
@@ -614,6 +616,17 @@ def apply_observation_write(
         state = "error"
     elif write.kind == "inactive":
         state = write.inactive_state
+        if write.retain_prior_fact and conn.execute(
+            """
+            UPDATE observation_checks
+            SET check_state = ?, fact_state = ?, attempt_fingerprint = ?, last_attempt_at = ?,
+                next_due_at = ?, stale_at = NULL, stale_after_sec = 0, failure_count = 0,
+                last_error = NULL
+            WHERE pkg_id = ? AND domain = ? AND observed_at IS NOT NULL
+            """,
+            (state, write.fact_state, write.input_fingerprint, ts, write.next_due_at, *key),
+        ).rowcount:
+            return False
     else:
         state = write.fresh_check_state
 
