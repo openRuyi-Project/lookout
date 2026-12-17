@@ -25,8 +25,14 @@ from lookout.config._common import (
     require_table,
     validate_package_name,
 )
+from lookout.config.dependencies import (
+    EMPTY_DEPENDENCIES,
+    DependencyConfig,
+    parse_dependencies,
+)
 from lookout.config.overlay import (
     filter_enabled_streams,
+    merge_dependency_tables,
     merge_package_tables,
     merge_stream_tables,
     validate_overlay_sections,
@@ -38,7 +44,9 @@ from lookout.config.versions import VersionTrack, apply_version_overrides, parse
 _STREAMS_FILE = "streams.toml"
 _VERSIONS_FILE = "versions.toml"
 _PACKAGES_FILE = "packages.toml"
-CATALOG_FILENAMES = (_STREAMS_FILE, _VERSIONS_FILE, _PACKAGES_FILE)
+_DEPENDENCIES_FILE = "dependencies.toml"
+_REQUIRED_CATALOG_FILENAMES = (_STREAMS_FILE, _VERSIONS_FILE, _PACKAGES_FILE)
+CATALOG_FILENAMES = (*_REQUIRED_CATALOG_FILENAMES, _DEPENDENCIES_FILE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +72,7 @@ class ResolvedCatalog:
     track_options: Mapping[str, ScalarValue]
     catalog_digest: str
     declarations: CatalogDeclarations = field(repr=False, compare=False)
+    dependencies: DependencyConfig = EMPTY_DEPENDENCIES
 
     def active_watches(self, policy: PackagePolicy) -> tuple[VersionTrack, ...]:
         """Resolve each available watch once, in declared order."""
@@ -97,9 +106,10 @@ class BaseCatalog:
     catalog: ResolvedCatalog
     raw_streams: Mapping[str, Any]
     raw_packages: Mapping[str, Any]
+    raw_dependencies: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     source_dir: Path | None = None
     raw_digest: bytes = b""
-    stamps: tuple[tuple[int, ...], ...] = ()
+    stamps: tuple[tuple[int, ...] | None, ...] = ()
 
 
 def _file_stamp(path: Path) -> tuple[int, ...]:
@@ -112,6 +122,15 @@ def _file_stamp(path: Path) -> tuple[int, ...]:
     if not stat.S_ISREG(info.st_mode):
         raise ConfigError(f"{path}: expected a regular file")
     return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _optional_file_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        return _file_stamp(path)
+    except ConfigError as err:
+        if isinstance(err.__cause__, FileNotFoundError):
+            return None
+        raise
 
 
 def read_regular_bytes(path: Path) -> bytes:
@@ -208,6 +227,7 @@ def assemble_resolved_catalog(
     track_options: Mapping[str, ScalarValue],
     *,
     declarations: CatalogDeclarations | None = None,
+    dependencies: DependencyConfig = EMPTY_DEPENDENCIES,
 ) -> ResolvedCatalog:
     """Compute the top-level catalog digest and wrap entity mappings in read-only views.
 
@@ -215,6 +235,7 @@ def assemble_resolved_catalog(
     """
     catalog_digest = canonical_digest(
         {
+            "dependencies": dependencies.fingerprint,
             "packages": {pkg: policy.fingerprint for pkg, policy in packages.items()},
             "streams": {sid: stream.fingerprint for sid, stream in streams.items()},
             "track_options": track_options,
@@ -228,6 +249,7 @@ def assemble_resolved_catalog(
         track_options=_read_only_view(track_options),
         catalog_digest=catalog_digest,
         declarations=declarations or CatalogDeclarations(MappingProxyType({}), tracks.keys()),
+        dependencies=dependencies,
     )
 
 
@@ -236,9 +258,11 @@ def decode_base_catalog(
     raw_versions: Mapping[str, Any],
     raw_packages: Mapping[str, Any],
     *,
+    raw_dependencies: Mapping[str, Any] = MappingProxyType({}),
     streams_source: Path | str = _STREAMS_FILE,
     versions_source: Path | str = _VERSIONS_FILE,
     packages_source: Path | str = _PACKAGES_FILE,
+    dependencies_source: Path | str = _DEPENDENCIES_FILE,
     source_dir: Path | None = None,
     raw_digest: bytes = b"",
 ) -> BaseCatalog:
@@ -246,6 +270,7 @@ def decode_base_catalog(
     streams = parse_streams(raw_streams, streams_source)
     tracks, track_options = parse_versions(raw_versions, versions_source)
     packages = parse_packages(raw_packages, packages_source)
+    dependencies = parse_dependencies(raw_dependencies, dependencies_source)
     validate_declared_policies(packages, raw_packages, streams, tracks, packages_source)
     declarations = CatalogDeclarations(
         MappingProxyType({k: canonical_json(v) for k, v in raw_packages.items()}),
@@ -253,10 +278,16 @@ def decode_base_catalog(
     )
     return BaseCatalog(
         catalog=assemble_resolved_catalog(
-            streams, packages, tracks, track_options, declarations=declarations
+            streams,
+            packages,
+            tracks,
+            track_options,
+            declarations=declarations,
+            dependencies=dependencies,
         ),
         raw_streams=_read_only_view(raw_streams),
         raw_packages=_read_only_view(raw_packages),
+        raw_dependencies=_read_only_view(raw_dependencies),
         source_dir=source_dir,
         raw_digest=raw_digest,
     )
@@ -279,13 +310,23 @@ def apply_overlay(
     patch_streams = section("streams")
     patch_versions = section("versions")
     patch_packages = section("packages")
-    if not any((patch_streams, patch_versions, patch_packages, enabled_streams is not None)):
+    patch_dependencies = section("dependencies")
+    if not any(
+        (
+            patch_streams,
+            patch_versions,
+            patch_packages,
+            patch_dependencies,
+            enabled_streams is not None,
+        )
+    ):
         return base.catalog
 
     cat = base.catalog
     all_streams = cat.streams
     packages = cat.packages
     tracks, track_options = cat.tracks, cat.track_options
+    dependencies = cat.dependencies
 
     if patch_streams:
         all_streams = parse_streams(
@@ -305,10 +346,38 @@ def apply_overlay(
             merge_package_tables(base.raw_packages, patch_packages), source_ctx
         )
         validate_declared_policies(packages, patch_packages, all_streams, tracks, source_ctx)
+    if patch_dependencies:
+        dependencies = parse_dependencies(
+            merge_dependency_tables(base.raw_dependencies, patch_dependencies), source_ctx
+        )
 
     return assemble_resolved_catalog(
-        streams, packages, tracks, track_options, declarations=cat.declarations
+        streams,
+        packages,
+        tracks,
+        track_options,
+        declarations=cat.declarations,
+        dependencies=dependencies,
     )
+
+
+def _catalog_stamps(paths: Mapping[str, Path]) -> tuple[tuple[int, ...] | None, ...]:
+    return (
+        *(_file_stamp(paths[name]) for name in _REQUIRED_CATALOG_FILENAMES),
+        _optional_file_stamp(paths[_DEPENDENCIES_FILE]),
+    )
+
+
+def _hash_catalog_buffers(buffers: Mapping[str, bytes | None]) -> bytes:
+    hasher = hashlib.sha256()
+    for buf in buffers.values():
+        if buf is None:
+            hasher.update(b"\x00")
+        else:
+            hasher.update(b"\x01")
+            hasher.update(len(buf).to_bytes(8, "big"))
+            hasher.update(buf)
+    return hasher.digest()
 
 
 def load_base_catalog(
@@ -318,30 +387,39 @@ def load_base_catalog(
 ) -> BaseCatalog:
     """Reuse unchanged local files. A new publication must pass the byte check."""
     paths = {name: catalog_dir / name for name in CATALOG_FILENAMES}
-    stamps = tuple(map(_file_stamp, paths.values()))
+    stamps = _catalog_stamps(paths)
     if cached is not None and cached.source_dir == catalog_dir and cached.stamps == stamps:
         return cached
 
-    buffers = {name: read_regular_bytes(path) for name, path in paths.items()}
-    if stamps != tuple(map(_file_stamp, paths.values())):
+    buffers: dict[str, bytes | None] = {
+        name: read_regular_bytes(paths[name]) for name in _REQUIRED_CATALOG_FILENAMES
+    }
+    buffers[_DEPENDENCIES_FILE] = (
+        read_regular_bytes(paths[_DEPENDENCIES_FILE]) if stamps[-1] is not None else None
+    )
+    if stamps != _catalog_stamps(paths):
         raise ConfigError(f"{catalog_dir}: catalog changed during read")
-    hasher = hashlib.sha256()
-    for buf in buffers.values():
-        hasher.update(len(buf).to_bytes(8, "big"))
-        hasher.update(buf)
-    raw_digest = hasher.digest()
+    raw_digest = _hash_catalog_buffers(buffers)
 
     if cached is not None and cached.source_dir == catalog_dir and cached.raw_digest == raw_digest:
         return replace(cached, stamps=stamps)
 
-    tables = {name: parse_toml_bytes(buf, catalog_dir / name) for name, buf in buffers.items()}
+    raw_streams = parse_toml_bytes(buffers[_STREAMS_FILE] or b"", paths[_STREAMS_FILE])
+    raw_versions = parse_toml_bytes(buffers[_VERSIONS_FILE] or b"", paths[_VERSIONS_FILE])
+    raw_packages = parse_toml_bytes(buffers[_PACKAGES_FILE] or b"", paths[_PACKAGES_FILE])
+    dep_buf = buffers[_DEPENDENCIES_FILE]
+    raw_dependencies: Mapping[str, Any] = (
+        parse_toml_bytes(dep_buf, paths[_DEPENDENCIES_FILE]) if dep_buf is not None else {}
+    )
     base = decode_base_catalog(
-        tables[_STREAMS_FILE],
-        tables[_VERSIONS_FILE],
-        tables[_PACKAGES_FILE],
-        streams_source=catalog_dir / _STREAMS_FILE,
-        versions_source=catalog_dir / _VERSIONS_FILE,
-        packages_source=catalog_dir / _PACKAGES_FILE,
+        raw_streams,
+        raw_versions,
+        raw_packages,
+        raw_dependencies=raw_dependencies,
+        streams_source=paths[_STREAMS_FILE],
+        versions_source=paths[_VERSIONS_FILE],
+        packages_source=paths[_PACKAGES_FILE],
+        dependencies_source=paths[_DEPENDENCIES_FILE],
         source_dir=catalog_dir,
         raw_digest=raw_digest,
     )

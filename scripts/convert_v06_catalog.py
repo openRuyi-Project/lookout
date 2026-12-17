@@ -124,6 +124,11 @@ def _translate_packages(
                 watch = parse_tuple(entry.get("watch", []), f"{context}.watch", validate_track_id)
                 if previous not in watch:
                     entry["watch"] = [*watch, previous]
+        raw_monitors = entry.get("monitors")
+        if isinstance(raw_monitors, dict) and "requires" in raw_monitors:
+            monitors = dict(require_table(entry["monitors"], f"{context}.monitors"))
+            monitors["upstream_requirements"] = monitors.pop("requires")
+            entry["monitors"] = monitors
         translated[name] = entry
     return translated
 

@@ -41,7 +41,7 @@ go-github-go-task-slim-sprig-v3 = {compare = "go-github-go-task-slim-sprig-v3@co
 go-github-google-martian-v3 = {compare = "go-github-google-martian-v3@commits", watch = ["go-github-google-martian-v3"], monitors = {security = {ecosystem = "Go", name = "github.com/google/martian/v3"}}}
 go-github-googleapis-gax-go-v2 = {compare = "go-github-googleapis-gax-go-v2@commits", watch = ["go-github-googleapis-gax-go-v2"], monitors = {security = {ecosystem = "Go", name = "github.com/googleapis/gax-go/v2"}}}
 go-github-gorilla-websocket = {compare = "go-github-gorilla-websocket@commits", watch = ["go-github-gorilla-websocket"], monitors = {security = {ecosystem = "Go", name = "github.com/gorilla/websocket"}}}
-go-github-hashicorp-go-secure-stdlib = {monitors = {requires = {go = {include = [{module = "github.com/hashicorp/go-secure-stdlib/strutil", from_module = "github.com/hashicorp/go-secure-stdlib/parseutil", path = "strutil"}]}}}}
+go-github-hashicorp-go-secure-stdlib = {monitors = {upstream_requirements = {go = {include = [{module = "github.com/hashicorp/go-secure-stdlib/strutil", from_module = "github.com/hashicorp/go-secure-stdlib/parseutil", path = "strutil"}]}}}}
 go-github-jlaffaye-ftp = {compare = "go-github-jlaffaye-ftp@commits", watch = ["go-github-jlaffaye-ftp"], monitors = {security = {ecosystem = "Go", name = "github.com/jlaffaye/ftp"}}}
 go-github-minio-kms-go-kms = {compare = false, watch = ["go-github-minio-kms-go-kms"]}
 go-github-modern-go-reflect2 = {compare = "go-github-modern-go-reflect2@commits", watch = ["go-github-modern-go-reflect2"], monitors = {security = {ecosystem = "Go", name = "github.com/modern-go/reflect2"}}}

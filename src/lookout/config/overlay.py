@@ -12,7 +12,7 @@ from typing import Any
 from lookout.config._common import ConfigError, is_table, reject_unknown_keys
 from lookout.config.packages import merge_policy_fields
 
-_OVERLAY_KEYS = frozenset({"runtime", "streams", "packages", "versions"})
+_OVERLAY_KEYS = frozenset({"runtime", "streams", "packages", "versions", "dependencies"})
 
 
 def validate_overlay_sections(overlay_raw: Mapping[str, Any], source_ctx: str) -> None:
@@ -79,6 +79,21 @@ def merge_package_tables(
 ) -> dict[str, Any]:
     """Merge raw [packages.<pkg>] overrides while replacing touched monitors atomically."""
     return _merge_table_map(base_packages, patch_packages, _merge_package_entry)
+
+
+def merge_dependency_tables(
+    base_deps: Mapping[str, Any],
+    patch_deps: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Merge raw [dependencies] tables for package mappings and PEP 508 environments."""
+    combined = {**base_deps, **patch_deps}
+    base_pkgs, patch_pkgs = base_deps.get("packages"), patch_deps.get("packages")
+    if is_table(base_pkgs) and is_table(patch_pkgs):
+        combined["packages"] = {**base_pkgs, **patch_pkgs}
+    base_envs, patch_envs = base_deps.get("environments"), patch_deps.get("environments")
+    if is_table(base_envs) and is_table(patch_envs):
+        combined["environments"] = _merge_table_map(base_envs, patch_envs, _shallow_merge)
+    return combined
 
 
 def filter_enabled_streams[V](

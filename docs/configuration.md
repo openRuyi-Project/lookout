@@ -177,10 +177,11 @@ lookout serve --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
   the database.
 * A pass publishes each SPEC inventory before polling OBS, probes due upstream
   version tracks once across authorized streams, drains queued capability
-  invalidations, and evaluates per-target direct RPM dependencies. A reader can
-  see the new SPEC and the previous build, version, or dependency evidence
-  together. Rerun `collect` after an interruption. Do not assume the entire pass
-  committed or rolled back as a unit.
+  invalidations, evaluates per-target direct RPM dependencies, and evaluates
+  upstream release requirement changes. A reader can see the new SPEC and the
+  previous build, version, or dependency evidence together. Rerun `collect`
+  after an interruption. Do not assume the entire pass committed or rolled back
+  as a unit.
 * If Git is offline, OBS and upstream version checks may still run against a
   previously published inventory for the same repository and branch. A new source
   has no such authority. Its first successful inventory must establish its own
@@ -248,6 +249,39 @@ isolated. The check runs locally against SQLite without external network request
 * Setting `monitors.requires = false` marks the package `untracked` and retains
   its previous verdict as history. Its own `Provides` remain available to other
   packages. Re-enabling the rule triggers a fresh evaluation.
+
+### Upstream release requirement checks
+
+`upstream_requirements` is separate from local RPM `requires` and can be disabled
+independently with `monitors.upstream_requirements = false`.
+
+* Raw release declarations are fetched once per exact `(ecosystem, name, version)`
+  and shared across streams in `upstream_evidence`. M3.2 covers PyPI JSON API
+  release metadata (`requires_python` and `requires_dist`) and does not unpack
+  wheels or build sdists.
+* PEP 508 markers are evaluated strictly via `Marker.evaluate_prepared` against
+  each target's architecture and the stream's observed `python` version, using
+  defaults from `dependencies.toml`. Missing environment variables produce
+  `unknown` instead of reading the host runtime.
+* The indexed `upstream_requirements_state` projection summarizes upgrade impact:
+  `compatible` (no new blockers), `blocked` (upgrade introduces unmet constraints),
+  `existing_gap` (existing gap persists), `clears_gap` (candidate resolves gap),
+  `unknown` (candidate fetch failed, unmapped, or incomplete marker),
+  `not_applicable` (no applicable upgrade candidate, including `compare = false`
+  or watch-only packages while still retaining current-release declarations), and
+  `untracked` (disabled by policy).
+* Use normalized PyPI keys such as `pypi.my-project`, not `pypi.My_Project`.
+  The exact release endpoint must return the requested project and equivalent
+  PEP 440 version. Missing or conflicting identity is a fetch error.
+* A blocker is new only if the same dependency on the same target did not
+  already fail. Missing baseline evidence cannot prove a new blocker.
+  A candidate timeout does not remove the current release's requirements.
+  Either fetch failure marks collection as degraded, independent of impact.
+  A false marker is outside the default installation, not a satisfied check.
+* Package mappings in `dependencies.toml` (`[packages]`, for example
+  `"pypi.torch" = "python-torch"`) and `[environments.pep508]` participate in
+  `catalog_digest`. Updating a mapping triggers local re-evaluation from cached
+  release declarations without external HTTP requests.
 
 ### Audit or convert v0.6 rules offline
 

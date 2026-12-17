@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+[packages]
+perl = "perl"
+python = "python"
+rust = "rust"
+"pypi.torch" = "python-torch"
+"pypi.torchvision" = "python-torchvision"
+"pypi.torchaudio" = "python-torchaudio"
+"pypi.wheel" = "python-wheel"
+"pypi.msgspec" = "python-msgspec"
+
+[environments.pep508]
+sys_platform = "linux"
+os_name = "posix"
+platform_system = "Linux"
+implementation_name = "cpython"
+platform_python_implementation = "CPython"
