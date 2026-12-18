@@ -87,13 +87,13 @@ SPDX-License-Identifier: MulanPSL-2.0
   .reset { color: var(--dim); padding: 7px }
   .controls { position: relative; border-bottom: 1px solid var(--line) }
   .presets { display: flex; flex-wrap: wrap; gap: 0 clamp(10px,1.6vw,26px); padding: 0 124px 0 16px }
-  .presets a, summary { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); font-size: 13px; font-weight: 580 }
+  .presets a, .filters summary { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); font-size: 13px; font-weight: 580 }
   .presets a { border-bottom: 3px solid transparent; padding: 10px 0; min-height: 44px }
   .presets [aria-current] { color: var(--accent); border-color: currentColor }
   .presets span { font-size: 12px; font-weight: 520; color: var(--dim) }
   .filter-grid a[aria-current], .chips a:not(:last-child) { background: var(--mint); color: var(--accent) }
   .filters summary { position: absolute; top: 6px; right: 16px; border: 1px solid var(--edge); border-radius: 4px; padding: 5px 10px }
-  summary::-webkit-details-marker { display:none }
+  .filters summary::-webkit-details-marker { display:none }
   .filters[open] summary,.filters summary:hover,.pager a:hover { background: var(--mint); color: var(--accent); border-color: currentColor }
   .filter-grid { display: grid; gap: 20px; grid-template-columns: repeat(auto-fit,minmax(min(180px,100%),1fr)); padding: 18px; background: var(--soft) }
   .filter-grid h2 { font-size: 14px; margin: 0 7px 5px }
@@ -149,6 +149,7 @@ SPDX-License-Identifier: MulanPSL-2.0
   .evidence + .evidence { margin-top: 12px }
   .evidence:has(h2:target) { border-color: var(--accent) }
   .evidence:has(h2:target) h2 { color: var(--accent) }
+  .evidence summary { margin-top: 14px; color: var(--accent) }
   .evidence p { margin: 10px 0; line-height: 1.7 }
   .table-box { overflow: auto }
   .evidence .table-box { margin-top: 14px; border: 1px solid var(--line); border-radius: 4px }

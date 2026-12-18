@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 
 from lookout.config import BuildTarget
 from lookout.domains.requires.models import (
+    MAX_RECORDED_ISSUES_PER_TARGET,
     DeclaredRequirement,
     ProvidedCapability,
     RequiresFact,
@@ -25,6 +26,7 @@ from lookout.domains.requires.models import (
     encode_requires_fact,
     evaluate_package_requires,
     evaluate_single_requirement,
+    evaluate_target_requires,
     parse_rpm_evr,
     rpm_constraints_satisfy,
 )
@@ -226,9 +228,9 @@ def test_package_aggregation_isolates_same_arch_targets_and_codec_validates_iden
             "rva20": {"cap": (ProvidedCapability("liba", "= 1"),)},
         },
     )
-    assert fact.fact_state == "unmet"
+    assert fact.fact_state == "conflict"
     assert fact.targets["rva23"].status == "satisfied"
-    assert fact.targets["rva20"].status == "unmet"
+    assert fact.targets["rva20"].status == "conflict"
     assert fact.targets["x86_64"].status == "not_applicable"
 
     encoded = encode_requires_fact(fact)
@@ -243,5 +245,21 @@ def test_package_aggregation_isolates_same_arch_targets_and_codec_validates_iden
             targets={"rva23": TargetRequiresSummary("rva20", "riscv64", "unknown")},
         )
     assert describe_requires_state("satisfied").kind == "ok"
-    assert describe_requires_state("unmet").kind == "error"
+    assert describe_requires_state("conflict").kind == "warn"
+    assert describe_requires_state("unmet").kind == "neutral"
     assert describe_requires_state("unexpected").text == "Unknown"
+
+
+def test_version_conflict_survives_truncated_spec_gaps() -> None:
+    cap = MAX_RECORDED_ISSUES_PER_TARGET
+    requirements = [DeclaredRequirement("requires_run", f"auto{i}") for i in range(cap)]
+    requirements.append(DeclaredRequirement("requires_build", "api", ">= 2"))
+    target = BuildTarget("rva23", "RVA23", "rva23", "riscv64")
+    missing = evaluate_target_requires(target, "ok", requirements, {})
+    conflict = evaluate_target_requires(
+        target, "ok", requirements, {"api": [ProvidedCapability("lib", "= 1")]}
+    )
+    assert missing.status == "unmet" and conflict.status == "conflict"
+    assert missing.unmet_count == conflict.unmet_count == cap + 1
+    assert len(conflict.unmet) == cap
+    assert conflict.unmet[0].candidate_providers == ("lib (= 1)",)

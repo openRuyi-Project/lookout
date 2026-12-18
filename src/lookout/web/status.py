@@ -6,12 +6,16 @@
 
 """Stream collection status, distinct from web process liveness and database readiness."""
 
+import re
+import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse
 
-from lookout.kernel import read_meta_state, read_tx
+from lookout.config import ResolvedCatalog
+from lookout.kernel import read_meta_state, read_published_head, read_tx
 from lookout.web.detail import DOMAIN_LABELS
 from lookout.web.listing import StreamTab, stream_tabs
 from lookout.web.packages import resolve_stream, resolve_theme
@@ -35,6 +39,42 @@ class DomainStatus:
 
 
 @dataclass(frozen=True, slots=True)
+class ProbeFailures:
+    source: str
+    reason: str
+    keys: int
+
+
+def _probe_failures(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog
+) -> tuple[ProbeFailures, ...]:
+    """Cache keys are shared by streams. Never echo diagnostics, payloads or URLs."""
+    counts: Counter[tuple[str, str]] = Counter()
+    for domain, key, fp, error in conn.execute(
+        "SELECT domain, subject_key, input_fingerprint, last_error FROM upstream_evidence "
+        "WHERE check_state IN ('error', 'degraded')"
+    ):
+        if domain == "upstream_version":
+            track = catalog.tracks.get(key)
+            if track is None or track.fingerprint != fp:
+                continue
+            source = track.source
+        elif domain == "upstream_requirements" and key.startswith("pypi:"):
+            source = "PyPI releases"
+        elif domain == "obs_build":
+            source = "OBS checkpoints"
+        else:
+            continue
+        category = re.fullmatch(
+            r"(?:nvchecker|PyPI) (HTTP [45][0-9]{2}|rate limited|(?:request )?timeout|"
+            r"no matching version|request failed)",
+            error or "",
+        )
+        counts[source, category[1] if category else "other"] += 1
+    return tuple(ProbeFailures(s, r, n) for (s, r), n in sorted(counts.items()))
+
+
+@dataclass(frozen=True, slots=True)
 class StatusView:
     """Distinct package counts for one stream and its recorded per-domain checks."""
 
@@ -44,6 +84,9 @@ class StatusView:
     stream_display_name: str
     stream_fingerprint: str | None
     git_head_commit: str | None
+    catalog_digest: str
+    inventory_published: bool
+    shared_probe_failures: tuple[ProbeFailures, ...]
     streams: tuple[StreamTab, ...]
     total: int
     active_packages: int
@@ -60,11 +103,8 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
     params = {"stream": selected.stream_id, "now": now}
     with state.reader() as conn, read_tx(conn):
         meta = read_meta_state(conn)
-        # The reader's catalog can be newer than the last published SPEC inventory.
-        source = conn.execute(
-            "SELECT stream_fingerprint, git_head_commit FROM streams WHERE stream_id = :stream",
-            params,
-        ).fetchone()
+        head = read_published_head(conn, catalog, selected.stream_id)
+        failures = _probe_failures(conn, catalog)
         counts = conn.execute(
             """
             SELECT count(*) AS total,
@@ -99,8 +139,11 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
         now=now,
         stream_id=selected.stream_id,
         stream_display_name=selected.display_name,
-        stream_fingerprint=source["stream_fingerprint"] if source else None,
-        git_head_commit=source["git_head_commit"] if source else None,
+        stream_fingerprint=selected.fingerprint if head else None,
+        git_head_commit=head,
+        inventory_published=head is not None,
+        catalog_digest=meta.catalog_digest,
+        shared_probe_failures=failures,
         streams=stream_tabs(catalog),
         domains=tuple(
             DomainStatus(label=DOMAIN_LABELS.get(row["domain"], str(row["domain"])), **row)

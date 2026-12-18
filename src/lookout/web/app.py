@@ -143,7 +143,7 @@ def _register_probe_routes(app: FastAPI) -> None:
 
     @app.get("/readyz", response_model=ReadinessStatus, responses={503: _PROBLEM})
     def readyz(request: Request) -> ReadinessStatus:
-        """Confirm read-only SQLite WAL connection and Schema v1 meta_state availability."""
+        """Confirm read-only SQLite WAL connection and meta_state availability."""
         state: _WebRuntimeState = request.app.state.lookout
         with state.reader() as conn:
             meta = read_meta_state(conn)
@@ -188,7 +188,7 @@ def create_app(
     _register_exception_handlers(app)
     _register_probe_routes(app)
     errors: dict[int | str, dict[str, object]] = {404: _PROBLEM, 422: _PROBLEM, 503: _PROBLEM}
-    app.include_router(packages_router, responses={304: {"description": "Not Modified"}, **errors})
+    app.include_router(packages_router, responses=errors)
     app.include_router(status_router, responses=errors)
 
     # FastAPI attaches additional response models to the success media type.

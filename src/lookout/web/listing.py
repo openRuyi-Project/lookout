@@ -23,6 +23,7 @@ from lookout.kernel import (
     SortOrder,
     StorageError,
     read_meta_state,
+    read_published_head,
     read_tx,
 )
 from lookout.kernel.query import PackageQuery
@@ -106,6 +107,7 @@ class PackageListView:
     total: int
     items: tuple[PackageListItem, ...]
     facet_counts: dict[str, dict[str, int]]
+    inventory_published: bool = False
 
 
 class _Summary(BaseModel):
@@ -157,6 +159,16 @@ def public_item(row: ProjectedPackageRow, stream: StreamConfig, bound: set[str])
     )
 
 
+def listing_targets(
+    conn: sqlite3.Connection, stream: StreamConfig, query: PackageQuery
+) -> set[str]:
+    bound = bound_build_targets(conn, stream)
+    for facet in query.filters.selections:
+        if facet.startswith("build:") and facet[6:] not in bound:
+            raise QueryError(f"unavailable build target {facet[6:]!r}")
+    return bound
+
+
 def listing_snapshot(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
@@ -172,10 +184,7 @@ def listing_snapshot(
     params = query.filters.to_select_params()
     with read_tx(conn):
         meta = read_meta_state(conn)
-        bound = bound_build_targets(conn, stream)
-        for facet in selections:
-            if facet.startswith("build:") and facet[6:] not in bound:
-                raise QueryError(f"unavailable build target {facet[6:]!r}")
+        bound = listing_targets(conn, stream, query)
         marker = stream_projection_stale_marker(conn, meta, query.stream_id, ts)
         etag = entity_tag(
             meta.revision,
@@ -192,10 +201,12 @@ def listing_snapshot(
         )
         if if_none_match_satisfied(if_none_match, etag):
             return etag, None
+        head = read_published_head(conn, catalog, query.stream_id)
         result = query.in_snapshot(conn, revision=meta.revision, now=ts)
 
     return etag, PackageListView(
         revision=result.revision,
+        inventory_published=head is not None,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
         streams=stream_tabs(catalog),
@@ -231,8 +242,8 @@ _QUEUES = (
     ("Build errors", "build", _BUILD_ERRORS),
     ("Blocked", "build", ("blocked",)),
     ("Upstream changes", "version", ("changed", "outdated")),
-    ("Unmet RPM deps", "requires", ("unmet",)),
     ("New upgrade gaps", "upstream_requirements", ("blocked",)),
+    ("SPEC conflicts", "requires", ("conflict",)),
 )
 
 
@@ -317,7 +328,7 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
         "facet_groups": [
             (facet, facet_options(facet, buckets))
             for facet, buckets in sorted(view.facet_counts.items())
-            if buckets
+            if buckets and (facet in view.selections or buckets.keys() != {"untracked"})
         ],
         "active_chips": [
             ActiveFilterChip(key, value, removal[f"{key}={value}"])

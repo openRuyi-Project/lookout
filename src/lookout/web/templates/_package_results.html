@@ -7,14 +7,11 @@ SPDX-License-Identifier: MulanPSL-2.0
 #}
 {% macro pager() %}
   <nav class="pager" aria-label="Pagination">
-    {% if prev_href %}<a href="{{ prev_href }}" hx-get="{{ prev_href }}">Previous</a>{% endif %}
+    {% if prev_href %}<a href="{{ prev_href }}">Previous</a>{% endif %}
     <span>Page {{ view.page }} of {{ view.pages }}</span>
-    {% if next_href %}<a href="{{ next_href }}" hx-get="{{ next_href }}">Next</a>{% endif %}
+    {% if next_href %}<a href="{{ next_href }}">Next</a>{% endif %}
   </nav>
 {% endmacro %}
-{% for sel in view.select_params %}
-  <input type="hidden" form="package-filter-form" name="select" value="{{ sel }}">
-{% endfor %}
 <div class="controls">
   <nav class="presets" aria-label="Package views" title="Switch views to replace filters, keeping your search.">
     {% for title, href, active, count in presets %}
@@ -37,7 +34,7 @@ SPDX-License-Identifier: MulanPSL-2.0
           <h2>{{ facet | replace("build:", "Target: ") | replace("_", " ") | capitalize }}</h2>
           {% for opt in options %}
             {% if opt.toggle_href %}
-              <a href="{{ opt.toggle_href }}" hx-get="{{ opt.toggle_href }}"
+              <a href="{{ opt.toggle_href }}"
                  {% if opt.selected %}aria-current="true"{% endif %}
                  aria-label="{{ 'Remove' if opt.selected else 'Add' }} {{ facet }}: {{ opt.value }} ({{ opt.count }})">
                 {{ opt.value }} <span>{{ opt.count }}</span>
@@ -56,7 +53,7 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% if active_chips %}
   <div class="chips" role="group" aria-label="Active filters">
     {% for chip in active_chips %}
-      <a href="{{ chip.remove_href }}" hx-get="{{ chip.remove_href }}"
+      <a href="{{ chip.remove_href }}"
          aria-label="{{ chip.facet }}={{ chip.value }} (remove)">{{ chip.facet }}: {{ chip.value }} <span aria-hidden="true">×</span></a>
     {% endfor %}
     <a href="{{ clear_href }}">Clear filters</a>
@@ -96,8 +93,9 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% if view.sort == "impact" and pkg.reverse_dep_count %}
               <small>{{ pkg.reverse_dep_count }} dependents</small>
             {% endif %}
-            {% if pkg.requires_state == "unmet" %}
-              <a class="state error" title="Last dependency check" href="{{ url }}#requires-heading">Unmet RPM deps</a>
+            {% if pkg.requires_state in ("unmet", "conflict") %}
+              {% set rpm = pkg.requires_state | requires_status %}
+              <a class="state {{ rpm.kind }}" title="Last dependency check · SPEC declarations only" href="{{ url }}#requires-heading">{{ rpm.text }}</a>
             {% endif %}
             {% if pkg.upstream_requirements_state in ("blocked", "existing_gap", "clears_gap") %}
               {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
@@ -170,6 +168,13 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% endif %}
 <div class="meta bottom">
   <span>Revision {{ view.revision }}</span>
+  {% if not summary_only %}
+    {% if view.inventory_published %}
+      <a href="/api/v1/worklist{{ detail_query }}&amp;revision={{ view.revision }}">Export worklist</a>
+    {% else %}
+      <a href="/status?stream={{ view.stream_id }}">Inventory pending</a>
+    {% endif %}
+  {% endif %}
   <a class="api" href="{{ api_href }}">JSON <span aria-hidden="true">↗</span></a>
   {% if view.pages > 1 %}{{ pager() }}{% endif %}
 </div>

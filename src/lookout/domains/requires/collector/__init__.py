@@ -109,7 +109,7 @@ class _PassCounters:
     def record_fact_state(self, state: str | None) -> None:
         if state == "satisfied":
             self.satisfied += 1
-        elif state == "unmet":
+        elif state in {"unmet", "conflict"}:
             self.unmet += 1
         elif state in {"not_applicable", "untracked"}:
             self.inactive += 1
@@ -314,7 +314,10 @@ def _scan_stream(
         for name, rules in catalog.packages.items()
         if REQUIRES_DOMAIN_ID in rules.resolve(stream.stream_id).disabled_monitors
     }
-    scope = canonical_digest([(tid, t.architecture) for tid, t in stream.targets.items()])
+    # Recompute stored verdicts once when the interpretation of SPEC gaps changes.
+    scope = canonical_digest(
+        ("spec-conflict-v1", [(tid, t.architecture) for tid, t in stream.targets.items()])
+    )
     pending: list[_EvalPlan | ObservationWrite] = []
     for row in rows:
         pid = row["pkg_id"]

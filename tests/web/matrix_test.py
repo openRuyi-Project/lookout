@@ -22,10 +22,13 @@ from lookout.domains.obs_build.models import (
     aggregate_obs_build_state,
     encode_obs_build_fact,
 )
+from lookout.domains.requires.collector import collect_stream_requires
 from lookout.kernel import (
+    CapabilitySpec,
     ObservationWrite,
     PackageBuildWrite,
     PackageSourceWrite,
+    SpecInventory,
     commit_package_batch,
     open_writer,
     sync_catalog_streams,
@@ -169,7 +172,11 @@ def test_summary_navigation_is_local_and_does_not_hide_native_rules(tmp_path: Pa
     db = tmp_path / "local.db"
     with closing(open_writer(db)) as writer:
         sync_catalog_streams(writer, catalog)
-        commit_package_batch(writer, sources=[PackageSourceWrite("creek", "demo")])
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", "demo")],
+            publication=SpecInventory("creek", catalog, None, "a" * 40, frozenset({"demo"})),
+        )
 
     for summary_only in (True, False):
         app = create_app(db_path=db, catalog=catalog, rule_repo_url=None)
@@ -178,7 +185,38 @@ def test_summary_navigation_is_local_and_does_not_hide_native_rules(tmp_path: Pa
             listing = client.get("/").raise_for_status().text
             detail = client.get("/packages/demo?stream=creek").raise_for_status().text
             assert ("Most dependents" in listing) is not summary_only
+            assert ("/api/v1/worklist?" in listing) is not summary_only
             assert ('href="#rule-heading"' in detail) is not summary_only
             assert ('id="rule-heading"' in detail) is not summary_only
             assert 'href="#obs-heading"' in detail
             assert all(not urlsplit(link).netloc for link in _hrefs(detail))
+
+
+def test_spec_conflicts_are_separate_from_unverified_provider_gaps(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(Path(__file__).parents[1] / "fixtures/catalog")
+    db = tmp_path / "gaps.db"
+    provider = CapabilitySpec("lib", "provides", "rva23", "= 1")
+    missing = CapabilitySpec("auto", "requires_run", "rva23")
+    conflict = CapabilitySpec("lib", "requires_build", "rva23", ">= 2")
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite("creek", "lib", capabilities=(provider,)),
+                PackageSourceWrite("creek", "gap", capabilities=(missing,)),
+                PackageSourceWrite("creek", "app", capabilities=(conflict, missing)),
+            ],
+        )
+        assert collect_stream_requires(writer, catalog, "creek").unmet_packages == 2
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        page = client.get("/").raise_for_status().text
+        assert 'class="state error"' not in page
+        assert 'class="state neutral"' in page and "SPEC gap" in page
+        assert 'class="state warn"' in page and "SPEC version conflict" in page
+        conflicts = next(u for u in _hrefs(page) if "requires%3Dconflict" in u)
+        assert "matching packages: 1" in client.get(conflicts).text
+        gaps = next(u for u in _hrefs(page) if "requires%3Dunmet" in u)
+        assert "matching packages: 1" in client.get(gaps).text
+        detail = client.get("/packages/app").raise_for_status().text
+        assert "No SPEC provider seen" in detail and "lib (= 1)" in detail

@@ -9,13 +9,17 @@
 from contextlib import closing
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lookout.config import load_catalog_dir
 from lookout.kernel import (
     ObservationWrite,
     PackageSourceWrite,
+    SpecInventory,
+    UpstreamEvidenceWrite,
     commit_package_batch,
+    commit_upstream_evidence,
     open_writer,
     sync_catalog_streams,
 )
@@ -29,16 +33,20 @@ def test_empty_stream_and_packages_without_checks(tmp_path: Path) -> None:
     db = tmp_path / "empty.db"
     with closing(open_writer(db)) as writer:
         sync_catalog_streams(writer, catalog)
-        commit_package_batch(writer, sources=[PackageSourceWrite("2027", "demo")], now=100)
-        writer.execute(
-            "UPDATE streams SET git_head_commit = ? WHERE stream_id = '2027'", ("b" * 40,)
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("2027", "demo")],
+            now=100,
+            publication=SpecInventory("2027", catalog, None, "b" * 40, frozenset({"demo"})),
         )
     with TestClient(create_app(db_path=db, catalog=catalog)) as client:
         for stream, count in (("creek", 0), ("2027", 1)):
             data = client.get("/api/v1/status", params={"stream": stream}).raise_for_status().json()
             assert data["total"] == count and not data["domains"]
             assert data["git_head_commit"] == ("b" * 40 if stream == "2027" else None)
-            assert data["stream_fingerprint"] == catalog.streams[stream].fingerprint
+            assert data["inventory_published"] == bool(count)
+            fingerprint = catalog.streams[stream].fingerprint if count else None
+            assert data["stream_fingerprint"] == fingerprint
             assert data["active_packages"] == data["error_packages"] == data["stale_packages"] == 0
             page = client.get("/status", params={"stream": stream}).raise_for_status()
             assert page.headers["cache-control"] == "no-store"
@@ -147,3 +155,73 @@ def test_domain_overlap_inactive_attempts_and_deadline(tmp_path: Path) -> None:
         assert deps["active"] == 0 and deps["last_ok_at"] is None
         assert client.get("/api/v1/status?stream=2027").json()["domains"] == []
         assert build["label"] in client.get("/status").raise_for_status().text
+
+
+def test_pinned_worklist_and_unpublished_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "worklist.db"
+    names = frozenset(("lib-a", "lib-b", "z"))
+    head = "b" * 40
+    app = create_app(db_path=db, catalog=catalog, clock=lambda: 120)
+    with closing(open_writer(db)) as writer, TestClient(app) as client:
+        sync_catalog_streams(writer, catalog)
+        assert client.get("/api/v1/worklist").status_code == 503
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", n) for n in names],
+            publication=SpecInventory("creek", catalog, None, head, names),
+        )
+        status = client.get("/api/v1/status").raise_for_status().json()
+        url = "/api/v1/worklist?q=lib&select=build=untracked&per_page=1&page=2&sort=impact"
+        revision = status["revision"]
+        response = client.get(f"{url}&revision={revision}").raise_for_status()
+        assert response.headers["cache-control"] == "no-store"
+        assert "attachment" in response.headers["content-disposition"]
+        data = response.json()
+        assert data["total"] == 2 and [i["name"] for i in data["items"]] == ["lib-a", "lib-b"]
+        assert data["select"] == ["build=untracked"] and data["sort"] == "impact"
+        assert data["sampled_at"] == 120 and data["catalog_digest"] == catalog.catalog_digest
+        assert data["revision"] == revision and data["git_head_commit"] == head
+        assert client.get(f"{url}&revision={revision - 1}").status_code == 409
+        assert client.get("/api/v1/worklist?select=build:ghost=failed").status_code == 422
+        monkeypatch.setattr("lookout.kernel.query.MAX_WORKLIST", 1)
+        assert client.get(url).status_code == 422
+
+
+def test_shared_probe_failures_do_not_publish_diagnostics(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "sources.db"
+    track = next(iter(catalog.tracks.values()))
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_upstream_evidence(
+            writer,
+            [
+                UpstreamEvidenceWrite.failed(
+                    domain=domain,
+                    subject_key=key,
+                    input_fingerprint=fp,
+                    stale_after_sec=60,
+                    next_due_at=160,
+                    error=error,
+                )
+                for domain, key, fp, error in (
+                    ("upstream_version", track.track_id, track.fingerprint, "nvchecker HTTP 429"),
+                    ("upstream_version", "retired", "old", "nvchecker HTTP 429"),
+                    ("upstream_requirements", "pypi:test@1", "x", "private-value"),
+                )
+            ],
+            now=100,
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        response = client.get("/api/v1/status").raise_for_status()
+        assert "private-value" not in response.text
+        assert response.json()["error_packages"] == 0
+        groups = response.json()["shared_probe_failures"]
+        assert {(g["source"], g["reason"], g["keys"]) for g in groups} == {
+            (track.source, "HTTP 429", 1),
+            ("PyPI releases", "other", 1),
+        }
+        assert "Upstream probe failures" in client.get("/status").text

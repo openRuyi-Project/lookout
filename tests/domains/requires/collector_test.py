@@ -218,13 +218,13 @@ def test_provider_downgrade_and_recovery_update_target_isolated_projections(tmp_
         assert second.unmet_packages == 1
         assert second.satisfied_packages == 0
 
-        unmet_page = query_packages(
+        conflict_page = query_packages(
             writer,
             stream_id="creek",
-            filters=FilterQuery.from_select_params(("requires=unmet",)),
+            filters=FilterQuery.from_select_params(("requires=conflict",)),
             now=205,
         )
-        assert [row.name for row in unmet_page.items] == ["app"]
+        assert [row.name for row in conflict_page.items] == ["app"]
         raw_fact = writer.execute(
             "SELECT f.fact_json FROM observation_facts AS f "
             "JOIN packages AS p ON p.pkg_id = f.pkg_id "
@@ -232,9 +232,9 @@ def test_provider_downgrade_and_recovery_update_target_isolated_projections(tmp_
             (REQUIRES_DOMAIN_ID,),
         ).fetchone()[0]
         decoded = decode_requires_fact(raw_fact, expected_name="app")
-        assert decoded.fact_state == "unmet"
+        assert decoded.fact_state == "conflict"
         assert decoded.targets["rva23"].status == "satisfied"
-        assert decoded.targets["rva20"].status == "unmet"
+        assert decoded.targets["rva20"].status == "conflict"
         assert decoded.targets["rva20"].unmet[0].candidate_providers == ("liba (= 1)",)
 
     # Restore liba on rva20 -> app recovers automatically to satisfied.
@@ -464,7 +464,7 @@ def test_queued_fanout_micro_batches_reevaluate_and_recover_consumers(tmp_path: 
         facets_broken = query_packages(
             writer, stream_id="creek", filters=EMPTY_FILTERS, per_page=1, now=205
         ).facet_counts["requires"]
-        assert dict(facets_broken) == {"not_applicable": 1, "unmet": consumer_count}
+        assert dict(facets_broken) == {"not_applicable": 1, "conflict": consumer_count}
 
         # Provider restores cap = 2 -> all consumers recover to satisfied.
         commit_package_batch(
@@ -580,4 +580,4 @@ def test_provider_changed_between_evaluation_and_publication(tmp_path: Path) -> 
         query = "SELECT requires_state FROM package_projection WHERE name='app'"
         assert db.execute(query).fetchone()[0] == "untracked"
         assert collect_stream_requires(db, catalog, "creek", now=130).unmet_packages == 1
-        assert db.execute(query).fetchone()[0] == "unmet"
+        assert db.execute(query).fetchone()[0] == "conflict"

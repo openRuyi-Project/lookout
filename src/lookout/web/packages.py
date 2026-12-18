@@ -7,6 +7,7 @@
 
 """Package HTTP adapters. HTML and JSON share queries, not representation validators."""
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -17,21 +18,36 @@ from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from pydantic import BaseModel, ConfigDict
 
-from lookout.config import ResolvedCatalog, StreamConfig
+from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
 from lookout.domains.obs_build.models import describe_obs_status
 from lookout.domains.requires.models import describe_requires_state
 from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
 from lookout.domains.upstream_requirements.models import describe_upstream_requirements_state
 from lookout.domains.upstream_version.models import describe_version_state
-from lookout.kernel import FilterQuery, QueryError, SortOrder
+from lookout.kernel import (
+    FilterQuery,
+    QueryError,
+    SortOrder,
+    read_meta_state,
+    read_published_head,
+    read_tx,
+)
 from lookout.kernel.query import PackageQuery
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
 from lookout.web.detail import PackageDetailView, detail_snapshot, release_comparison
-from lookout.web.listing import PackageListView, build_groups, listing_controls, listing_snapshot
+from lookout.web.listing import (
+    PackageListItem,
+    PackageListView,
+    build_groups,
+    listing_controls,
+    listing_snapshot,
+    listing_targets,
+    public_item,
+)
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _ALLOWED_THEMES = frozenset({"light", "dark"})
-_HTML_VARY = "HX-Request, HX-History-Restore-Request, Cookie"
+_HTML_VARY = "Cookie"
 _JSON_VARY = "Accept-Encoding"
 
 
@@ -76,14 +92,6 @@ def resolve_theme(request: Request) -> str:
     return cookie_val if cookie_val in _ALLOWED_THEMES else "auto"
 
 
-def is_htmx_partial_request(request: Request) -> bool:
-    """Return True for genuine htmx fragment swaps (excluding full-page history restores)."""
-    return (
-        request.headers.get("HX-Request") == "true"
-        and request.headers.get("HX-History-Restore-Request") != "true"
-    )
-
-
 def resolve_stream(catalog: ResolvedCatalog, stream_id: str | None) -> StreamConfig:
     if not catalog.streams:
         raise HTTPException(status_code=503, detail="no active streams configured in catalog")
@@ -109,6 +117,16 @@ class ListingParams(BaseModel):
     page: int = 1
     per_page: int = 100
 
+    def package_query(self, stream_id: str) -> PackageQuery:
+        return PackageQuery(
+            stream_id,
+            self.q,
+            FilterQuery.from_select_params(self.select),
+            self.sort,
+            self.page,
+            self.per_page,
+        )
+
     def query(self) -> str:
         return "?" + urlencode(self.model_dump(exclude_defaults=True), doseq=True)
 
@@ -119,14 +137,7 @@ def _listing(
     state = request.app.state.lookout
     catalog, _ = state.current_snapshot()
     stream = resolve_stream(catalog, params.stream)
-    query = PackageQuery(
-        stream.stream_id,
-        params.q,
-        FilterQuery.from_select_params(params.select),
-        params.sort,
-        params.page,
-        params.per_page,
-    )
+    query = params.package_query(stream.stream_id)
     with state.reader() as conn:
         return listing_snapshot(
             conn,
@@ -166,36 +177,40 @@ def _headers(etag: str, vary: str) -> dict[str, str]:
 
 
 router = APIRouter()
+_CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "Not Modified"}}
 
 
-@router.get("/", response_class=HTMLResponse, include_in_schema=False)
+@router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
-    partial = is_htmx_partial_request(request)
     theme = resolve_theme(request)
-    kind = "matrix-fragment-v4" if partial else "matrix-page-v4"
-    etag, view = _listing(request, params, kind, theme)
+    etag, view = _listing(request, params, "matrix-page-v5", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
     context = ListingParams(
-        stream=view.stream_id, q=view.q, sort=view.sort, page=view.page,
-        per_page=view.per_page, select=view.select_params,
+        stream=view.stream_id,
+        q=view.q,
+        sort=view.sort,
+        page=view.page,
+        per_page=view.per_page,
+        select=view.select_params,
     )
-    template = "_package_results.html" if partial else "packages.html"
     env = request.app.state.lookout.jinja
-    html = env.get_template(template).render(
-        view=view, theme=theme, detail_query=context.query(),
+    html = env.get_template("packages.html").render(
+        view=view,
+        theme=theme,
+        detail_query=context.query(),
         **listing_controls(view, summary_only=env.globals["summary_only"]),
     )
     return HTMLResponse(html, headers=headers)
 
 
-@router.get("/api/v1/packages", response_model=PackageListView)
+@router.get("/api/v1/packages", response_model=PackageListView, responses=_CACHE_RESPONSES)
 def list_packages_api(
     request: Request, response: Response, params: Annotated[ListingParams, Query()]
 ) -> PackageListView | Response:
     """Return the package listing and disjunctive facet counts."""
-    etag, view = _listing(request, params, "json")
+    etag, view = _listing(request, params, "json-matrix-v2")
     headers = _headers(etag, _JSON_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -203,15 +218,20 @@ def list_packages_api(
     return view
 
 
-@router.get("/packages/{name}", response_class=HTMLResponse, include_in_schema=False)
+@router.get(
+    "/packages/{name}",
+    response_class=HTMLResponse,
+    include_in_schema=False,
+    responses=_CACHE_RESPONSES,
+)
 def get_package_detail_html(
     name: str, request: Request, params: Annotated[ListingParams, Query()]
 ) -> Response:
     theme = resolve_theme(request)
     # Carry only listing parameters, never a caller-supplied return URL.
     listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v3:{listing}", theme)
-    headers = _headers(etag, "Cookie")
+    etag, detail = _detail(request, name, params.stream, f"dossier-v4:{listing}", theme)
+    headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
     html = request.app.state.lookout.jinja.get_template("package_detail.html").render(
@@ -222,14 +242,73 @@ def get_package_detail_html(
     return HTMLResponse(html, headers=headers)
 
 
-@router.get("/api/v1/packages/{name}", response_model=PackageDetailView)
+@router.get("/api/v1/packages/{name}", response_model=PackageDetailView, responses=_CACHE_RESPONSES)
 def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v2")
+    etag, detail = _detail(request, name, stream, "json-detail-v3")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
     response.headers.update(headers)
     return detail
+
+
+@dataclass(frozen=True, slots=True)
+class Worklist:
+    """One shareable matrix selection, including coordinates and the observation clock."""
+
+    stream_id: str
+    targets: tuple[BuildTarget, ...]
+    revision: int
+    git_head_commit: str
+    catalog_digest: str
+    sampled_at: int
+    q: str
+    select: tuple[str, ...]
+    sort: SortOrder
+    total: int
+    items: tuple[PackageListItem, ...]
+
+
+class WorklistParams(ListingParams):
+    revision: int | None = None
+
+
+@router.get("/api/v1/worklist", responses={409: {"description": "Revision changed"}})
+def export_worklist(
+    request: Request, response: Response, params: Annotated[WorklistParams, Query()]
+) -> Worklist:
+    """Download every match, ignoring pagination. Refuse unpublished or oversized selections."""
+    state = request.app.state.lookout
+    catalog, _ = state.current_snapshot()
+    stream = resolve_stream(catalog, params.stream)
+    query = params.package_query(stream.stream_id)
+    with state.reader() as conn, read_tx(conn):
+        meta = read_meta_state(conn)
+        if params.revision is not None and params.revision != meta.revision:
+            raise HTTPException(409, "Inventory changed; refresh the listing before exporting")
+        head = read_published_head(conn, catalog, stream.stream_id)
+        if head is None:
+            raise HTTPException(503, "No SPEC inventory published for the active catalog")
+        now = state.clock()
+        bound = listing_targets(conn, stream, query)
+        rows = query.worklist(conn, now)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Disposition"] = (
+        f'attachment; filename="worklist-{meta.revision}.json"'
+    )
+    return Worklist(
+        stream.stream_id,
+        tuple(stream.targets.values()),
+        meta.revision,
+        head,
+        meta.catalog_digest,
+        now,
+        query.q,
+        query.filters.to_select_params(),
+        query.sort,
+        len(rows),
+        tuple(public_item(row, stream, bound) for row in rows),
+    )

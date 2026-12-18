@@ -32,6 +32,9 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
   {% set historical = detail.requires_disabled or detail.requires_pending or (req_check and req_check.is_stale) %}
   {% set req_badge = detail.item.requires_state | requires_status %}
+  {% if not summary_only and not detail.inventory_published %}
+    <p class="state warn">Inventory pending. Evidence may reflect earlier rules.</p>
+  {% endif %}
   <div class="dossier">
     <nav class="anchors" aria-label="Package evidence">
       {% if cross_stream %}<a href="#streams-heading">Versions by stream</a>{% endif %}
@@ -295,7 +298,8 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% endif %}
     </p>
     <p class="meta-text">
-      Checks cover declared SPEC BuildRequires and Requires per target, not binary installability.
+      Checks compare BuildRequires and Requires with SPEC declarations on the same target.
+      A missing declaration may be generated during the build. Check the binary repository before treating a gap as a blocker.
     </p>
     {% if req_fact %}
       {% if req_fact.reason %}<p class="meta-text">Note: {{ req_fact.reason }}</p>{% endif %}
@@ -307,7 +311,7 @@ SPDX-License-Identifier: MulanPSL-2.0
             <th scope="col">Architecture</th>
             <th scope="col">Status</th>
             <th scope="col">Declared &amp; Satisfied</th>
-            <th scope="col">Unmet / Unknown Details</th>
+            <th scope="col">Dependency evidence</th>
           </tr>
         </thead>
         <tbody>
@@ -327,16 +331,18 @@ SPDX-License-Identifier: MulanPSL-2.0
               <td>
                 {% if t_req.reason %}<div>{{ t_req.reason }}</div>{% endif %}
                 {% if t_req.unmet_count > t_req.unmet | length %}
-                  <p>Showing {{ t_req.unmet | length }} of {{ t_req.unmet_count }} unmet requirements.</p>
+                  <p>Showing {{ t_req.unmet | length }} of {{ t_req.unmet_count }} gaps.</p>
                 {% endif %}
                 {% for gap in t_req.unmet %}
                   <div>
-                    <span class="badge badge-error">unmet</span>
+                    {% if gap.candidate_providers %}
+                      <span class="badge{% if not historical %} badge-warn{% endif %}">Version conflict</span>
+                    {% else %}
+                      <span class="badge">No SPEC provider seen</span>
+                    {% endif %}
                     <code>{{ gap.relation }}: {{ gap.capability_name }}{% if gap.version_constraint %} {{ gap.version_constraint }}{% endif %}</code>
                     {% if gap.candidate_providers %}
                       (incompatible: <code>{{ gap.candidate_providers | join(", ") }}</code>)
-                    {% else %}
-                      (no SPEC provider)
                     {% endif %}
                   </div>
                 {% endfor %}
@@ -509,6 +515,21 @@ SPDX-License-Identifier: MulanPSL-2.0
         </tbody>
       </table>
       </div>
+      {% if detail.spec.changelog %}
+        <details>
+          <summary>Git changelog at SPEC evaluation ({{ detail.spec.changelog | length }})</summary>
+          <ol>
+            {% for entry in detail.spec.changelog %}
+              <li>
+                <code title="{{ entry.commit }}">{{ entry.commit[:12] }}</code> {{ entry.subject }}
+                <small>· {{ entry.author }} · {{ entry.date }}</small>
+              </li>
+            {% endfor %}
+          </ol>
+        </details>
+      {% elif detail.spec.changelog is none %}
+        <p class="meta-text">Git changelog unavailable for this evaluation.</p>
+      {% endif %}
     {% else %}
       <p>Recorded version: <code>{{ pkg.packaged_version or "Unresolved" }}</code></p>
       <p class="meta-text">No confirmed RPM SPEC fact recorded.</p>

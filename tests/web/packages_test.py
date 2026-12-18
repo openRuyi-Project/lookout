@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""End-to-end HTTP, SSR/htmx, OpenAPI, RFC 9457, and staleness-aware ETag contract tests."""
+"""End-to-end HTTP, SSR, OpenAPI, RFC 9457, and staleness-aware ETag contract tests."""
 
 import json
 import shutil
@@ -46,6 +46,7 @@ from lookout.domains.requires.models import (
     encode_requires_fact,
 )
 from lookout.domains.rpm_spec.models import (
+    SpecChangelogEntry,
     SpecFact,
     SpecFileRef,
     TargetSpecSummary,
@@ -176,7 +177,7 @@ def test_liveness_and_readiness_lifecycle(tmp_path: Path) -> None:
         assert client.get("/").status_code == 200
 
 
-def test_listing_html_json_and_htmx_share_single_query_contract(tmp_path: Path) -> None:
+def test_listing_html_and_json_share_single_query_contract(tmp_path: Path) -> None:
     db_path = tmp_path / "lookout.sqlite3"
     catalog = _make_catalog()
     openssl_spec = SpecFact(
@@ -196,6 +197,7 @@ def test_listing_html_json_and_htmx_share_single_query_contract(tmp_path: Path) 
         subpackages=("openssl-devel",),
         patch_cves=("CVE-2026-1000",),
         changelog_cves=(),
+        changelog=(SpecChangelogEntry("b" * 40, "2026-02-01", "Ada", "fix <libssl>"),),
         lockfiles=(),
         vendor_artifacts=(),
         bundled_provides=(),
@@ -292,22 +294,14 @@ def test_listing_html_json_and_htmx_share_single_query_contract(tmp_path: Path) 
         )
         _assert_valid_html(full_html.text)
 
-        partial = client.get("/", params={"q": "gcc"}, headers={"HX-Request": "true"})
-        assert partial.status_code == 200
-        assert "HX-History-Restore-Request" in partial.headers["vary"]
-        assert "<!DOCTYPE html>" not in partial.text
-        assert 'id="package-search"' not in partial.text
-        assert "/packages/gcc-c%2B%2B?stream=creek" in partial.text
-
-        restored = client.get(
-            "/",
-            params={"q": "gcc"},
-            headers={"HX-Request": "true", "HX-History-Restore-Request": "true"},
-        )
-        assert restored.status_code == 200
-        assert restored.headers["etag"] == full_html.headers["etag"] != partial.headers["etag"]
-        assert "<!DOCTYPE html>" in restored.text
-        assert 'id="package-search"' in restored.text
+        assert "hx-get" not in full_html.text and "CVE" not in full_html.text
+        assert "security%3Duntracked" not in full_html.text
+        assert payload["facet_counts"]["security"] == {"untracked": 3}
+        active = client.get("/", params={"select": "security=untracked"}).text
+        assert "security=untracked (remove)" in active
+        history = client.get("/packages/openssl").raise_for_status().text
+        assert "Git changelog at SPEC evaluation" in history and "fix &lt;libssl&gt;" in history
+        _assert_valid_html(history)
 
         fts_hit = client.get("/api/v1/packages", params={"q": "devel"})
         assert [item["name"] for item in fts_hit.json()["items"]] == ["openssl"]
@@ -586,12 +580,11 @@ def test_listing_etag_tracks_sequential_staleness_deadlines_without_db_writes(
         assert etag_200 not in (etag_159, etag_160)
         assert r200.json()["facet_counts"]["check"] == {"ok": 0, "stale": 2, "error": 0}
 
-        # HTML full vs htmx partial vs dark theme cookie never collide on ETag.
+        # HTML theme variants and JSON never collide on ETag.
         html_auto = client.get("/").headers["etag"]
-        html_partial = client.get("/", headers={"HX-Request": "true"}).headers["etag"]
         client.cookies.set("__Host-theme", "dark")
         html_dark = client.get("/").headers["etag"]
-        assert len({html_auto, html_partial, html_dark, etag_200}) == 4
+        assert len({html_auto, html_dark, etag_200}) == 3
 
 
 def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: Path) -> None:
@@ -782,7 +775,7 @@ def test_reenter_app_and_redact_reader_failure(tmp_path: Path) -> None:
         assert client.get("/readyz").status_code == 200
 
 
-def test_listing_form_keeps_page_size_and_fragment_owns_active_filters(tmp_path: Path) -> None:
+def test_listing_form_preserves_page_size_and_active_filters(tmp_path: Path) -> None:
     db_path = tmp_path / "lookout.sqlite3"
     catalog = _make_catalog()
     with closing(open_writer(db_path, now=100)) as writer:
@@ -800,15 +793,10 @@ def test_listing_form_keeps_page_size_and_fragment_owns_active_filters(tmp_path:
         assert 'name="per_page" value="1"' in page.text
         assert "matching packages: 2" in page.text
 
-        fragment = client.get(
-            "/",
-            params={"select": "buildsystem=cmake", "per_page": 1},
-            headers={"HX-Request": "true"},
-        )
-        collapsed = " ".join(fragment.text.split())
-        assert 'form="package-filter-form" name="select" value="buildsystem=cmake"' in collapsed
-        assert "matching packages: 1" in fragment.text
-        assert 'id="package-search"' not in fragment.text
+        filtered = client.get("/", params={"select": "buildsystem=cmake", "per_page": 1})
+        form = filtered.text.split('id="package-filter-form"', 1)[1].split("</form>", 1)[0]
+        assert 'name="select" value="buildsystem=cmake"' in form
+        assert "matching packages: 1" in filtered.text
 
 
 def test_exact_package_key_is_not_limited_by_search_length_and_tabs_vary_etag(

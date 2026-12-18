@@ -25,6 +25,7 @@ MAX_CANDIDATE_PROVIDERS: Final[int] = 8
 type RequiresRelation = Literal["requires_build", "requires_run"]
 type RequiresFactState = Literal[
     "satisfied",
+    "conflict",
     "unmet",
     "unknown",
     "not_applicable",
@@ -32,6 +33,7 @@ type RequiresFactState = Literal[
 ]
 type TargetRequiresState = Literal[
     "satisfied",
+    "conflict",
     "unmet",
     "unknown",
     "not_applicable",
@@ -62,7 +64,8 @@ class RequiresStatusMeta:
 
 _REQUIRES_STATUS_META: Final[Mapping[str, RequiresStatusMeta]] = {
     "satisfied": RequiresStatusMeta("Satisfied", "ok"),
-    "unmet": RequiresStatusMeta("Unmet", "error"),
+    "conflict": RequiresStatusMeta("SPEC version conflict", "warn"),
+    "unmet": RequiresStatusMeta("SPEC gap", "neutral"),
     "unknown": RequiresStatusMeta("Unknown", "warn"),
     "not_applicable": RequiresStatusMeta("Not applicable", "neutral"),
     "untracked": RequiresStatusMeta("Untracked", "neutral"),
@@ -320,8 +323,6 @@ def evaluate_target_requires(
     spec_error: str | None = None,
 ) -> TargetRequiresSummary:
     """Evaluate all direct dependencies declared for one concrete target_id."""
-    if spec_status == "not_applicable" or (spec_status == "ok" and not requirements):
-        return TargetRequiresSummary(target.target_id, target.architecture, "not_applicable")
     if spec_status == "error":
         return TargetRequiresSummary(
             target.target_id,
@@ -330,12 +331,16 @@ def evaluate_target_requires(
             reason=spec_error or "target SPEC evaluation failed",
         )
 
+    if spec_status == "not_applicable" or not requirements:
+        return TargetRequiresSummary(target.target_id, target.architecture, "not_applicable")
+
     build_cnt = 0
     run_cnt = 0
     sat_cnt = 0
     unmet_cnt = 0
     unk_cnt = 0
-    unmet_items: list[UnmetRequirement] = []
+    conflicts: list[UnmetRequirement] = []
+    missing: list[UnmetRequirement] = []
     unk_items: list[UnknownRequirement] = []
 
     for req in requirements:
@@ -350,16 +355,24 @@ def evaluate_target_requires(
             sat_cnt += 1
         elif isinstance(outcome, UnmetRequirement):
             unmet_cnt += 1
-            if len(unmet_items) < MAX_RECORDED_ISSUES_PER_TARGET:
-                unmet_items.append(outcome)
+            # An absent declaration may be generated at build time. Don't let a long
+            # list of these hide a known constraint conflict behind the detail cap.
+            gaps = conflicts if outcome.candidate_providers else missing
+            if len(gaps) < MAX_RECORDED_ISSUES_PER_TARGET:
+                gaps.append(outcome)
         else:
             unk_cnt += 1
             if len(unk_items) < MAX_RECORDED_ISSUES_PER_TARGET:
                 unk_items.append(outcome)
 
-    status: TargetRequiresState = (
-        "unmet" if unmet_cnt > 0 else "unknown" if unk_cnt > 0 else "satisfied"
-    )
+    if conflicts:
+        status: TargetRequiresState = "conflict"
+    elif missing:
+        status = "unmet"
+    elif unk_cnt:
+        status = "unknown"
+    else:
+        status = "satisfied"
     return TargetRequiresSummary(
         target_id=target.target_id,
         architecture=target.architecture,
@@ -369,7 +382,7 @@ def evaluate_target_requires(
         satisfied_count=sat_cnt,
         unmet_count=unmet_cnt,
         unknown_count=unk_cnt,
-        unmet=tuple(unmet_items),
+        unmet=tuple((conflicts + missing)[:MAX_RECORDED_ISSUES_PER_TARGET]),
         unknown=tuple(unk_items),
     )
 
@@ -400,8 +413,10 @@ def evaluate_package_requires(
         )
 
     states = {s.status for s in summaries.values()}
-    if "unmet" in states:
-        fact_state: RequiresFactState = "unmet"
+    if "conflict" in states:
+        fact_state: RequiresFactState = "conflict"
+    elif "unmet" in states:
+        fact_state = "unmet"
     elif "unknown" in states:
         fact_state = "unknown"
     elif "satisfied" in states:

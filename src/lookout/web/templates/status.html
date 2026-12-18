@@ -38,6 +38,9 @@ SPDX-License-Identifier: MulanPSL-2.0
       <a href="/?stream={{ view.stream_id }}&amp;select=check%3Dstale&amp;sort=impact">{{ view.stale_packages }} with stale evidence</a>
       <a class="api" href="/api/v1/status?stream={{ view.stream_id }}">JSON <span aria-hidden="true">↗</span></a>
     </div>
+    {% if not view.inventory_published %}
+      <p class="state warn">SPEC inventory pending for this configuration. Counts may reflect earlier data.</p>
+    {% endif %}
     {% if view.domains %}
       <div class="table-box" tabindex="0" role="region" aria-label="Checks by domain">
         <table>
@@ -84,5 +87,16 @@ SPDX-License-Identifier: MulanPSL-2.0
       </div>
     {% endif %}
   </section>
+  {% if view.shared_probe_failures %}
+    <section class="panel health">
+      <h2>Upstream probe failures</h2>
+      <p class="meta">Failed cache entries across streams, including historical keys. Not a count of affected packages.</p>
+      <ul>
+        {% for group in view.shared_probe_failures %}
+          <li>{{ group.source }} · {{ group.reason }} · {{ group.keys }} {{ "key" if group.keys == 1 else "keys" }}</li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
   <p class="footnote">Revision {{ view.revision }} · As of {{ stamp(view.now) }} UTC</p>
 {% endblock %}

@@ -234,15 +234,20 @@ isolated. The check runs locally against SQLite without external network request
   direct requirement matched at least one SPEC provider under `librpm` EVR range
   rules. It does not certify binary repository availability or full package-manager
   installability, because subpackage capabilities aggregate at the source package.
-* `unmet` means at least one direct requirement has no compatible SPEC provider on
-  that target.
+* `conflict` means a requirement has confirmed SPEC providers but none of their
+  version ranges match. Check the constraint and candidate providers for that target.
+* `unmet` means no provider declaration was seen for at least one requirement.
+  The binary package may gain a generated capability during the build. Verify the
+  target repository before treating this as a blocker. Neither state is an OBS failure.
+  `unmet_packages` counts packages in either state. The `unmet` detail array
+  lists conflicts first, up to 64 gaps per target; `unmet_count` is uncapped.
 * `unknown` marks inputs that SPEC header evidence cannot prove or falsify,
   including failed or partial SPEC target parses, RPM boolean or rich expressions
   such as `(foo if bar)`, unexpanded macros, and unmatched file-path requirements
   such as `/bin/sh` that depend on built `%files` payloads.
 * An excluded target or a successfully parsed target with no direct requirements
   is `not_applicable`. A failed parse is `unknown`, even when no edges survived.
-  Package precedence is `unmet`, `unknown`, `satisfied`, then `not_applicable`.
+  Package precedence is `conflict`, `unmet`, `unknown`, `satisfied`, then `not_applicable`.
 * A retained provider declaration on a failed target cannot prove a match or a
   conflict. A current matching alternative still suffices. Without one, the result
   for that requirement is `unknown`. Expired SPEC evidence is treated the same way.
@@ -466,3 +471,16 @@ When a package's `.spec` evaluates sibling files in `%{_sourcedir}` during heade
 # packages.toml
 pam = { monitors = { rpm_spec = { local_sources = ["macros.pam"] } } }
 ```
+
+### SPEC Cache Invalidation
+
+Each worker reports its parser identity before receiving a SPEC. It covers the worker
+script, RPM version, loaded `librpm*` and `_rpm.*` binaries and standard system
+configuration (`rpmrc`, `platform`, `macros`, `macros.*`, Lua and file attributes
+under `/usr/lib/rpm` and `/etc/rpm`, plus `/etc/rpmrc`). Keep those inputs immutable
+during a run. Unreadable inputs, symlinked configuration directories or a different
+identity on worker rotation stop collection rather than renewing old facts.
+
+Changing the parser invalidates even fresh SPEC facts on the next run. A Web-only
+change does not. Declare repository inputs via `spec_macro_packages` or
+`local_sources`; arbitrary external macro loaders are outside this cache contract.

@@ -22,8 +22,10 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% endblock %}
 {% block content %}
   <section class="panel workspace" aria-label="Package explorer">
-    <form id="package-filter-form" class="toolbar" action="/" method="get"
-          hx-get="/" hx-target="#package-results" hx-push-url="true">
+    <form id="package-filter-form" class="toolbar" action="/" method="get">
+      {% for sel in view.select_params %}
+        <input type="hidden" name="select" value="{{ sel }}">
+      {% endfor %}
       <input type="hidden" name="stream" value="{{ view.stream_id }}">
       <input type="hidden" name="per_page" value="{{ view.per_page }}">
       <label class="search">
@@ -32,7 +34,7 @@ SPDX-License-Identifier: MulanPSL-2.0
         </svg>
         <span class="sr">Search packages</span>
         <input id="package-search" type="search" name="q" value="{{ view.q }}"
-               maxlength="100" placeholder="{{ 'Package name' if summary_only else 'Package, subpackage, upstream or CVE' }}"
+               maxlength="100" placeholder="{{ 'Package name' if summary_only else 'Package, subpackage or upstream' }}"
                title="One or two characters match package prefixes.">
       </label>
       {% if not summary_only %}
@@ -47,6 +49,6 @@ SPDX-License-Identifier: MulanPSL-2.0
       <button type="submit">Search</button>
       <a class="reset" href="{{ reset_href }}">Reset</a>
     </form>
-    <div id="package-results" hx-target="#package-results" hx-push-url="true">{% include "_package_results.html" %}</div>
+    <div id="package-results">{% include "_package_results.html" %}</div>
   </section>
 {% endblock %}

@@ -39,7 +39,7 @@ from lookout.domains.upstream_version.models import (
     UpstreamVersionFact,
     decode_upstream_version_fact,
 )
-from lookout.kernel import StorageError, read_meta_state, read_tx
+from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
 from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
@@ -173,6 +173,7 @@ class PackageDetailView:
     upstream_requirements: UpstreamRequirementsFact | None
     upstream_requirements_historical: bool
     rule_proposal: RuleProposalView
+    inventory_published: bool = False
 
     @property
     def version_check(self) -> ObservationStatusView | None:
@@ -401,6 +402,7 @@ def detail_snapshot(
         )
         if if_none_match_satisfied(if_none_match, etag):
             return etag, None
+        head = read_published_head(conn, catalog, stream.stream_id)
         streams = _stream_peers(conn, catalog, name)
         bound = bound_build_targets(conn, stream)
         # A matching validator must not fetch a potentially long SPEC changelog.
@@ -434,6 +436,7 @@ def detail_snapshot(
     )
     return etag, PackageDetailView(
         revision=meta.revision,
+        inventory_published=head is not None,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
         streams=streams,
