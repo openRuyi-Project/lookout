@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 
 from fastapi import HTTPException
 
-from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
+from lookout.config import BuildTarget, PackagePolicy, ResolvedCatalog, StreamConfig
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -321,20 +321,25 @@ def _previous_assessment(
     item: PackageListItem,
     catalog: ResolvedCatalog,
     statuses: tuple[ObservationStatusView, ...],
-    pending: bool,
-    disabled: bool,
+    policy: PackagePolicy,
+    version: UpstreamVersionFact | None,
 ) -> bool:
     if fact is None:
         return False
+    # A label or watch can need collection without changing the release under review.
+    if fact.upgrade.version is not None:
+        track = catalog.tracks.get(policy.comparison_track or "")
+        if track is None or version is None or not version.matches_comparison(policy, track):
+            return True
+        if (version.upstream_id, item.upstream_version) != (
+            f"{fact.ecosystem}:{fact.upstream_name}", fact.upgrade.version
+        ):
+            return True
     return (
-        disabled
+        UPSTREAM_REQUIREMENTS_DOMAIN_ID in policy.disabled_monitors
         or fact.spec_commit != item.spec_commit
         or fact.fact_state != item.upstream_requirements_state
         or fact.mapping_fingerprint != catalog.dependencies.fingerprint
-        or (
-            fact.upgrade.version is not None
-            and (pending or fact.upgrade.version != item.upstream_version)
-        )
         or any(s.is_stale for s in statuses if s.domain == UPSTREAM_REQUIREMENTS_DOMAIN_ID)
     )
 
@@ -444,8 +449,7 @@ def detail_snapshot(
         requires_pending=not disabled and (requires_due or different_inputs),
         upstream_requirements=upstream_reqs,
         upstream_requirements_historical=_previous_assessment(
-            upstream_reqs, item, catalog, statuses, proposal.pending_collection,
-            UPSTREAM_REQUIREMENTS_DOMAIN_ID in policy.disabled_monitors,
+            upstream_reqs, item, catalog, statuses, policy, version,
         ),
         rule_proposal=proposal,
     )

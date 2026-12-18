@@ -9,7 +9,7 @@
 import hashlib
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from itertools import batched
@@ -36,16 +36,18 @@ from lookout.domains.upstream_requirements.collector._pypi import (
 from lookout.domains.upstream_requirements.models import (
     UPSTREAM_REQUIREMENTS_DOMAIN_ID,
     UpstreamReleaseRequirements,
+    UpstreamRequirementsFact,
     decode_release_requirements,
     encode_release_requirements,
     encode_upstream_requirements_fact,
     evaluate_upstream_requirements,
+    public_pypi_version,
     pypi_subject_key,
 )
 from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
     decode_upstream_version_fact,
-    extract_source_release,
+    resolve_source_release,
     track_registry_identity,
 )
 from lookout.kernel import (
@@ -148,6 +150,7 @@ class _StreamContext:
     stream: StreamConfig
     plans: tuple[_PkgPlan, ...]
     stream_packages: Mapping[str, str | None]
+    spec_deadlines: Mapping[str, int]
     pypi_owners: Mapping[str, tuple[str, ...]]
 
 
@@ -168,7 +171,9 @@ def _resolve_pypi_identity(
     spec: SpecFact,
     track: VersionTrack | None,
 ) -> tuple[str, str] | None:
-    release = extract_source_release(spec, None)
+    release, conflict = resolve_source_release(spec, None)
+    if conflict:
+        return None
     if release is not None:
         return (release.name, release.version) if release.ecosystem == "PyPI" else None
     if track is None or not spec.version or not is_usable_rpm_version(spec.version):
@@ -180,10 +185,10 @@ def _resolve_pypi_identity(
 def _resolve_upgrade_target(
     policy: PackagePolicy,
     track: VersionTrack | None,
-    raw: str | None,
     row: sqlite3.Row,
     project: str,
 ) -> str | None:
+    raw = row["version_json"]
     if track is None or raw is None:
         return None
     fact = decode_upstream_version_fact(raw, expected_name=row["name"])
@@ -198,7 +203,8 @@ def _resolve_upgrade_target(
     return fact.latest_version
 
 
-def _current_spec(raw: str | None, row: sqlite3.Row) -> SpecFact | None:
+def _current_spec(row: sqlite3.Row) -> SpecFact | None:
+    raw = row["spec_json"]
     if raw is None:
         return None
     spec = decode_spec_fact(raw)
@@ -207,42 +213,21 @@ def _current_spec(raw: str | None, row: sqlite3.Row) -> SpecFact | None:
     return spec
 
 
-def _load_facts_by_domain(
-    conn: sqlite3.Connection,
-    pkg_ids: Sequence[int],
-    domain: str,
-) -> dict[int, str]:
-    loaded: dict[int, str] = {}
-    for group in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
-        rows = conn.execute(
-            f"SELECT pkg_id, fact_json FROM observation_facts "
-            f"WHERE domain = ? AND pkg_id IN ({','.join('?' * len(group))})",
-            (domain, *group),
-        )
-        for pid, raw in rows:
-            loaded[int(pid)] = str(raw)
-    return loaded
-
-
-def _is_usable_check(row: sqlite3.Row, prefix: str, ts: int) -> bool:
-    obs, cur, stale = row[f"{prefix}_obs"], row[f"{prefix}_current"], row[f"{prefix}_stale"]
-    return obs is not None and bool(cur) and (stale is None or int(stale) > ts)
-
-
 def _build_stream_plans(
-    rows: Sequence[sqlite3.Row],
-    raw_specs: Mapping[int, str],
-    raw_vers: Mapping[int, str],
+    rows: Iterable[sqlite3.Row],
     catalog: ResolvedCatalog,
     stream: StreamConfig,
 ) -> _StreamContext:
     stream_packages: dict[str, str | None] = {}
+    spec_deadlines: dict[str, int] = {}
     owners_map: dict[str, list[str]] = defaultdict(list)
     plans: list[_PkgPlan] = []
     for row in rows:
-        pid, name = int(row["pkg_id"]), str(row["name"])
-        spec = _current_spec(raw_specs.get(pid), row)
+        name = str(row["name"])
+        spec = _current_spec(row)
         stream_packages[name] = spec.version if spec else None
+        if spec and spec.version and row["s_stale"] is not None:
+            spec_deadlines[name] = row["s_stale"]
         policy = catalog.policy_for(name, stream.stream_id)
         track = catalog.tracks.get(policy.comparison_track or "")
         identity = _resolve_pypi_identity(spec, track) if spec else None
@@ -251,7 +236,7 @@ def _build_stream_plans(
         deadlines = [row["s_stale"]]
         if canonical_pypi is not None:
             owners_map[canonical_pypi].append(name)
-            tgt_ver = _resolve_upgrade_target(policy, track, raw_vers.get(pid), row, canonical_pypi)
+            tgt_ver = _resolve_upgrade_target(policy, track, row, canonical_pypi)
             if tgt_ver:
                 deadlines.append(row["v_stale"])
         plans.append(
@@ -271,7 +256,7 @@ def _build_stream_plans(
             )
         )
     pypi_owners = {k: tuple(sorted(v)) for k, v in owners_map.items()}
-    return _StreamContext(stream, tuple(plans), stream_packages, pypi_owners)
+    return _StreamContext(stream, tuple(plans), stream_packages, spec_deadlines, pypi_owners)
 
 
 def _load_stream_context(
@@ -282,30 +267,33 @@ def _load_stream_context(
 ) -> _StreamContext | None:
     if read_synced_head(conn, catalog, stream.stream_id) is None:
         return None
+    # Keep the full inventory for dependency lookup, but only read current candidate payloads.
     rows = conn.execute(
         """
-        SELECT p.pkg_id, p.name, p.spec_commit, p.packaged_version,
+        SELECT p.name, p.spec_commit, p.packaged_version,
                u.check_state AS u_check, u.input_fingerprint AS u_fp,
                u.next_due_at AS u_due, u.stale_at AS u_stale,
-               s.observed_at AS s_obs, s.stale_at AS s_stale,
-               s.input_fingerprint = s.attempt_fingerprint AS s_current,
-               v.observed_at AS v_obs, v.stale_at AS v_stale,
-               v.input_fingerprint = v.attempt_fingerprint AS v_current
+               s.stale_at AS s_stale, sf.fact_json AS spec_json,
+               v.stale_at AS v_stale, vf.fact_json AS version_json
         FROM packages AS p
         LEFT JOIN observation_checks AS u ON u.pkg_id = p.pkg_id AND u.domain = ?
         LEFT JOIN observation_checks AS s ON s.pkg_id = p.pkg_id AND s.domain = ?
-        LEFT JOIN observation_checks AS v ON v.pkg_id = p.pkg_id AND v.domain = ?
+            AND s.observed_at IS NOT NULL AND s.input_fingerprint = s.attempt_fingerprint
+            AND (s.stale_at IS NULL OR s.stale_at > ?)
+        LEFT JOIN observation_facts AS sf ON sf.pkg_id = s.pkg_id AND sf.domain = s.domain
+        LEFT JOIN observation_checks AS v ON v.pkg_id = s.pkg_id AND v.domain = ?
+            AND v.fact_state = 'outdated' AND v.observed_at IS NOT NULL
+            AND v.input_fingerprint = v.attempt_fingerprint
+            AND (v.stale_at IS NULL OR v.stale_at > ?)
+        LEFT JOIN observation_facts AS vf ON vf.pkg_id = v.pkg_id AND vf.domain = v.domain
         WHERE p.stream_id = ? ORDER BY p.pkg_id
         """,
-        (UPSTREAM_REQUIREMENTS_DOMAIN_ID, SPEC_DOMAIN_ID, VERSION_DOMAIN_ID, stream.stream_id),
-    ).fetchall()
-    raw_specs = _load_facts_by_domain(
-        conn, [int(r["pkg_id"]) for r in rows if _is_usable_check(r, "s", ts)], SPEC_DOMAIN_ID
+        (
+            UPSTREAM_REQUIREMENTS_DOMAIN_ID, SPEC_DOMAIN_ID, ts, VERSION_DOMAIN_ID, ts,
+            stream.stream_id,
+        ),
     )
-    raw_vers = _load_facts_by_domain(
-        conn, [int(r["pkg_id"]) for r in rows if _is_usable_check(r, "v", ts)], VERSION_DOMAIN_ID
-    )
-    return _build_stream_plans(rows, raw_specs, raw_vers, catalog, stream)
+    return _build_stream_plans(rows, catalog, stream)
 
 
 def _cached_releases(
@@ -445,31 +433,62 @@ def _inactive_plan_write(plan: _PkgPlan, counts: _Counts) -> ObservationWrite | 
     )
 
 
-def _release_deadline(plan: _PkgPlan, slots: Sequence[_ReleaseSlot]) -> int | None:
-    # A failed fetch has a retry deadline, not a new evidence lifetime.
+def _needs_python_version(slot: _ReleaseSlot) -> bool:
+    # A false marker removes the row, but the Python version that excluded it still matters.
+    if slot.error or slot.release is None:
+        return False
+    return any(
+        clause.marker
+        and ("python_version" in clause.marker or "python_full_version" in clause.marker)
+        for clause in slot.release.clauses
+    )
+
+
+def _release_deadline(
+    plan: _PkgPlan,
+    slots: Sequence[_ReleaseSlot],
+    fact: UpstreamRequirementsFact,
+    spec_deadlines: Mapping[str, int],
+    python_package: str | None,
+) -> int | None:
+    # Failed fetches have retry deadlines; local builds expire with their SPEC inputs.
     valid = [slot.stale_at for slot in slots if not slot.error and slot.stale_at is not None]
-    return min((*plan.input_deadlines, *valid)) if valid else None
+    if slots and not valid:
+        return None
+    providers = {
+        row.mapped_package
+        for scope in (fact.current, fact.upgrade)
+        for row in scope.assessments
+        if row.mapped_package is not None
+    }
+    if python_package and any(_needs_python_version(slot) for slot in slots):
+        providers.add(python_package)
+    valid.extend(spec_deadlines[p] for p in providers if p in spec_deadlines)
+    return min((*plan.input_deadlines, *valid), default=None)
 
 
 def _plan_observation_write(
     plan: _PkgPlan,
-    fact_state: str,
-    fact_json: str,
-    fp: str,
+    fact: UpstreamRequirementsFact,
+    target_scope: tuple[tuple[str, str], ...],
     active_slots: Sequence[_ReleaseSlot],
+    expires: int | None,
     ts: int,
     counts: _Counts,
 ) -> ObservationWrite | None:
-    next_due = min(s.next_due for s in active_slots)
-    expires = _release_deadline(plan, active_slots)
+    fact_json = encode_upstream_requirements_fact(fact)
+    # Check times control scheduling, not the identity of a local decision.
+    fp = canonical_digest((target_scope, hashlib.sha256(fact_json.encode()).hexdigest()))
+    deadlines = [s.next_due for s in active_slots]
     if expires is not None:
-        next_due = min(next_due, expires)
+        deadlines.append(expires)
+    next_due = min(deadlines, default=0)
     stale_after = expires - ts if expires is not None else 0
     error = (
         " · ".join(
-            f"{role}: {slot.error}"
-            for role, slot in zip(("Current", "Candidate"), active_slots, strict=False)
-            if slot.error
+            f"{role}: {scope.note}"
+            for role, scope in (("Current", fact.current), ("Candidate", fact.upgrade))
+            if scope.status == "error"
         )
         or None
     )
@@ -494,7 +513,7 @@ def _plan_observation_write(
         stream_id=plan.stream_id,
         name=plan.name,
         domain=UPSTREAM_REQUIREMENTS_DOMAIN_ID,
-        fact_state=fact_state,
+        fact_state=fact.fact_state,
         fact_json=fact_json,
         error=error,
         input_fingerprint=fp,
@@ -522,8 +541,8 @@ def _evaluate_active_plan(
         if plan.target_version is not None
         else None
     )
-    cur_slot = slots[cur_key]
-    tgt_slot = slots[tgt_key] if tgt_key is not None else None
+    cur_slot = slots.get(cur_key)
+    tgt_slot = slots.get(tgt_key) if tgt_key is not None else None
     touched.update(k for k in (cur_key, tgt_key) if k is not None and k in fetched)
 
     fact = evaluate_upstream_requirements(
@@ -533,20 +552,22 @@ def _evaluate_active_plan(
         upstream_name=plan.canonical_pypi,
         current_version=plan.current_version,
         target_version=plan.target_version,
-        current_release=cur_slot.release,
+        current_release=cur_slot.release if cur_slot else None,
         target_release=tgt_slot.release if tgt_slot else None,
         stream_targets=ctx.stream.targets,
         dependencies=catalog.dependencies,
         stream_packages=ctx.stream_packages,
         pypi_owners=ctx.pypi_owners,
-        current_error=cur_slot.error,
+        current_error=cur_slot.error if cur_slot else None,
         target_error=tgt_slot.error if tgt_slot else None,
     )
-    fact_json = encode_upstream_requirements_fact(fact)
-    # Check times control scheduling, not the identity of a local decision.
-    fp = canonical_digest((target_scope, hashlib.sha256(fact_json.encode()).hexdigest()))
-    active_slots = (cur_slot, tgt_slot) if tgt_slot is not None else (cur_slot,)
-    return _plan_observation_write(plan, fact.fact_state, fact_json, fp, active_slots, ts, counts)
+    active_slots = tuple(slot for slot in (cur_slot, tgt_slot) if slot is not None)
+    expires = _release_deadline(
+        plan, active_slots, fact, ctx.spec_deadlines, catalog.dependencies.packages.get("python")
+    )
+    return _plan_observation_write(
+        plan, fact, target_scope, active_slots, expires, ts, counts
+    )
 
 
 def _evaluate_stream(
@@ -592,15 +613,10 @@ def _collect_needed_releases(
         for plan in ctx.plans:
             if plan.disabled or plan.canonical_pypi is None or plan.current_version is None:
                 continue
-            needed[pypi_subject_key(plan.canonical_pypi, plan.current_version)] = (
-                plan.canonical_pypi,
-                plan.current_version,
-            )
-            if plan.target_version is not None:
-                needed[pypi_subject_key(plan.canonical_pypi, plan.target_version)] = (
-                    plan.canonical_pypi,
-                    plan.target_version,
-                )
+            for version in (plan.current_version, plan.target_version):
+                if version is not None and public_pypi_version(version) is not None:
+                    key = pypi_subject_key(plan.canonical_pypi, version)
+                    needed[key] = (plan.canonical_pypi, version)
     return needed
 
 

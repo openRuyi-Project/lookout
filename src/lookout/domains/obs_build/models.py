@@ -246,14 +246,9 @@ class ObsFlavorBuild:
     def reason(self) -> str | None:
         return extract_obs_build_reason(self.raw_status, self.details)
 
-    def matches_source_at(
-        self,
-        *,
-        status_ok: bool,
-        history_ok: bool,
-    ) -> bool | None:
-        """Return whether the current OBS source hash has a confirmed succeeded build."""
-        if not self.srcmd5 or not status_ok:
+    def matches_source_at(self, *, history_ok: bool) -> bool | None:
+        """Compare a live flavor against its last confirmed build."""
+        if not self.srcmd5:
             return None
         # A matching success survives a history outage. A negative needs fresh history.
         if self.last_success is not None and self.last_success.srcmd5 == self.srcmd5:
@@ -340,12 +335,14 @@ class ObsTargetBuild:
 
     def active_matches(self, *, history_fresh: bool) -> Iterator[bool | None]:
         """Yield one vote per active flavor, none for a fully excluded target."""
+        # A retained exclusion is history, not proof that the target is still inactive.
+        if self.status_error is not None:
+            yield None
+            return
+        history_ok = self.is_history_ok and history_fresh
         for flavor in self.flavors:
             if flavor.raw_status not in _INACTIVE_BUILD_STATUSES:
-                yield flavor.matches_source_at(
-                    status_ok=self.status_error is None,
-                    history_ok=self.is_history_ok and history_fresh,
-                )
+                yield flavor.matches_source_at(history_ok=history_ok)
 
 
 @dataclass(frozen=True, slots=True)

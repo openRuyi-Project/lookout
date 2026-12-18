@@ -240,9 +240,7 @@ def test_multibuild_flavors_preserve_divergent_successes_and_worst_flavor_log(
     assert all(t.last_success is None for t in fact.targets.values())
     assert fact.targets["rva20"].flavors[1].last_success is not None
     assert fact.targets["rva20"].flavors[1].last_success.version == "3.9.0"
-    assert (
-        fact.targets["rva20"].flavors[1].matches_source_at(status_ok=True, history_ok=True) is None
-    )
+    assert fact.targets["rva20"].flavors[1].matches_source_at(history_ok=True) is None
 
 
 def test_bounded_fair_header_version_backfill_identity_cache_and_rebuild_isolation(

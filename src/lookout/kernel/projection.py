@@ -14,7 +14,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from itertools import batched, chain
 from types import MappingProxyType
-from typing import Any, Final, cast
+from typing import Any, Final, NamedTuple, cast
 
 from lookout.config import ResolvedCatalog
 from lookout.kernel.db import (
@@ -79,25 +79,19 @@ PROJECTION_DOMAIN_COLUMNS: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-_UPSERT_PROJECTION_SQL: Final[str] = """
-INSERT INTO package_projection (
-    pkg_id, stream_id, name, name_sort, buildsystem, source_state, build_state,
-    version_state, security_state, eol_state, license_state, yanked_state, requires_state,
-    upstream_requirements_state, reverse_dep_count, has_active_observation, has_check_error,
-    min_stale_at, updated_at, summary_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+# Use the same domain order for SQL columns and bound values. A new facet must not
+# silently shift its neighbours when a projection is rebuilt or refreshed.
+_PROJECTION_COLUMNS: Final = (
+    "pkg_id", "stream_id", "name", "name_sort", "buildsystem",
+    *PROJECTION_DOMAIN_COLUMNS.values(),
+    "reverse_dep_count", "has_active_observation", "has_check_error",
+    "min_stale_at", "updated_at", "summary_json",
+)
+_UPSERT_PROJECTION_SQL: Final = f"""
+INSERT INTO package_projection ({", ".join(_PROJECTION_COLUMNS)})
+VALUES ({", ".join("?" for _ in _PROJECTION_COLUMNS)})
 ON CONFLICT(pkg_id) DO UPDATE SET
-    stream_id = excluded.stream_id, name = excluded.name, name_sort = excluded.name_sort,
-    buildsystem = excluded.buildsystem, source_state = excluded.source_state,
-    build_state = excluded.build_state, version_state = excluded.version_state,
-    security_state = excluded.security_state, eol_state = excluded.eol_state,
-    license_state = excluded.license_state, yanked_state = excluded.yanked_state,
-    requires_state = excluded.requires_state,
-    upstream_requirements_state = excluded.upstream_requirements_state,
-    reverse_dep_count = excluded.reverse_dep_count,
-    has_active_observation = excluded.has_active_observation,
-    has_check_error = excluded.has_check_error, min_stale_at = excluded.min_stale_at,
-    updated_at = excluded.updated_at, summary_json = excluded.summary_json
+    {", ".join(f"{col} = excluded.{col}" for col in _PROJECTION_COLUMNS if col != "pkg_id")}
 """
 
 
@@ -281,7 +275,7 @@ def _dependency_projection(
     pkg: sqlite3.Row,
     obs: sqlite3.Row,
     observations: Mapping[str, sqlite3.Row],
-    candidate: str | None,
+    candidate: tuple[str, str] | None,
 ) -> str:
     state = str(obs["fact_state"])
     if state in {"untracked", "not_applicable", "unknown"}:
@@ -293,34 +287,38 @@ def _dependency_projection(
     ):
         return "unknown"
     if obs["domain"] == "upstream_requirements" and (
-        candidate is None or obs["candidate"] != candidate or obs["changed_input"]
+        candidate is None
+        or (obs["project"], obs["candidate"]) != candidate
+        or obs["changed_input"]
     ):
         return "unknown"
     return state
 
 
-def _version_projection(
-    pkg: sqlite3.Row,
-    version: sqlite3.Row | None,
-    fields: dict[str, str | None],
-    *,
-    need_fts: bool,
-) -> tuple[str, str | None]:
-    """Keep the observed latest release, but only authorize a current upgrade candidate."""
+class _VersionProjection(NamedTuple):
+    state: str
+    latest: str | None
+    project: str | None
+    candidate: tuple[str, str] | None
+
+
+def _version_projection(pkg: sqlite3.Row, version: sqlite3.Row | None) -> _VersionProjection:
+    """Keep the last observed release searchable even if it no longer authorizes an upgrade."""
     if version is None:
-        return "untracked", None
+        return _VersionProjection("untracked", None, None, None)
     fact = _decode_fact_object(version["fact_json"], pkg["pkg_id"], "upstream_version")
-    fields["upstream_version"] = _clean_fact_str(fact.get("latest_version"))
-    if need_fts:
-        fields["upstream_id"] = _clean_fact_str(fact.get("upstream_id")) or ""
     state = str(version["fact_state"])
     if state in {"current", "changed", "outdated", "ahead"} and any(
         key in fact and fact[key] != pkg[key] for key in ("spec_commit", "packaged_version")
     ):
-        return "unknown", None
-    if state == "outdated" and not version["changed_input"]:
-        return state, fields["upstream_version"]
-    return state, None
+        state = "unknown"
+    latest = _clean_fact_str(fact.get("latest_version"))
+    project = _clean_fact_str(fact.get("upstream_id"))
+    # Between polls, unrelated projects may advertise the same version.
+    candidate = None
+    if state == "outdated" and not version["changed_input"] and project and latest:
+        candidate = (project, latest)
+    return _VersionProjection(state, latest, project, candidate)
 
 
 def _build_projection_row(
@@ -340,21 +338,15 @@ def _build_projection_row(
     has_active_obs = 0
     has_check_error = 0
     stale_candidates: list[int] = []
-    extracted: dict[str, str | None] = {
-        "upstream_id": "",
-        "upstream_version": None,
-    }
     domain_summaries: dict[str, dict[str, Any]] = {}
 
-    version_state, candidate = _version_projection(
-        pkg_row, pkg_obs.get("upstream_version"), extracted, need_fts=need_fts
-    )
+    version = _version_projection(pkg_row, pkg_obs.get("upstream_version"))
     for domain, obs in pkg_obs.items():
         fact_state = str(obs["fact_state"])
         if domain in {"requires", "upstream_requirements"}:
-            fact_state = _dependency_projection(pkg_row, obs, pkg_obs, candidate)
+            fact_state = _dependency_projection(pkg_row, obs, pkg_obs, version.candidate)
         elif domain == "upstream_version":
-            fact_state = version_state
+            fact_state = version.state
         check_state = str(obs["check_state"])
         stale_at = None if obs["stale_at"] is None else int(obs["stale_at"])
 
@@ -377,7 +369,7 @@ def _build_projection_row(
         {
             "packaged_version": pkg_row["packaged_version"],
             "packaged_release": pkg_row["packaged_release"],
-            "upstream_version": extracted["upstream_version"],
+            "upstream_version": version.latest,
             "has_bundled_vendor": bool(pkg_row["has_bundled_vendor"]),
             "spec_commit": pkg_row["spec_commit"],
             "targets": dict(pkg_builds),
@@ -393,15 +385,7 @@ def _build_projection_row(
         name,
         name.casefold(),
         buildsystem,
-        col_states["source_state"],
-        col_states["build_state"],
-        col_states["version_state"],
-        col_states["security_state"],
-        col_states["eol_state"],
-        col_states["license_state"],
-        col_states["yanked_state"],
-        col_states["requires_state"],
-        col_states["upstream_requirements_state"],
+        *col_states.values(),
         rev_count,
         has_active_obs,
         has_check_error,
@@ -415,7 +399,7 @@ def _build_projection_row(
         pkg_id,
         name,
         _fts_tokens(pkg_obs.get("rpm_spec"), "subpackages"),
-        extracted["upstream_id"] or "",
+        version.project or "",
         _fts_tokens(pkg_obs.get("security"), "advisory_ids"),
     )
 
@@ -460,6 +444,9 @@ def _materialize_chunk(
         "THEN json_extract(fact_json, '$.spec_commit') END anchor, "
         "CASE WHEN domain = 'upstream_requirements' "
         "THEN json_extract(fact_json, '$.upgrade.version') END candidate, "
+        "CASE WHEN domain = 'upstream_requirements' "
+        "THEN json_extract(fact_json, '$.ecosystem') || ':' || "
+        "json_extract(fact_json, '$.upstream_name') END project, "
         "attempt_fingerprint != input_fingerprint AS changed_input, "
         f"CASE WHEN domain IN ({','.join('?' * len(payloads))}) THEN fact_json END AS fact_json "
         f"FROM observations WHERE pkg_id IN ({placeholders}) ORDER BY pkg_id, domain",

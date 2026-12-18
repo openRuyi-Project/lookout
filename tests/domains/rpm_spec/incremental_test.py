@@ -220,6 +220,22 @@ def test_incremental_package_update_macro_invalidation_and_authoritative_pruning
     assert after_prune.items[0].reverse_dep_count == 0
 
 
+def test_changelog_depth_changes_the_fact_but_poll_intervals_do_not(spec_env: SpecTestEnv) -> None:
+    spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
+    commit = spec_env.commit("Add ripgrep")
+    spec_env.schedule = replace(spec_env.schedule, changelog_limit=0)
+    spec_env.collect(now=100)
+    assert spec_env.fact("ripgrep").changelog == ()
+
+    spec_env.schedule = replace(spec_env.schedule, changelog_limit=1)
+    spec_env.collect(now=101)
+    history = spec_env.fact("ripgrep").changelog
+    assert history and [entry.commit for entry in history] == [commit]
+
+    spec_env.schedule = replace(spec_env.schedule, retry_base_sec=10)
+    assert spec_env.collect(now=102).evaluated_packages == 0
+
+
 def test_disagreeing_target_versions_are_order_independent(spec_env: SpecTestEnv) -> None:
     fwd_creek = replace(spec_env.shipped_catalog.streams["creek"], spec_macro_packages=())
     rev_targets = MappingProxyType(dict(reversed(list(fwd_creek.targets.items()))))

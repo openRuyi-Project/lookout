@@ -146,6 +146,24 @@ def test_history_expiry_is_per_target_and_does_not_erase_a_success(obs_env: ObsT
     assert _match(obs_env, 4100) is None
 
 
+def test_missing_target_cannot_reuse_an_exclusion_to_confirm_its_siblings(
+    obs_env: ObsTestEnv,
+) -> None:
+    obs_env.seed_successful_hub()
+    obs_env.obs.set_status("rva20", "hub", "excluded")
+    obs_env.collect(now=100)
+    assert _match(obs_env, 100) is True
+
+    obs_env.obs.omit_result_targets.add("rva20")
+    obs_env.collect(now=110, status_only=True)
+    assert obs_env.read_fact("hub").targets["rva20"].raw_status == "excluded"
+    assert _match(obs_env, 110) is None
+
+    obs_env.obs.omit_result_targets.clear()
+    obs_env.collect(now=120, status_only=True)
+    assert _match(obs_env, 120) is True
+
+
 def test_status_outage_retains_history_not_current_answer(obs_env: ObsTestEnv) -> None:
     _seed(obs_env)
     obs_env.obs.fail_substrings.add("/_result")

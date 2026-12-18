@@ -117,11 +117,27 @@ class _PassCounters:
             self.unknown += 1
 
 
-@dataclass(slots=True)
 class _ProviderCache:
-    loaded: set[str]
-    by_target: dict[str, dict[str, list[ProvidedCapability]]]
-    unconfirmed: _Unconfirmed
+    """Target-scoped inputs shared by batches from one inventory revision."""
+
+    def __init__(self) -> None:
+        self.loaded: set[str] = set()
+        self.by_target: dict[str, dict[str, list[ProvidedCapability]]] = {}
+        self.unconfirmed: _Unconfirmed = set()
+        self.spec_expiry: dict[int, int] = {}
+        self.capability_expiry: dict[tuple[str, str], int] = {}
+
+    def deadline(
+        self, pkg_id: int, requirements: Mapping[str, Sequence[DeclaredRequirement]], limit: int,
+    ) -> int:
+        # A consumer cannot vouch for a provider after its SPEC expires. Raw imports
+        # have no SPEC clock; unrelated targets must not shorten this assessment.
+        expires = min(limit, self.spec_expiry.get(pkg_id, limit))
+        for tid, declarations in requirements.items():
+            for req in declarations:
+                key = (tid, req.capability_name)
+                expires = min(expires, self.capability_expiry.get(key, expires))
+        return expires
 
 
 _DEFAULT_SCHEDULE: Final = RequiresScheduleConfig()
@@ -274,16 +290,16 @@ def _scan_stream(
         """,
         (REQUIRES_DOMAIN_ID, SPEC_DOMAIN_ID, stream.stream_id),
     ).fetchall()
-    modes = {r["pkg_id"]: _spec_mode(r, ts) for r in rows}
-    partials = _load_outcomes(
-        conn,
-        stream,
-        {
-            r["pkg_id"]: (r["name"], r["spec_commit"])
-            for r in rows
-            if modes[r["pkg_id"]] == "partial"
-        },
-    )
+    modes: dict[int, str] = {}
+    partial_specs: dict[int, tuple[str, str | None]] = {}
+    for row in rows:
+        pid = row["pkg_id"]
+        modes[pid] = _spec_mode(row, ts)
+        if modes[pid] in {"ok", "partial"}:
+            cache.spec_expiry[pid] = row["spec_stale"]
+        if modes[pid] == "partial":
+            partial_specs[pid] = row["name"], row["spec_commit"]
+    partials = _load_outcomes(conn, stream, partial_specs)
     for pid, mode in modes.items():
         if mode in {"unknown", "partial", "excluded"}:
             outcomes = partials.get(pid, {})
@@ -353,9 +369,14 @@ def _load_providers(
             (stream_id, *group),
         )
         for tid, cap, name, constraint, pid in rows:
+            confirmed = (pid, tid) not in cache.unconfirmed
             cache.by_target.setdefault(tid, {}).setdefault(cap, []).append(
-                ProvidedCapability(name, constraint, confirmed=(pid, tid) not in cache.unconfirmed)
+                ProvidedCapability(name, constraint, confirmed=confirmed)
             )
+            if confirmed and (expires := cache.spec_expiry.get(pid)) is not None:
+                key = (tid, cap)
+                previous = cache.capability_expiry.get(key, expires)
+                cache.capability_expiry[key] = min(expires, previous)
         cache.loaded.update(group)
 
 
@@ -398,6 +419,8 @@ def _evaluate(
             next_due_at=0,
         )
 
+    expires = cache.deadline(plan.pkg_id, requirements, ts + schedule.stale_after_sec)
+    due = min(expires, ts + schedule.recheck_interval_sec)
     raw = encode_requires_fact(fact)
     fp = plan.token + ":" + hashlib.sha256(raw.encode()).hexdigest()
     if plan.previous == fp:
@@ -407,8 +430,8 @@ def _evaluate(
             name=plan.name,
             domain=REQUIRES_DOMAIN_ID,
             input_fingerprint=fp,
-            stale_after_sec=schedule.stale_after_sec,
-            next_due_at=ts + schedule.recheck_interval_sec,
+            stale_after_sec=expires - ts,
+            next_due_at=due,
         )
     counters.updated += 1
     return ObservationWrite.fresh(
@@ -418,8 +441,8 @@ def _evaluate(
         fact_state=fact.fact_state,
         fact_json=raw,
         input_fingerprint=fp,
-        stale_after_sec=schedule.stale_after_sec,
-        next_due_at=ts + schedule.recheck_interval_sec,
+        stale_after_sec=expires - ts,
+        next_due_at=due,
     )
 
 
@@ -479,7 +502,7 @@ def collect_stream_requires(
         raise RequiresCollectError(f"unknown stream_id {stream_id!r} in catalog")
     ts = now_sec(now)
     counters = _PassCounters()
-    cache = _ProviderCache(set(), {}, set())
+    cache = _ProviderCache()
     projected = 0
     try:
         if read_meta_state(conn).dirty_count:

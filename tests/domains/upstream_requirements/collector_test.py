@@ -173,8 +173,13 @@ def _seed_stream(
     demo_latest: str | None,
     head: str,
     input_ttl: int = 7200,
+    source_version: str | None = "1.0",
+    demo_version: str = "1.0",
 ) -> None:
-    pypi_url = "https://files.pythonhosted.org/packages/source/d/demo/demo-1.0.tar.gz"
+    pypi_url = (
+        f"https://files.pythonhosted.org/packages/source/d/demo/demo-{source_version}.tar.gz"
+        if source_version else None
+    )
     obs = [
         ObservationWrite.fresh(
             stream_id=stream_id,
@@ -201,7 +206,7 @@ def _seed_stream(
             name="python-demo",
             domain=SPEC_DOMAIN_ID,
             fact_state="ok",
-            fact_json=encode_spec_fact(_spec("python-demo", "1.0", head, pypi_url)),
+            fact_json=encode_spec_fact(_spec("python-demo", demo_version, head, pypi_url)),
             input_fingerprint=f"spec-demo-{stream_id}",
             stale_after_sec=input_ttl,
             next_due_at=9000,
@@ -211,14 +216,14 @@ def _seed_stream(
         vfact = UpstreamVersionFact(
             name="python-demo",
             fact_state="outdated",
-            packaged_version="1.0",
+            packaged_version=demo_version,
             spec_commit=head,
             comparison_track="python-demo",
             comparison_source="pypi",
             comparison_track_fingerprint=catalog.tracks["python-demo"].fingerprint,
             track_label=None,
             latest_version=demo_latest,
-            upstream_id="demo",
+            upstream_id="PyPI:demo",
         )
         obs.append(
             ObservationWrite.fresh(
@@ -239,7 +244,9 @@ def _seed_stream(
             PackageSourceWrite(
                 stream_id, "python-torch", spec_commit=head, packaged_version=torch_ver
             ),
-            PackageSourceWrite(stream_id, "python-demo", spec_commit=head, packaged_version="1.0"),
+            PackageSourceWrite(
+                stream_id, "python-demo", spec_commit=head, packaged_version=demo_version
+            ),
         ),
         observations=obs,
         publication=SpecInventory(
@@ -460,6 +467,98 @@ def test_candidate_and_spec_changes_retire_only_the_decision(tmp_path: Path) -> 
             check_historical()
 
 
+@pytest.mark.parametrize(
+    ("current", "candidate", "statuses", "public"),
+    [
+        ("0.5.10+git20260921.4e6b4c2", None, ("unsupported", "not_applicable"), None),
+        ("1.0+vendor.1", "2.0", ("unsupported", "ok"), "2.0"),
+        ("1.0", "2.0+vendor.2", ("ok", "unsupported"), "1.0"),
+    ],
+)
+def test_local_builds_have_no_pypi_evidence_or_retries(
+    tmp_path: Path, current: str, candidate: str | None,
+    statuses: tuple[str, str], public: str | None,
+) -> None:
+    cat = _catalog(dep_packages={"python": "python"})
+    urls = [f"https://pypi.org/pypi/demo/{public}/json"] if public else []
+    payloads: dict[str, dict[str, object] | int] = {
+        url: {"requires_python": ">=3.12"} for url in urls
+    }
+    with closing(open_writer(tmp_path / "local.db")) as writer, _FakePyPiClient(payloads) as client:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", head="h",
+            source_version=None, demo_version=current, demo_latest=candidate,
+        )
+        first = collect_upstream_requirements(writer, cat, client, now=200)["creek"]
+        revision = read_meta_state(writer).revision
+        collect_upstream_requirements(writer, cat, client, now=500)
+        assert client.calls == urls
+        assert first.fetched_releases == len(urls) and first.degraded_packages == 0
+        assert writer.execute("SELECT count(*) FROM upstream_evidence").fetchone()[0] == len(urls)
+        assert read_meta_state(writer).revision == revision
+        raw = writer.execute(
+            "SELECT fact_json, next_due_at, stale_at FROM observation_facts "
+            "JOIN observation_checks USING(pkg_id, domain) WHERE domain = ?",
+            (UPSTREAM_REQUIREMENTS_DOMAIN_ID,),
+        ).fetchone()
+        assert raw["next_due_at"] == raw["stale_at"] == 7300
+        fact = decode_upstream_requirements_fact(raw["fact_json"], expected_name="python-demo")
+        assert (fact.current.version, fact.upgrade.version) == (current, candidate)
+        assert (fact.current.status, fact.upgrade.status) == statuses
+        assert fact.fact_state == ("unknown" if candidate else "not_applicable")
+
+
+def test_conflicting_source_version_cannot_authorize_a_release(tmp_path: Path) -> None:
+    cat = _catalog(dep_packages={})
+    with closing(open_writer(tmp_path / "conflict.db")) as writer, _FakePyPiClient({}) as client:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", demo_latest="2.0",
+            head="h", source_version="1.1",
+        )
+        collect_upstream_requirements(writer, cat, client, now=200)
+        assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("provider", "requirement", "before", "deadline", "after"),
+    [
+        ("python-torch", "torch>=3", "blocked", 300, "unknown"),
+        ("python", "torch>=3; python_version >= '3.12'", "compatible", 300, "unknown"),
+        ("python-torch", "torch>=3; python_version >= '3.12'", "compatible", 7300, "compatible"),
+        ("python", "torch>=3; sys_platform == 'linux'", "blocked", 7300, "blocked"),
+    ],
+)
+def test_dependency_expiry_limits_only_its_consumers(
+    tmp_path: Path, provider: str, requirement: str, before: str, deadline: int, after: str,
+) -> None:
+    cat = _catalog(dep_packages={"python": "python", "pypi.torch": "python-torch"})
+    payloads: dict[str, dict[str, object] | int] = {
+        "https://pypi.org/pypi/demo/1.0/json": {"requires_dist": []},
+        "https://pypi.org/pypi/demo/2.0/json": {"requires_dist": [requirement]},
+    }
+    with closing(open_writer(tmp_path / "dep.db")) as writer, _FakePyPiClient(payloads) as client:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", demo_latest="2.0", head="h"
+        )
+        writer.execute(
+            "UPDATE observation_checks SET stale_at=300 WHERE domain='rpm_spec' "
+            "AND pkg_id=(SELECT pkg_id FROM packages WHERE name=?)", (provider,),
+        )
+        writer.commit()
+        sql = (
+            "SELECT fact_state, stale_at, next_due_at FROM observation_checks "
+            "WHERE domain='upstream_requirements' AND check_state='ok'"
+        )
+        collect_upstream_requirements(writer, cat, client, now=200)
+        assert tuple(writer.execute(sql).fetchone()) == (before, deadline, deadline)
+        collect_upstream_requirements(writer, cat, client, now=300)
+        assert writer.execute(sql).fetchone()[0] == after
+        assert len(client.calls) == 2
+
+
 def test_same_track_id_cannot_authorize_a_different_project(tmp_path: Path) -> None:
     cat = _catalog(dep_packages={"python": "python"})
     with closing(open_writer(tmp_path / "track.db")) as writer:
@@ -522,3 +621,32 @@ def test_release_refresh_is_staggered_conditional_and_separate_from_retries(
             assert refreshed["observed_at"] == 200 and refreshed["checked_at"] == due + 300
             assert refreshed["evidence_json"] == first["evidence_json"]
             assert refreshed["failure_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("policy", "historical"),
+    [
+        (PackagePolicy("python-demo", "python-demo", track_label="mainline"), False),
+        (PackagePolicy("python-demo", "python-demo", watch=("python-demo",)), False),
+        (PackagePolicy("python-demo", None), True),
+    ],
+)
+def test_upgrade_history_tracks_comparison_not_auxiliary_rules(
+    tmp_path: Path, policy: PackagePolicy, historical: bool,
+) -> None:
+    db = tmp_path / "rules.db"
+    cat = _catalog(dep_packages={"python": "python"})
+    urls = [f"https://pypi.org/pypi/demo/{v}/json" for v in ("1.0", "2.0")]
+    with closing(open_writer(db)) as writer, _FakePyPiClient(
+        {url: {"requires_python": ">=3.9"} for url in urls}
+    ) as client:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", demo_latest="2.0", head="h"
+        )
+        collect_upstream_requirements(writer, cat, client, now=200)
+    reloaded = replace(cat, packages={policy.package_name: PackageRules(policy)})
+    with TestClient(create_app(db_path=db, catalog=reloaded, clock=lambda: 205)) as web:
+        data = web.get("/api/v1/packages/python-demo").raise_for_status().json()
+        assert data["rule_proposal"]["pending_collection"]
+        assert data["upstream_requirements_historical"] is historical

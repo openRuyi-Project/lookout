@@ -309,6 +309,9 @@ stream at a synced revision. Its reuse key includes target identities, SPEC inpu
 partial outcomes and affected providers with unconfirmed evidence. The trusted
 edge-only write path has no SPEC checks. Published SPEC checks take precedence
 whenever present. A disabled consumer does not suppress its provider declarations.
+For an active verdict, cap both freshness and the next check at the earliest
+known SPEC expiry of the consumer and its confirmed providers on the required
+targets. A renewal may extend that time without changing the fact itself.
 
 Evaluation runs outside the write lock. Each publication (64 packages by default)
 checks the revision under the lock. An intervening writer aborts the pass. Earlier
@@ -373,10 +376,17 @@ old database separately. No schema migration or historical import is implied.
 
 A new SPEC commit or a different candidate makes an old affirmative or negative
 upgrade decision `unknown` in both the indexed projection and the summary.
+A candidate is a registry project **and** a release, not just a version string.
+A watch or display label alone does not change that identity. A verified Source0
+version conflict is not permission to guess a release from the configured track.
 The detail API preserves the old fact and flags it as
 `upstream_requirements_historical`. List facets describe the last published
 projection, not a live re-evaluation of changed configuration. Consult collection
 health for expiry. Recollect after rule changes.
+
+The local assessment expires with its inputs, including mapped dependency
+versions and the Python version used by a marker even if it excluded a clause.
+Reassess from cached declarations when only those local inputs change.
 
 Only the parsed PyPI dependency declarations use the long refresh interval.
 [PyPI retains the initial upload metadata](https://docs.pypi.org/api/json/);

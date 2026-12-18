@@ -15,6 +15,7 @@ from urllib.parse import quote
 from lookout.domains.upstream_requirements.models import (
     UpstreamReleaseRequirements,
     parse_pypi_release_metadata,
+    public_pypi_version,
 )
 
 if TYPE_CHECKING:
@@ -88,14 +89,12 @@ def fetch_pypi_release_requirements(
     """Fetch and parse one exact PyPI release without throwing transport errors."""
     import httpx2
     from packaging.utils import is_normalized_name
-    from packaging.version import InvalidVersion, Version
 
     if not is_normalized_name(canonical_name):
         return ReleaseFetchOutcome(error="Invalid PyPI project name")
-    try:
-        expected = Version(version)
-    except InvalidVersion:
-        return ReleaseFetchOutcome(error="Invalid PyPI release version")
+    expected = public_pypi_version(version)
+    if expected is None:
+        return ReleaseFetchOutcome(error="Not a public PyPI version")
 
     url = pypi_release_url(canonical_name, version)
     try:

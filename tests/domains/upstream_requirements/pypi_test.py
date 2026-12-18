@@ -78,4 +78,5 @@ def test_exact_endpoint_is_bounded_and_requires_a_cached_body_for_304(
         assert outcome.release is None and outcome.error == error
         assert fetch_pypi_release_requirements(client, "../bad", "1.0").error
         assert fetch_pypi_release_requirements(client, "demo", "../bad").error
+        assert fetch_pypi_release_requirements(client, "demo", "1.0+local").error
     assert calls == [pypi_release_url("demo", "1.0")]

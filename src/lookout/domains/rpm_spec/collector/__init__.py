@@ -295,10 +295,13 @@ def _compute_env_digest(
     sandbox: SandboxPool,
     sandbox_targets: Sequence[SandboxTarget],
     macros: Sequence[MacroInput],
+    changelog_limit: int,
 ) -> str:
     return canonical_digest(
         {
             "collector_version": SPEC_COLLECTOR_VERSION,
+            # Only history depth changes the stored fact; retry and polling intervals do not.
+            "changelog_limit": changelog_limit,
             # Identical blobs do not establish the provenance of a Git changelog.
             "source": (stream.git_repo_url, stream.git_branch),
             "backend": sandbox.config.backend,
@@ -908,7 +911,9 @@ def collect_stream_specs(
         repo_dir=repo_dir,
         stream=stream,
         head_commit=head_commit,
-        env_digest=_compute_env_digest(stream, sandbox, sandbox_targets, stream_macros),
+        env_digest=_compute_env_digest(
+            stream, sandbox, sandbox_targets, stream_macros, schedule.changelog_limit
+        ),
         history_rewritten=history_rewritten,
         sandbox_targets=sandbox_targets,
         stream_macros=stream_macros,

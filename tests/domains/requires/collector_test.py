@@ -535,6 +535,12 @@ def test_retained_edges_are_not_current_target_evidence(tmp_path: Path) -> None:
             return [fact.targets[t].status for t in targets]
 
         assert statuses(110) == ["satisfied", "satisfied"]
+        # A stopped collector cannot renew the evidence behind this verdict.
+        deadline = db.execute(
+            "SELECT stale_at, next_due_at FROM observations JOIN packages USING(pkg_id)"
+            " WHERE name='app' AND domain='requires'"
+        ).fetchone()
+        assert tuple(deadline) == (300, 300)
         commit_package_batch(db, observations=[spec("lib", "rva20")], now=120)
         assert statuses(121) == ["satisfied", "unknown"]
         commit_package_batch(db, observations=[spec("lib")], now=130)

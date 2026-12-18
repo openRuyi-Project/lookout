@@ -590,10 +590,11 @@ def _go_release_from_source(
     return SourceReleaseEvidence("Go", mod_name, version, clean_url)
 
 
-def _resolve_release(
+def resolve_source_release(
     spec: SpecFact,
     expected_identity: tuple[str, str] | None,
 ) -> tuple[SourceReleaseEvidence | None, str | None]:
+    """Distinguish absent registry evidence from a contradictory Source0."""
     raw_url = extract_primary_source_url(spec)
     if raw_url is None or spec.version is None:
         return None, None
@@ -614,7 +615,7 @@ def extract_source_release(
     expected_identity: tuple[str, str] | None,
 ) -> SourceReleaseEvidence | None:
     """Return only corroborated registry provenance."""
-    return _resolve_release(spec, expected_identity)[0]
+    return resolve_source_release(spec, expected_identity)[0]
 
 
 def _archive_repository(host: str, repo_path: str) -> str | None:
@@ -797,7 +798,7 @@ def _compare(
         if evidence is None:
             return _Comparison("unknown", "upstream commit observation missing or expired")
         return _compare_commit(spec, track, evidence)
-    release, conflict = _resolve_release(spec, identity)
+    release, conflict = resolve_source_release(spec, identity)
     if conflict:
         return _Comparison("unknown", conflict, release)
     if evidence is None:

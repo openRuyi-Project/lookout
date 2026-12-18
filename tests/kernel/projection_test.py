@@ -1290,3 +1290,35 @@ def test_batch_is_not_an_ordered_edit_script(
             commit_package_batch(conn, observations=(fact,), publication=inventory)
         assert read_meta_state(conn) == before
         assert conn.execute("SELECT 1 FROM packages").fetchone() is None
+
+
+def test_upgrade_verdict_belongs_to_one_registry_project(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog,
+) -> None:
+    def fact(domain: str, state: str, **fields: str | dict[str, str]) -> ObservationWrite:
+        return ObservationWrite.fresh(
+            stream_id="creek", name="demo", domain=domain, fact_state=state,
+            fact_json=json.dumps({"spec_commit": "c1", **fields}),
+            input_fingerprint=str(fields), stale_after_sec=600, next_due_at=500,
+        )
+
+    with closing(open_writer(tmp_path / "identity.db")) as db:
+        sync_catalog_streams(db, shipped_catalog)
+        commit_package_batch(
+            db, sources=[PackageSourceWrite("creek", "demo", spec_commit="c1")],
+            observations=[fact(
+                "upstream_requirements", "blocked", ecosystem="PyPI",
+                upstream_name="first", upgrade={"version": "2.0"},
+            )],
+        )
+        # A version poll may finish before the dependency check for the new project.
+        cases = (("first", "blocked"), ("second", "unknown"), ("first", "blocked"))
+        for project, expected in cases:
+            commit_package_batch(db, observations=[fact(
+                "upstream_version", "outdated", latest_version="2.0", upstream_id=f"PyPI:{project}",
+            )])
+            state, raw = db.execute(
+                "SELECT upstream_requirements_state, summary_json FROM package_projection"
+            ).fetchone()
+            assert state == expected
+            assert json.loads(raw)["domains"]["upstream_requirements"]["fact_state"] == state

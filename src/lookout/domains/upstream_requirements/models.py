@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 from lookout.config import BuildTarget, DependencyConfig
 
 if TYPE_CHECKING:
+    from packaging.version import Version
     from pydantic import TypeAdapter
 
 UPSTREAM_REQUIREMENTS_DOMAIN_ID: Final[str] = "upstream_requirements"
@@ -61,6 +62,18 @@ _STATUS_META: Final[Mapping[str, UpstreamRequirementsStatusMeta]] = {
 def describe_upstream_requirements_state(state: str) -> UpstreamRequirementsStatusMeta:
     """Map a stored upstream_requirements_state token to a human-readable badge descriptor."""
     return _STATUS_META.get(state, _STATUS_META["unknown"])
+
+
+def public_pypi_version(version: str) -> Version | None:
+    """Return the exact public release identity, not a downstream rebuild's base version."""
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        parsed = Version(version)
+    except InvalidVersion:
+        return None
+    # PyPI forbids local labels. Stripping one could attribute unrelated dependency metadata.
+    return parsed if parsed.local is None else None
 
 
 def pypi_subject_key(canonical_name: str, version: str) -> str:
@@ -423,6 +436,8 @@ def _evaluate_release_scope(
     if fetch_error is not None:
         return ReleaseScopeAssessment(version, "error", note=fetch_error)
     if release is None:
+        if public_pypi_version(version) is None:
+            return ReleaseScopeAssessment(version, "unsupported", note="Not a public PyPI version")
         return ReleaseScopeAssessment(version, "error", note="upstream release metadata missing")
     if release.status != "ok":
         return ReleaseScopeAssessment(version, "unsupported", note=release.note)
