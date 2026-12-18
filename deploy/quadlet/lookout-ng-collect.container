@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+[Unit]
+Description=openRuyi Lookout NextGen single-writer collection pass
+After=network-online.target
+
+[Container]
+Image=localhost/openruyi-lookout-ng:UNCONFIGURED
+Pull=never
+ContainerName=lookout-ng-collect
+UserNS=keep-id:uid=10001,gid=10001
+User=10001
+Group=10001
+Network=pasta
+HttpProxy=false
+Volume=%h/.local/share/lookout-ng/config:/config:ro,z
+Volume=%h/.local/share/lookout-ng/data:/data:rw,z
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+Tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777
+Memory=8g
+PidsLimit=512
+LogDriver=journald
+Exec=/opt/venv/bin/lookout collect --catalog-dir /app/catalog/openruyi --overlay /config/collect.toml --stream creek
+
+[Service]
+Type=oneshot
+TimeoutStartSec=3600
+TimeoutStopSec=30

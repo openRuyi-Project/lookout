@@ -30,10 +30,15 @@ def test_empty_stream_and_packages_without_checks(tmp_path: Path) -> None:
     with closing(open_writer(db)) as writer:
         sync_catalog_streams(writer, catalog)
         commit_package_batch(writer, sources=[PackageSourceWrite("2027", "demo")], now=100)
+        writer.execute(
+            "UPDATE streams SET git_head_commit = ? WHERE stream_id = '2027'", ("b" * 40,)
+        )
     with TestClient(create_app(db_path=db, catalog=catalog)) as client:
         for stream, count in (("creek", 0), ("2027", 1)):
             data = client.get("/api/v1/status", params={"stream": stream}).raise_for_status().json()
             assert data["total"] == count and not data["domains"]
+            assert data["git_head_commit"] == ("b" * 40 if stream == "2027" else None)
+            assert data["stream_fingerprint"] == catalog.streams[stream].fingerprint
             assert data["active_packages"] == data["error_packages"] == data["stale_packages"] == 0
             page = client.get("/status", params={"stream": stream}).raise_for_status()
             assert page.headers["cache-control"] == "no-store"

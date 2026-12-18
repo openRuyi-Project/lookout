@@ -21,6 +21,7 @@ from urllib.parse import quote, urlencode
 import httpx2
 
 from lookout.config import CatalogManager, ConfigError, StreamConfig
+from lookout.domains.upstream_version.models import is_commit_hash
 
 type Row = dict[str, Any]
 type Fetch = Callable[[str], Row]
@@ -105,6 +106,7 @@ def load_legacy_export(source: Path | str, fetch: Fetch, stream: StreamConfig) -
         "head": repo["revision"],
         "branch": repo["branch"],
         "sampled_at": info["last_attempt"],
+        "summary_only": isinstance(source, Path) and source.suffix == ".zip",
     }
     return Snapshot(meta, _coordinates(data["targets"], "id"), rows)
 
@@ -121,6 +123,8 @@ def load_ng_snapshot(base: str, stream: StreamConfig, fetch: Fetch) -> Snapshot:
         raise ValueError("unexpected stream")
     if status["revision"] != first["revision"] or status["total"] != first["total"]:
         raise SnapshotDriftError("status and inventory differ")
+    if status.get("stream_fingerprint") not in (None, stream.fingerprint):
+        raise ValueError("NextGen inventory does not match the selected stream configuration")
     if first["sort"] != "name":
         raise ValueError("unexpected inventory order")
     targets = _coordinates(first["targets"], "target_id")
@@ -244,24 +248,83 @@ def _compare_upgrade(
     out.add(row["name"], impact, row["upstream_requirements_state"])
 
 
-def _same_source(src: Row, row: Row) -> bool:
-    # A list-only legacy archive has no per-package commit. Compare its summary separately.
-    return bool(
-        src.get("version")
-        and src["version"] == row["packaged_version"]
-        and ("head" not in src or (src["head"] and src["head"] == row["spec_commit"]))
+def _source_basis(src: Row, row: Row, *, aligned: bool, summary: bool) -> str:
+    if not src.get("version") or src["version"] != row["packaged_version"]:
+        return "different_or_missing_spec"
+    if summary and "head" not in src:
+        return "list_summary"
+    if not src.get("head") or not row["spec_commit"]:
+        return "missing_evaluation"
+    if src["head"] == row["spec_commit"]:
+        return "same_evaluation"
+    # Unchanged packages retain their last evaluation HEAD, not the inventory checkpoint.
+    if aligned and is_commit_hash(src["head"]) and is_commit_hash(row["spec_commit"]):
+        return "same_inventory"
+    return "unaligned_inventory"
+
+
+def _compare_git(dims: dict[str, Comparison], row: Row, version: Row, detail: Row) -> None:
+    old = version["revision"]
+    fact: Row = detail.get("upstream_version") or {}
+    new: Row = fact.get("revision") or {}
+    identity = (old.get("repository"), old.get("branch"), old.get("current"))
+    same = (
+        all(identity)
+        and identity == (new.get("repository"), new.get("branch"), new.get("current_commit"))
+        and is_commit_hash(old["current"])
+        and fact.get("spec_commit") == row["spec_commit"]
+        and fact.get("packaged_version") == row["packaged_version"]
+        and fact.get("fact_state") == row["version_state"]
     )
+    before, after = old.get("latest"), new.get("latest_commit")
+    if not same:
+        reason = "different_or_missing_git_inputs"
+    elif not is_commit_hash(before) or not is_commit_hash(after):
+        reason = "missing_commit"
+    else:
+        reason = ""
+    name = row["name"]
+    dims["git_commit"].add(name, before, after, reason=reason)
+    # Both sites can say "changed" while pointing at different branch tips.
+    if not reason and before != after:
+        reason = "different_commit"
+    dims["git_relation"].add(name, version.get("relation"), row["version_state"], reason=reason)
+
+
+def _compare_version(
+    dims: dict[str, Comparison], row: Row, version: Row, detail: Row, basis: str
+) -> None:
+    name = row["name"]
+    reason = ""
+    if basis not in {"same_evaluation", "same_inventory", "list_summary"}:
+        reason = basis
+    elif not version or version.get("relation") in {"untracked", "not_applicable"}:
+        reason = "unavailable_or_untracked"
+    elif version.get("revision"):
+        _compare_git(dims, row, version, detail)
+        reason = "git_track"
+    latest = version.get("latest")
+    dims["upstream_release"].add(name, latest, row["upstream_version"], reason=reason)
+    if not reason and (not latest or latest != row["upstream_version"]):
+        reason = "missing_or_different_release"
+    dims["upstream_version"].add(name, version.get("relation"), row["version_state"], reason=reason)
 
 
 def _compare_package(
     dims: dict[str, Comparison],
     targets: Coordinates,
-    monitors: Row,
-    row: Row,
-    detail: Row,
-    impact: str | None,
-) -> None:
-    name = row["name"]
+    old: Snapshot,
+    ng: Snapshot,
+    name: str,
+    fetch_detail: Callable[[str], Row],
+    *,
+    aligned: bool,
+) -> str:
+    row = ng.packages[name]
+    monitors = old.packages[name]["monitors"]
+    version = _observed(monitors, "version")
+    impact = _legacy_impact(_observed(monitors, "requires"))
+    detail = _current_detail(ng, row, impact, fetch_detail, git=bool(version.get("revision")))
     checks = _index(detail.get("observations", []), "domain")
 
     def healthy(domain: str) -> bool:
@@ -283,24 +346,22 @@ def _compare_package(
             dossier: Row = detail.get("obs_build") or {}
             partial = dossier.get("targets", {})
     _compare_obs(dims["obs_target"], builds, row, targets, partial)
-    version = _observed(monitors, "version") if healthy("upstream_version") else {}
-    if not _same_source(src, row) or version.get("relation") in {"untracked", "not_applicable"}:
+    if not healthy("upstream_version"):
         version = {}
-    latest = version.get("latest")
-    dims["upstream_release"].add(name, latest, row["upstream_version"])
-    reason = "" if latest and latest == row["upstream_version"] else "missing_or_different_release"
-    dims["upstream_version"].add(name, version.get("relation"), row["version_state"], reason=reason)
+    basis = _source_basis(src, row, aligned=aligned, summary=old.meta.get("summary_only", False))
+    _compare_version(dims, row, version, detail, basis)
     upgrade = dims["upgrade_requirements"]
     if not impact:
         upgrade.excluded["no_comparable_declarations"] += 1
-    elif not healthy("upstream_requirements") or not src.get("head"):
+    elif not healthy("upstream_requirements") or basis != "same_evaluation":
         upgrade.excluded["no_current_assessment"] += 1
     else:
         _compare_upgrade(upgrade, row, monitors["requires"]["data"], version, detail, impact)
+    return basis
 
 
 def _current_detail(
-    ng: Snapshot, row: Row, impact: str | None, fetch_detail: Callable[[str], Row]
+    ng: Snapshot, row: Row, impact: str | None, fetch_detail: Callable[[str], Row], *, git: bool
 ) -> Row:
     # The list exposes package-wide health, not which domain failed.
     check_upgrade = impact and row["upstream_requirements_state"] in {
@@ -309,7 +370,7 @@ def _current_detail(
         "clears_gap",
         "existing_gap",
     }
-    if not (check_upgrade or row["is_stale"] or row["has_check_error"]):
+    if not (git or check_upgrade or row["is_stale"] or row["has_check_error"]):
         return {}
     detail = fetch_detail(row["name"])
     if (
@@ -334,18 +395,24 @@ def reconcile_snapshots(old: Snapshot, ng: Snapshot, fetch_detail: Callable[[str
             "obs_target",
             "upstream_release",
             "upstream_version",
+            "git_commit",
+            "git_relation",
             "upgrade_requirements",
         )
     }
+    head = ng.meta.get("git_head_commit")
+    aligned = bool(
+        ng.meta.get("stream_fingerprint") and is_commit_hash(head) and head == old.meta.get("head")
+    )
+    basis: Counter[str] = Counter()
     for name in sorted(shared):
-        row = ng.packages[name]
-        monitors = old.packages[name]["monitors"]
-        impact = _legacy_impact(_observed(monitors, "requires"))
-        detail = _current_detail(ng, row, impact, fetch_detail)
-        _compare_package(dims, targets, monitors, row, detail, impact)
+        key = _compare_package(dims, targets, old, ng, name, fetch_detail, aligned=aligned)
+        basis[key] += 1
     return {
         "stream_id": ng.meta["stream_id"],
         "ng_revision": ng.meta["revision"],
+        "ng_head": head,
+        "source_basis": dict(basis),
         "legacy_total": len(old.packages),
         "ng_total": len(ng.packages),
         "legacy": old.meta,

@@ -6,187 +6,179 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 SPDX-License-Identifier: MulanPSL-2.0
 -->
 
-# P1: run a shadow collector, not a second public site
+# P1 and Production Deployment: Rootless Podman and systemd Quadlet
 
-Use a dedicated Linux service account and a pinned checkout. Record both revisions, the
-legacy branch, its serving port, resource use and backup location. The loopback ports
-18730 (legacy) and 18732 (NextGen) below are examples; confirm them on the host.
-Do not change the proxy, share volumes, or seed the new database from a replay.
-Only the operator's comparison tool contacts both systems.
+Deploy Lookout NextGen as systemd-managed Rootless Podman containers via Quadlet (`~/.config/containers/systemd/`), never as bare host Python processes. Record both revisions, the legacy serving endpoint, resource use, and backup location. Do not change the reverse proxy, share volumes with legacy Lookout, borrow legacy credentials, or seed the new database from a replay.
 
-## 1. Prepare the account
+## 1. Prepare the Account and Host Directories
 
-The examples assume a checkout in ~/lookout-ng with a Python 3.14 venv containing
-the project and its upstream extra (.[upstream]). The isolated worker must be able
-to import the host RPM bindings; the collector also needs Git and nvchecker on PATH.
-Run the commands as the service user, not as root.
+Run all commands as a dedicated non-root Linux service user, never as root. Verify rootless Podman, subordinate UID/GID ranges, and [user manager linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) before enabling unattended timers:
 
 ```sh
+set -eu
 umask 077
-cd "$HOME/lookout-ng"
-export PATH="$PWD/.venv/bin:/usr/bin:/bin"
-ROOT="$HOME/.local/share/lookout-ng"
-mkdir -p "$ROOT/config" "$ROOT/data" "$HOME/.config/systemd/user"
-python -I -c 'import rpm'
-command -v python lookout git nvchecker
+podman info --format 'rootless={{.Host.Security.Rootless}}'
 loginctl show-user "$USER" -p Linger
+ROOT="$HOME/.local/share/lookout-ng"
+mkdir -p "$ROOT/config" "$ROOT/data" \
+  "$HOME/.config/containers/systemd" "$HOME/.config/systemd/user"
 ```
 
-Confirm that the [user manager](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html)
-will survive logout before scheduling work. Check host memory, free disk, quota and
-outbound policy. Do not borrow credentials from the old deployment.
+Create `$ROOT/config/web.toml` and `$ROOT/config/collect.toml` using container-internal paths (`/data` and `/config`). Only `collect.toml` references the optional `0400` or `0600` `github.token`, and only `lookout-ng-collect.container` mounts the token file into its filesystem namespace.
 
-Create config/web.toml under ROOT. Replace SERVICE_USER and use absolute paths.
-Copy the same settings into config/collect.toml. Only the collector needs the optional
-github_token_file (0400 or 0600). Keep the same catalog rules and database path.
+`web.toml`:
 
 ```toml
 [runtime]
-db_path = "/home/SERVICE_USER/.local/share/lookout-ng/data/lookout.sqlite3"
-data_dir = "/home/SERVICE_USER/.local/share/lookout-ng/data"
-listen_host = "127.0.0.1"
-listen_port = 18732
+db_path = "/data/lookout.sqlite3"
+data_dir = "/data"
+listen_host = "0.0.0.0"
+listen_port = 8080
 enabled_streams = ["creek"]
-# Collector only:
-# github_token_file = "/home/SERVICE_USER/.local/share/lookout-ng/config/github.token"
 ```
 
-## 2. Preflight before the first writer
+`collect.toml`:
+
+```toml
+[runtime]
+db_path = "/data/lookout.sqlite3"
+data_dir = "/data"
+listen_host = "127.0.0.1"
+listen_port = 8080
+enabled_streams = ["creek"]
+github_token_file = "/config/github.token"
+```
+
+Both containers run with `ReadOnly=true`, `NoNewPrivileges=true`, `DropCapability=all`, and `UserNS=keep-id:uid=10001,gid=10001`. Both containers mount `$ROOT/data:/data:rw,z` using shared SELinux container labeling (`:z`, never private `:Z`) because SQLite WAL readers coordinate snapshot locks through `/data/lookout.sqlite3-shm` while `open_reader()` enforces `?mode=ro` and `PRAGMA query_only = ON`.
+
+## 2. Build the Container Image and Run Containerized Preflight
+
+Use one Bash session. Build a **committed** tree including the Containerfile and both Quadlets. A source SHA alone does not pin the base image or dependencies; record the resulting image ID and use that ID throughout the run.
 
 ```sh
-python scripts/p1_preflight.py --catalog-dir catalog/openruyi \
-  --overlay "$ROOT/config/collect.toml" --stream creek --expect-empty-db --json
+cd "$HOME/lookout-ng"
+set -o pipefail
+REV=$(git rev-parse --verify HEAD)
+BUILD=$(mktemp -d)
+trap 'rm -rf -- "$BUILD"' EXIT
+git archive "$REV" | tar -x -C "$BUILD"
+podman build --build-arg "SOURCE_REVISION=$REV" -t "localhost/openruyi-lookout-ng:$REV" "$BUILD"
+IMAGE=$(podman image inspect --format '{{.Id}}' "localhost/openruyi-lookout-ng:$REV")
+[[ $IMAGE =~ ^[0-9a-f]{64}$ ]]
+printf '%s %s\n' "$REV" "$IMAGE" > "$ROOT/build-$REV.txt"
 ```
 
-Require exit 0, scope=full and six successful checks. Exit 1 means a failed probe,
-2 an invalid invocation or configuration. --skip-network is local diagnostics only.
-Preflight checks the absence of the database and SQLite sidecars, builds a disposable
-WAL schema in the parent directory, and evaluates a minimal SPEC on every configured
-target. It does not reserve the path or prove the full inventory can be collected.
-
-Run with the same service environment. Git uses the collector's restricted environment;
-OBS uses urllib and checks the configured coordinates. nvchecker passes through selected
-proxy settings and samples up to three sources, preferring GitHub when configured.
-The PyPI client ignores environment proxies. A conditional 200 is valid; only an
-observed 304 demonstrates revalidation. A proxy-only host needs an explicit egress plan.
-
-## 3. Install user units, leave the timer off
-
-Save these three files under ~/.config/systemd/user/. Use the same checkout and
-venv for both services. No web request initiates a collection.
-
-### lookout-ng-collect.service
-
-```ini
-[Unit]
-Description=Lookout NG single collection pass
-
-[Service]
-Type=oneshot
-UMask=0077
-WorkingDirectory=%h/lookout-ng
-Environment="PATH=%h/lookout-ng/.venv/bin:/usr/bin:/bin"
-ExecStart=%h/lookout-ng/.venv/bin/lookout collect --catalog-dir catalog/openruyi --overlay %h/.local/share/lookout-ng/config/collect.toml --stream creek
-```
-
-### lookout-ng-web.service
-
-```ini
-[Unit]
-Description=Lookout NG read-only HTTP server
-
-[Service]
-WorkingDirectory=%h/lookout-ng
-UMask=0077
-ExecStart=%h/lookout-ng/.venv/bin/lookout serve --catalog-dir catalog/openruyi --overlay %h/.local/share/lookout-ng/config/web.toml --host 127.0.0.1 --port 18732
-Restart=on-failure
-RestartSec=5s
-
-[Install]
-WantedBy=default.target
-```
-
-### lookout-ng-collect.timer
-
-```ini
-[Unit]
-Description=Lookout NG incremental collection
-
-[Timer]
-OnActiveSec=2min
-OnUnitInactiveSec=15min
-
-[Install]
-WantedBy=timers.target
-```
-
-The [timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
-activates the namesake service. Use this same unit for manual runs; never start a
-second CLI writer. Adjust the interval to the measured cost and legacy schedule.
-
-## 4. Cold and incremental acceptance
+Run P1.1 preflight inside an ephemeral container with the exact confinement flags of the collector service before starting the first writer:
 
 ```sh
+podman run --rm --pull=never --http-proxy=false \
+  --read-only \
+  --security-opt=no-new-privileges \
+  --cap-drop=all \
+  --userns=keep-id:uid=10001,gid=10001 \
+  --user=10001:10001 \
+  --network=pasta \
+  --memory=8g --pids-limit=512 \
+  --tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777 \
+  -v "$ROOT/config:/config:ro,z" \
+  -v "$ROOT/data:/data:rw,z" \
+  "$IMAGE" \
+  /opt/venv/bin/python /app/scripts/p1_preflight.py \
+  --catalog-dir /app/catalog/openruyi \
+  --overlay /config/collect.toml \
+  --stream creek \
+  --expect-empty-db \
+  --json > "$ROOT/preflight-container-full.json"
+```
+
+For an existing shadow DB, omit `--expect-empty-db`; never delete the DB to pass this check. Record the JSON `catalog_digest` and `stream_fingerprint`. Require exit `0`, `scope="full"`, and all six checks (`host_and_paths`, `rpm_sandbox`, `git_remote`, `obs_api`, `nvchecker`, `pypi_pool`) reporting `"ok"`.
+
+## 3. Install Quadlet Units and Keep the Timer Off
+
+Render both Quadlets with the **same local image ID**, not a moving tag. The template tag deliberately cannot run as shipped. Use a new account or verify the old timer and collector are inactive before replacing any units.
+
+```sh
+Q="$HOME/.config/containers/systemd"
+for role in web collect; do
+  unit="lookout-ng-$role.container"
+  sed "s/^Image=localhost\/openruyi-lookout-ng:UNCONFIGURED$/Image=$IMAGE/" \
+    "$BUILD/deploy/quadlet/$unit" > "$BUILD/$unit"
+  grep -Fx "Image=$IMAGE" "$BUILD/$unit"
+  install -m 600 "$BUILD/$unit" "$Q/$unit"
+done
+install -m 600 "$BUILD/deploy/quadlet/lookout-ng-collect.timer" "$HOME/.config/systemd/user/"
+/usr/libexec/podman/quadlet -dryrun -user
 systemctl --user daemon-reload
+```
+
+* `lookout-ng-web.container` publishes `127.0.0.1:18732:8080` and mounts only `web.toml` (`ro,z`) and `/data` (`rw,z`). Read-only refers to application SQL, not filesystem permissions. Restart Web after an atomic replacement of the single-file `web.toml` bind mount.
+* `lookout-ng-collect.container` generates a `Type=oneshot` `lookout-ng-collect.service` (`TimeoutStartSec=3600`) that runs one collection pass and removes the ephemeral container on exit.
+* `lookout-ng-collect.timer` activates `lookout-ng-collect.service` via `OnActiveSec` and `OnUnitInactiveSec`. Keep this timer disabled until cold-start, incremental, and shadow reconciliation reports have been reviewed.
+
+## 4. Cold Start, Read-Only Web, and Manual Incremental Pass
+
+Run the first cold-start collection through the formal systemd service unit, then start the read-only Web container:
+
+```sh
 systemctl --user start lookout-ng-collect.service
 journalctl --user -u lookout-ng-collect.service --no-pager -n 150
-systemctl --user start lookout-ng-web.service
+systemctl --user restart lookout-ng-web.service
 curl -fsS 'http://127.0.0.1:18732/api/v1/status?stream=creek'
 ```
 
-Record the complete JSON report per invocation, duration, peak memory, DB size,
-source HEAD, catalog_digest and revision. A zero exit does not exclude individual
-package errors. An empty synchronized database can return 200 from /readyz.
-Require status.total > 0, the expected package and target inventory, real SPEC
-commits, and observations for each applicable domain. Review domains[].active,
-errors, stale, unknown, untracked and not_applicable separately. Degraded checks
-count as both active and errors. last_ok_at is not a full-pass completion time.
+Record the complete JSON report, wall time, peak memory, SQLite size, SPEC HEAD, `catalog_digest`, and `revision`. Do not treat `/readyz == 200` as collection completion: verify `status.total > 0` and inspect `domains[].active`, `errors`, `stale`, `unknown`, `untracked`, and `not_applicable` separately (degraded checks count in both `active` and `errors`).
 
-After reviewing the first pass, start the same collection service again. Compare
-upstream_requirements.fetched_releases and degraded_packages. Only unchanged, valid
-release evidence without due retries should require zero requests. Investigate
-unexpected repeats, quota pressure or legacy degradation before scheduling.
+Next, run a second manual pass using the same service unit (`systemctl --user start lookout-ng-collect.service`) without enabling the timer. Verify incremental work across `rpm_spec`, `obs_build`, `upstream_version`, `requires`, and `upstream_requirements`.
 
-## 5. Compare during a quiet window
+## 5. Freeze Legacy Export and Reconcile During a Quiet Window
+
+Download the complete legacy `/api/v2/export` once, record its SHA-256 digest, and run `shadow_reconcile.py` inside a read-only container against `--legacy-file` so subsequent checks replay against identical frozen legacy evidence:
 
 ```sh
-python scripts/shadow_reconcile.py --legacy-url http://127.0.0.1:18730 \
-  --ng-url http://127.0.0.1:18732 --stream creek --catalog-dir catalog/openruyi \
-  --overlay "$ROOT/config/web.toml" --json > "$ROOT/comparison.json"
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+LEGACY="$ROOT/legacy-export-$STAMP.json"
+curl -fsS https://lookout.openruyi.cn/api/v2/export -o "$LEGACY"
+sha256sum "$LEGACY" > "$LEGACY.sha256"
+
+# Replays start here: use the original LEGACY and a new output timestamp.
+sha256sum -c "$LEGACY.sha256"
+RUN=$(date -u +%Y%m%dT%H%M%SZ)
+
+podman run --rm --pull=never --http-proxy=false \
+  --read-only \
+  --security-opt=no-new-privileges \
+  --cap-drop=all \
+  --userns=keep-id:uid=10001,gid=10001 \
+  --user=10001:10001 \
+  --network=host \
+  --tmpfs=/tmp:rw,nosuid,nodev,size=64m,mode=1777 \
+  -v "$ROOT/config/web.toml:/config/web.toml:ro,z" \
+  -v "$LEGACY:/legacy-export.json:ro,z" \
+  "$IMAGE" \
+  /opt/venv/bin/python /app/scripts/shadow_reconcile.py \
+  --catalog-dir /app/catalog/openruyi \
+  --overlay /config/web.toml \
+  --legacy-file /legacy-export.json \
+  --ng-url http://127.0.0.1:18732 \
+  --stream creek \
+  --json > "$ROOT/comparison-$RUN.json"
 ```
 
-Exit 2 rejects unusable input. Exit 0 means a report was produced, not parity.
-Keep each run's report and relevant source evidence. The tool prefers a complete
-/api/v2/export; --legacy-file accepts a saved export or a paginated list ZIP.
-The ZIP can verify summary transport but lacks per-package commits and full
-requirements. Do not infer empty dependency sets. Check repository, branch and
-OBS project against the frozen deployment before comparison.
+Review `only_in_legacy`, `only_in_ng`, `target_coord_mismatches`, `not_comparable` / `exclusions`, and `different` / `differences` in order, classifying differences into NextGen defect, legacy defect, sampling drift, intentional design, or insufficient evidence.
 
-Status, pages and requested details must agree on one NG revision. The client
-retries the whole read up to three times; it does not lock writers. Revisions
-are not comparable across sites. Keep configuration fixed. Inspect missing
-packages, differing target coordinates and exclusions before agreement rates.
-A null percentage means no comparable pairs.
+The status API reads `git_head_commit` and `stream_fingerprint` from the same database snapshot as `revision`. A matching stream, inventory HEAD and packaged version allow a release comparison (`source_basis.same_inventory`); they do not prove identical package evaluations. Keep `spec_commit` differences. Git tracks compare repository, branch and packaged commit first, then `git_commit` and finally `git_relation` for equal tips. Zero comparable rows are **no evidence**, not agreement. Never advance the timer while reviewing a moving snapshot.
 
-* Compare raw OBS status by target, repository and architecture. Inspect individual
-  flavors on discrepancies. A target failure does not erase a healthy sibling.
-* Compare the upstream release separately from its relation. Old monitors.requires
-  means upstream release requirements, not local RPM requires_state. Only complete
-  unconditional runtime pairs with aligned release identities and current NG detail
-  enter the upgrade comparison. The old artifact and new registry declarations
-  may differ. Audit samples against original metadata when overlap is small.
-* Classify differences manually: NG defect, legacy defect, sampling drift, intentional
-  design, or insufficient evidence. Save a reproduction before assigning fault.
-
-Only after both runs and the comparison are reviewed:
+Only after both passes, reconciliation and explicit approval, install the Web auto-start drop-in and enable the **timer only**. [Quadlet generates transient services](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html); do not enable a generated service with systemctl.
 
 ```sh
-systemctl --user enable --now lookout-ng-web.service lookout-ng-collect.timer
+mkdir -p "$Q/lookout-ng-web.container.d"
+printf '[Install]\nWantedBy=default.target\n' > "$Q/lookout-ng-web.container.d/start.conf"
+systemctl --user daemon-reload
+systemctl --user enable --now lookout-ng-collect.timer
 systemctl --user list-timers lookout-ng-collect.timer
 ```
 
-If the old site is affected, disable the timer first, then stop any active writer.
-Keep the database and reports for investigation. Public cutover is a separate decision.
+To pause or stop collection safely, disable the timer before stopping any active writer:
 
 ```sh
 systemctl --user disable --now lookout-ng-collect.timer

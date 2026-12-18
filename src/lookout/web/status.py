@@ -42,6 +42,8 @@ class StatusView:
     now: int
     stream_id: str
     stream_display_name: str
+    stream_fingerprint: str | None
+    git_head_commit: str | None
     streams: tuple[StreamTab, ...]
     total: int
     active_packages: int
@@ -58,6 +60,11 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
     params = {"stream": selected.stream_id, "now": now}
     with state.reader() as conn, read_tx(conn):
         meta = read_meta_state(conn)
+        # The reader's catalog can be newer than the last published SPEC inventory.
+        source = conn.execute(
+            "SELECT stream_fingerprint, git_head_commit FROM streams WHERE stream_id = :stream",
+            params,
+        ).fetchone()
         counts = conn.execute(
             """
             SELECT count(*) AS total,
@@ -92,6 +99,8 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
         now=now,
         stream_id=selected.stream_id,
         stream_display_name=selected.display_name,
+        stream_fingerprint=source["stream_fingerprint"] if source else None,
+        git_head_commit=source["git_head_commit"] if source else None,
         streams=stream_tabs(catalog),
         domains=tuple(
             DomainStatus(label=DOMAIN_LABELS.get(row["domain"], str(row["domain"])), **row)

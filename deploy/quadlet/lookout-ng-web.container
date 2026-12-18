@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+[Unit]
+Description=openRuyi Lookout NextGen read-only HTTP server
+After=network-online.target
+
+[Container]
+Image=localhost/openruyi-lookout-ng:UNCONFIGURED
+Pull=never
+ContainerName=lookout-ng-web
+UserNS=keep-id:uid=10001,gid=10001
+User=10001
+Group=10001
+Network=pasta
+HttpProxy=false
+PublishPort=127.0.0.1:18732:8080
+Volume=%h/.local/share/lookout-ng/config/web.toml:/config/web.toml:ro,z
+Volume=%h/.local/share/lookout-ng/data:/data:rw,z
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+Tmpfs=/tmp:rw,nosuid,nodev,size=128m,mode=1777
+Memory=4g
+PidsLimit=512
+StopTimeout=20
+LogDriver=journald
+HealthCmd=/opt/venv/bin/python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()"
+HealthInterval=30s
+HealthTimeout=5s
+HealthRetries=3
+Exec=/opt/venv/bin/lookout serve --catalog-dir /app/catalog/openruyi --overlay /config/web.toml --host 0.0.0.0 --port 8080
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=60
+TimeoutStopSec=30

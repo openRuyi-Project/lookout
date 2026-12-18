@@ -111,7 +111,11 @@ def test_failed_local_check_does_not_contact_network(
         )
         == 1
     )
-    assert json.loads(capsys.readouterr().out)["scope"] == "local"
+    report = json.loads(capsys.readouterr().out)
+    catalog = pre.CatalogManager(fixture_catalog_dir, overlay_path=overlay).current
+    assert report["scope"] == "local"
+    assert report["catalog_digest"] == catalog.catalog_digest
+    assert report["stream_fingerprint"] == catalog.streams["creek"].fingerprint
     assert not (tmp_path / "db").exists()
 
 
@@ -159,6 +163,9 @@ def test_status_retried_with_pages_and_no_duplicate_or_incomplete_inventory(
     report = rec.compare_live(old, "http://localhost", stream, fetch)
     assert report["ng_sampled_at"] == 2 and report["only_in_ng"] == ["b"]
     assert len(calls) == 6 and calls[0] == calls[3]
+    answers = iter([dict(status, stream_fingerprint="other"), page])
+    with pytest.raises(ValueError, match="configuration"):
+        rec.load_ng_snapshot("http://localhost", stream, fetch)
     for invalid in (
         dict(second, items=[item]),
         dict(second, items=[]),
@@ -344,3 +351,53 @@ def test_mixed_legacy_generations_never_form_a_snapshot(
             z.writestr(f"{n:03d}.json", json.dumps(page))
     with pytest.raises(rec.SnapshotDriftError, match="generation"):
         rec.load_legacy_export(path, lambda url: pytest.fail(url), fixture_catalog.streams["creek"])
+
+
+def test_inventory_head_unlocks_version_not_evaluation_or_upgrade(evidence: Evidence) -> None:
+    legacy, ng, _ = evidence
+    legacy.meta["head"] = "a" * 40
+    legacy.packages["demo"]["monitors"]["source"]["data"]["head"] = "b" * 40
+    row = ng.packages["demo"]
+    row["spec_commit"] = "c" * 40
+    ng.meta["git_head_commit"] = legacy.meta["head"]
+    assert _dimensions(evidence)["upstream_release"]["compared"] == 0  # no stream binding
+    ng.meta["stream_fingerprint"] = "verified"
+    dims = _dimensions(evidence)
+    assert dims["spec_commit"]["different"] == 1
+    assert dims["upstream_version"]["matched"] == 1
+    assert dims["upgrade_requirements"]["compared"] == 0
+    for other in (None, "d" * 40):
+        ng.meta["git_head_commit"] = other
+        assert _dimensions(evidence)["upstream_release"]["compared"] == 0
+    ng.meta["git_head_commit"] = legacy.meta["head"]
+    row["spec_commit"] = None
+    assert _dimensions(evidence)["upstream_release"]["compared"] == 0
+    row["spec_commit"] = "c" * 40
+    row["packaged_version"] = "1.1"
+    assert _dimensions(evidence)["upstream_release"]["compared"] == 0
+
+
+def test_git_relation_requires_the_same_branch_and_tip(evidence: Evidence) -> None:
+    legacy, ng, detail = evidence
+    monitors = legacy.packages["demo"]["monitors"]
+    monitors.pop("requires")  # Only the Git track should trigger the detail request.
+    identity = dict(repository="https://example.org/demo", branch="main")
+    monitors["version"]["data"].update(
+        relation="changed", latest="b" * 40,
+        revision=dict(identity, current="a" * 40, latest="b" * 40),
+    )
+    ng.packages["demo"].update(upstream_version=None, version_state="changed")
+    rev = dict(identity, current_commit="a" * 40, latest_commit="c" * 40)
+    detail["upstream_version"] = dict(
+        revision=rev, packaged_version="1", spec_commit="a", fact_state="changed"
+    )
+    dims = _dimensions(evidence)
+    assert dims["upstream_release"]["compared"] == 0
+    assert dims["git_commit"]["different"] == 1 and dims["git_relation"]["compared"] == 0
+    rev["latest_commit"] = "b" * 40
+    assert _dimensions(evidence)["git_relation"]["matched"] == 1
+    rev["branch"] = "other"
+    assert _dimensions(evidence)["git_commit"]["compared"] == 0
+    detail["revision"] = 99
+    with pytest.raises(rec.SnapshotDriftError):
+        _dimensions(evidence)

@@ -256,7 +256,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     scope = "full" if network else "local"
     if args.json:
-        report = {"stream": args.stream, "scope": scope, "checks": [asdict(r) for r in results]}
+        report = {
+            "stream": args.stream,
+            "stream_fingerprint": stream.fingerprint,
+            "catalog_digest": manager.current.catalog_digest,
+            "scope": scope,
+            "checks": [asdict(r) for r in results],
+        }
         print(json.dumps(report, indent=2))
     else:
         print(f"scope={scope}")
