@@ -18,7 +18,6 @@ from lookout.kernel.db import (
     reconcile_meta_watermarks,
     write_tx,
 )
-from lookout.kernel.dependency import enqueue_dirty_capabilities
 
 
 def _encode_targets_json(stream: StreamConfig) -> str:
@@ -89,7 +88,7 @@ def bound_build_targets(conn: sqlite3.Connection, stream: StreamConfig) -> set[s
     return _matching_targets(stream, *_stored_targets(conn, stream))
 
 
-def _reconcile_stream_targets(conn: sqlite3.Connection, stream: StreamConfig, ts: int) -> None:
+def _reconcile_stream_targets(conn: sqlite3.Connection, stream: StreamConfig) -> None:
     same_service, previous = _stored_targets(conn, stream)
     if not previous:
         return
@@ -123,24 +122,10 @@ def _reconcile_stream_targets(conn: sqlite3.Connection, stream: StreamConfig, ts
     # Retain historical OBS facts. Only current matrix cells and facet buckets lose their binding.
     matched = _matching_targets(stream, same_service, previous)
     for tid in (previous.keys() & stream.targets.keys()) - matched:
-        _invalidate_build_target(conn, stream.stream_id, tid, ts)
+        _invalidate_build_target(conn, stream.stream_id, tid)
 
 
-def _invalidate_build_target(conn: sqlite3.Connection, stream_id: str, tid: str, ts: int) -> None:
-    # A lost provider build changes dependency inputs even before the next OBS poll.
-    edges = {
-        (stream_id, r[0], tid)
-        for r in conn.execute(
-            """
-            SELECT DISTINCT c.capability_name
-            FROM package_builds AS b JOIN package_capabilities AS c
-              ON c.pkg_id = b.pkg_id AND c.target_id = b.target_id
-            WHERE b.stream_id = ? AND b.target_id = ? AND c.relation = 'provides'
-            """,
-            (stream_id, tid),
-        )
-    }
-    enqueue_dirty_capabilities(conn, edges, ts)
+def _invalidate_build_target(conn: sqlite3.Connection, stream_id: str, tid: str) -> None:
     conn.execute(
         """
         UPDATE package_projection SET summary_json = json_remove(summary_json, ?)
@@ -169,7 +154,7 @@ def sync_catalog_streams(
     ts = now_sec(now)
     with write_tx(conn, now=ts):
         for stream in catalog.streams.values():
-            _reconcile_stream_targets(conn, stream, ts)
+            _reconcile_stream_targets(conn, stream)
             conn.execute(
                 """
                 INSERT INTO streams (

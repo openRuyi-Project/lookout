@@ -7,8 +7,7 @@
 """Capability degree invariants, non-starving cursor fan-out, and dependency due scheduling."""
 
 import sqlite3
-from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
+from collections.abc import Sequence
 from itertools import batched, chain
 from typing import Final
 
@@ -32,25 +31,18 @@ def collect_package_capabilities(
     pkg_ids: Sequence[int],
     changed_provides: set[CapabilityEdge],
     changed_requires: set[CapabilityEdge] | None = None,
-    *,
-    target_scope: Mapping[int, AbstractSet[str] | None] | None = None,
 ) -> None:
     """Collect provides and optional requires edges for pkg_ids via covering index."""
     relation_filter = " AND relation = 'provides'" if changed_requires is None else ""
     for chunk in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
-            f"SELECT pkg_id, relation, stream_id, capability_name, target_id "
+            f"SELECT relation, stream_id, capability_name, target_id "
             f"FROM package_capabilities WHERE pkg_id IN ({placeholders}){relation_filter}",
             chunk,
         )
         for row in rows:
-            pid = int(row["pkg_id"])
             tid = str(row["target_id"])
-            if target_scope is not None:
-                allowed = target_scope.get(pid)
-                if allowed is not None and tid not in allowed:
-                    continue
             edge = (str(row["stream_id"]), str(row["capability_name"]), tid)
             if str(row["relation"]) == "provides":
                 changed_provides.add(edge)

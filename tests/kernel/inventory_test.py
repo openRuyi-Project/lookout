@@ -24,12 +24,10 @@ from lookout.kernel import (
     PackageSourceWrite,
     StorageError,
     commit_package_batch,
-    drain_dirty_capabilities,
     open_writer,
     read_meta_state,
     sync_catalog_streams,
 )
-from lookout.kernel.dependency import CapabilityEdge, collect_package_capabilities
 
 
 @dataclass(frozen=True, slots=True)
@@ -810,158 +808,35 @@ def test_retired_target_only_invalidates_affected_consumers_independently_of_syn
         writer.close()
 
 
-def test_obs_build_target_scoped_invalidation_covers_paired_observations_and_snapshots(
+def test_obs_updates_keep_all_static_consumers_asleep(
     dual_target_graph: _DualTargetGraph,
 ) -> None:
     writer = dual_target_graph.writer
-    commit_package_batch(
-        writer,
-        builds=(PackageBuildWrite("creek", "hub", {"rva23": "succeeded", "x86_64": "succeeded"}),),
-        observations=(
-            ObservationWrite.fresh(
-                stream_id="creek",
-                name="hub",
-                domain="obs_build",
-                fact_state="succeeded",
-                fact_json="{}",
-                input_fingerprint="obs-a",
-                stale_after_sec=600,
-                next_due_at=900,
-            ),
-        ),
-        now=200,
-    )
-
-    # 1. Multi-target write + paired ObservationWrite.fresh where only x86_64 flips to failed:
-    #    only consumer-x86 wakes, and target-scoped capability collection isolates x86_64 provides.
-    dual_target_graph.reset_due(205)
-    only_x86 = commit_package_batch(
-        writer,
-        builds=(PackageBuildWrite("creek", "hub", {"rva23": "succeeded", "x86_64": "failed"}),),
-        observations=(
-            ObservationWrite.fresh(
-                stream_id="creek",
-                name="hub",
-                domain="obs_build",
-                fact_state="failed",
-                fact_json="{}",
-                input_fingerprint="obs-a",
-                stale_after_sec=600,
-                next_due_at=910,
-            ),
-        ),
-        now=210,
-    )
-    assert only_x86.invalidated_downstream_count == 1
-    assert dual_target_graph.due_map() == {"consumer-rv": 900, "consumer-x86": 210}
-
-    hub_id = int(writer.execute("SELECT pkg_id FROM packages WHERE name = 'hub'").fetchone()[0])
-    provides_only: set[CapabilityEdge] = set()
-    collect_package_capabilities(writer, [hub_id], provides_only, target_scope={hub_id: {"x86_64"}})
-    assert provides_only == {("creek", "lib", "x86_64")}
-
-    # 2. Resubmitting identical target build states and fact_state wakes 0 consumers.
-    dual_target_graph.reset_due(215)
-    repeat = commit_package_batch(
-        writer,
-        builds=(PackageBuildWrite("creek", "hub", {"rva23": "succeeded", "x86_64": "failed"}),),
-        observations=(
-            ObservationWrite.fresh(
-                stream_id="creek",
-                name="hub",
-                domain="obs_build",
-                fact_state="failed",
-                fact_json="{}",
-                input_fingerprint="obs-a",
-                stale_after_sec=600,
-                next_due_at=920,
-            ),
-        ),
-        now=220,
-    )
-    assert repeat.invalidated_downstream_count == 0
-    assert dual_target_graph.due_map() == {"consumer-rv": 900, "consumer-x86": 900}
-
-    # 3. Both targets changing in one write wakes both consumers; duplicate per-batch or
-    #    post-normalization colliding target_ids and stream_ids fail closed before mutating SQLite.
-    rev_before = read_meta_state(writer).revision
-    for colliding_map in (
-        {"x86_64": "succeeded", " x86_64": "failed"},
-        {" x86_64": "succeeded", "x86_64": "failed"},
-    ):
-        with pytest.raises(
-            StorageError, match="duplicate target_id after normalization in PackageBuildWrite"
-        ):
-            PackageBuildWrite("creek", "hub", colliding_map)
-    with pytest.raises(StorageError, match="duplicate build"):
-        commit_package_batch(
-            writer,
-            builds=(
-                PackageBuildWrite("creek", "hub", {"x86_64": "succeeded"}),
-                PackageBuildWrite("creek", "hub", {"rva23": "failed"}),
-            ),
-            now=225,
+    before = dual_target_graph.due_map()
+    for ts, state in enumerate(("succeeded", "failed", "succeeded"), start=200):
+        build = PackageBuildWrite("creek", "hub", {"rva23": state}, replace_all_targets=True)
+        obs = ObservationWrite.fresh(
+            stream_id="creek",
+            name="hub",
+            domain="obs_build",
+            fact_state=state,
+            fact_json="{}",
+            input_fingerprint="fp",
+            stale_after_sec=600,
+            next_due_at=900,
         )
-    assert read_meta_state(writer).revision == rev_before
-
-    both = commit_package_batch(
-        writer,
-        builds=(PackageBuildWrite("creek", "hub", {"rva23": "failed", "x86_64": "succeeded"}),),
-        now=230,
-    )
-    assert both.invalidated_downstream_count == 2
-    assert dual_target_graph.due_map() == {"consumer-rv": 230, "consumer-x86": 230}
-
-    # 4. replace_all_targets=True deleting x86_64 while keeping rva23 unchanged wakes only x86.
-    dual_target_graph.reset_due(235)
-    snap_del = commit_package_batch(
-        writer,
-        builds=(PackageBuildWrite("creek", "hub", {"rva23": "failed"}, replace_all_targets=True),),
-        now=240,
-    )
-    assert snap_del.invalidated_downstream_count == 1
-    assert dual_target_graph.due_map() == {"consumer-rv": 900, "consumer-x86": 240}
-
-    # 5. Package-level obs_build failure and recovery cascade across all provided targets.
-    dual_target_graph.reset_due(245)
-    pkg_fail = commit_package_batch(
-        writer,
-        observations=(
-            ObservationWrite.failed(
-                stream_id="creek",
-                name="hub",
-                domain="obs_build",
-                input_fingerprint="obs-a",
-                stale_after_sec=600,
-                next_due_at=950,
-                error="OBS HTTP 503",
-            ),
-        ),
-        now=250,
-    )
-    assert pkg_fail.invalidated_downstream_count == 2
-    assert dual_target_graph.due_map() == {"consumer-rv": 250, "consumer-x86": 250}
-
-    dual_target_graph.reset_due(255)
-    pkg_recover = commit_package_batch(
-        writer,
-        builds=(PackageBuildWrite("creek", "hub", {"rva23": "failed"}),),
-        observations=(
-            ObservationWrite.fresh(
-                stream_id="creek",
-                name="hub",
-                domain="obs_build",
-                fact_state="failed",
-                fact_json="{}",
-                input_fingerprint="obs-a",
-                stale_after_sec=600,
-                next_due_at=960,
-            ),
-        ),
-        now=260,
-    )
-    assert pkg_recover.invalidated_downstream_count == 2
-    assert dual_target_graph.due_map() == {"consumer-rv": 260, "consumer-x86": 260}
+        for builds, observations in (((build,), (obs,)), ((), (obs,)), ((build,), ())):
+            result = commit_package_batch(
+                writer, builds=builds, observations=observations, now=ts, fanout_limit=0
+            )
+            assert result.invalidated_downstream_count == result.queued_dirty_count == 0
+            assert dual_target_graph.due_map() == before
+        assert (
+            writer.execute(
+                "SELECT build_state FROM package_projection WHERE name='hub'"
+            ).fetchone()[0]
+            == state
+        )
 
 
 @pytest.mark.parametrize("domain", ["obs_build", "rpm_spec"])
@@ -1005,31 +880,15 @@ def test_degraded_to_ok_health_recovery_cascades_identically_for_304_and_200(
     assert healthy_304.invalidated_downstream_count == 0
     assert dual_target_graph.due_map() == {"consumer-rv": 900, "consumer-x86": 900}
 
-    # 2. Failure transitions ok -> degraded and wakes both consumers; subsequent HTTP 304
-    #    recovery degraded -> ok must likewise wake both consumers!
-    dual_target_graph.reset_due(125)
-    degraded_1 = commit_package_batch(writer, observations=(fail,), now=130)
-    assert degraded_1.invalidated_downstream_count == 2
-    assert dual_target_graph.due_map() == {"consumer-rv": 130, "consumer-x86": 130}
-
-    dual_target_graph.reset_due(135)
-    recover_304 = commit_package_batch(writer, observations=(reval,), now=140)
-    assert recover_304.invalidated_downstream_count == 2
-    assert dual_target_graph.due_map() == {"consumer-rv": 140, "consumer-x86": 140}
-
-    # 3. Failure followed by HTTP 200 fresh recovery degraded -> ok produces the exact same
-    #    downstream wake count as HTTP 304 recovery.
-    dual_target_graph.reset_due(145)
-    degraded_2 = commit_package_batch(writer, observations=(fail,), now=150)
-    assert degraded_2.invalidated_downstream_count == 2
-
-    dual_target_graph.reset_due(155)
-    recover_200 = commit_package_batch(writer, observations=(good,), now=160)
-    assert recover_200.invalidated_downstream_count == 2
-    assert dual_target_graph.due_map() == {"consumer-rv": 160, "consumer-x86": 160}
+    for ts, write in ((130, fail), (140, reval), (150, fail), (160, good)):
+        dual_target_graph.reset_due(ts - 5)
+        result = commit_package_batch(writer, observations=(write,), now=ts)
+        expected = ts if domain == "rpm_spec" else 900
+        assert result.invalidated_downstream_count == (2 if domain == "rpm_spec" else 0)
+        assert dual_target_graph.due_map() == {"consumer-rv": expected, "consumer-x86": expected}
 
 
-def test_repointing_one_repository_expires_its_build_and_only_its_consumers(
+def test_repointing_one_repository_expires_its_build_not_spec_consumers(
     dual_target_graph: _DualTargetGraph,
     shipped_catalog: ResolvedCatalog,
 ) -> None:
@@ -1057,7 +916,5 @@ def test_repointing_one_repository_expires_its_build_and_only_its_consumers(
         "SELECT summary_json FROM package_projection WHERE name='hub'"
     ).fetchone()[0]
     assert json.loads(summary)["targets"] == {"x86_64": "failed"}
-    assert read_meta_state(writer).dirty_count == 1
-    assert drain_dirty_capabilities(writer, now=140) == 1
-    assert dual_target_graph.due_map() == {"consumer-rv": 140, "consumer-x86": 900}
+    assert dual_target_graph.due_map() == {"consumer-rv": 900, "consumer-x86": 900}
     assert read_meta_state(writer).dirty_count == 0

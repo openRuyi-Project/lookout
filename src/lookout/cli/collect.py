@@ -290,12 +290,12 @@ def _attach_upstream_requirements(
     )
 
 
-class _CollectorBusy(RuntimeError):
+class CollectorBusy(RuntimeError):
     """A minute tick must not queue behind a long inventory refresh."""
 
 
 @contextmanager
-def _collection_writer(
+def collection_writer(
     db: Path,
     catalog: ResolvedCatalog,
     targets: Sequence[StreamConfig],
@@ -316,7 +316,7 @@ def _collection_writer(
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if status_only else 0))
         except BlockingIOError as err:
-            raise _CollectorBusy("skipped OBS status poll: collection in progress") from err
+            raise CollectorBusy("collection in progress") from err
         if status_only:
             # The fast path must not bootstrap a database or advance catalog watermarks.
             with closing(open_reader(db)) as reader:
@@ -336,12 +336,12 @@ def collect_once(
     obs_client_factory: Callable[[str], ObsTransport] = UrllibObsClient,
     version_runner_factory: Callable[[], TrackRunner] = NvcheckerRunner,
 ) -> CollectRunReport:
-    """Run the complete pipeline or poll OBS statuses and refresh local dependents."""
+    """Run the complete pipeline or poll only OBS statuses."""
     catalog = manager.current
     settings = manager.settings
     targets = select_target_streams(catalog, streams)
 
-    with _collection_writer(
+    with collection_writer(
         settings.db_path, catalog, targets, status_only=obs_status_only
     ) as writer:
         if obs_status_only:
@@ -357,15 +357,14 @@ def collect_once(
             _collect_obs(writer, catalog, r, obs_client_factory, status_only=obs_status_only)
             for r in reports
         )
+        drained = 0
         if not obs_status_only:
             reports = _attach_upstream_versions(
                 writer, catalog, reports, version_runner_factory, settings.github_token
             )
-        drained = 0
-        if any(r.requires_error is None for r in reports):
-            drained = drain_pending_requires(writer)
-            reports = _attach_requires(writer, catalog, reports)
-        if not obs_status_only:
+            if any(r.requires_error is None for r in reports):
+                drained = drain_pending_requires(writer)
+                reports = _attach_requires(writer, catalog, reports)
             reports = _attach_upstream_requirements(writer, catalog, reports)
         meta = read_meta_state(writer)
 
@@ -381,7 +380,7 @@ def run(manager: CatalogManager, args: argparse.Namespace) -> int:
     """Execute one CLI collection pass and print a JSON summary to stdout."""
     try:
         report = collect_once(manager, streams=args.streams, obs_status_only=args.obs_status_only)
-    except _CollectorBusy as err:
+    except CollectorBusy as err:
         print(err, file=sys.stderr)
         return os.EX_TEMPFAIL
     except (StorageError, sqlite3.Error, OSError) as err:
@@ -417,6 +416,6 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--obs-status-only",
         action="store_true",
-        help="Refresh OBS build statuses and local dependencies on a published inventory",
+        help="Refresh only OBS build statuses on a published inventory",
     )
     parser.set_defaults(handler=run)

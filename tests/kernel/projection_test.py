@@ -459,10 +459,10 @@ def test_provider_change_schedules_downstream_requires_inline_and_via_nonstarvin
                 ObservationWrite.fresh(
                     stream_id="creek",
                     name="glibc",
-                    domain="obs_build",
+                    domain="rpm_spec",
                     fact_state="failed",
                     fact_json="{}",
-                    input_fingerprint="g-obs-2",
+                    input_fingerprint="g-spec-2",
                     stale_after_sec=1800,
                     next_due_at=2200,
                 ),
@@ -1063,9 +1063,9 @@ def test_identical_build_resubmit_revalidation_and_live_in_flight_batch(
             now=160,
         )
         assert shrunk.inline_projected_count == 1
-        assert shrunk.queued_dirty_count == 1
-        assert drain_dirty_capabilities(writer, batch_size=100, now=161) == 65
-        assert len(query_due_dependency_checks(writer, stream_id="creek", now=162, limit=100)) == 65
+        assert shrunk.queued_dirty_count == 0
+        assert drain_dirty_capabilities(writer, batch_size=100, now=161) == 0
+        assert len(query_due_dependency_checks(writer, stream_id="creek", now=162, limit=100)) == 0
 
         # 4. Live in-flight writes commit cleanly when expected_spec_commit matches,
         #    and failure_count resets to 1 whenever input_fingerprint changes.

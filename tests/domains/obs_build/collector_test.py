@@ -128,7 +128,7 @@ def test_evidence_only_change_keeps_dependency_deadlines(obs_env: ObsTestEnv, ch
     assert [row[0] for row in rows] == [5000, 5000]
 
 
-def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
+def test_full_sync_heartbeat_and_changed_build_do_not_wake_static_requires(
     obs_env: ObsTestEnv,
 ) -> None:
     _seed_builds(obs_env)
@@ -187,7 +187,7 @@ def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
     assert int(hub_row["observed_at"]) == 100
     assert int(hub_row["checked_at"]) == 160
 
-    # Only x86_64 changed status. Other consumers should not wake.
+    # A failed build changes the matrix but not SPEC dependencies.
     obs_env.obs.source_index["hub"] = ("2", "md5-hub-v2")
     obs_env.obs.set_status("x86_64", "hub", "failed", "linker error")
     obs_env.obs.requests.clear()
@@ -195,7 +195,7 @@ def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
     assert fourth.updated_packages == 1
     assert fourth.revalidated_packages == 3
     assert fourth.commit_result is not None
-    assert fourth.commit_result.invalidated_downstream_count == 1
+    assert fourth.commit_result.invalidated_downstream_count == 0
 
     due_rows = {
         str(r["name"]): int(r["next_due_at"])
@@ -204,7 +204,7 @@ def test_full_sync_heartbeat_revalidation_and_target_scoped_cascade(
             "JOIN packages AS p USING (pkg_id) WHERE o.domain = 'requires'"
         )
     }
-    assert due_rows == {"consumer_rv": 5000, "consumer_x86": 410}
+    assert due_rows == {"consumer_rv": 5000, "consumer_x86": 5000}
 
     failed_hub = obs_env.read_fact("hub")
     assert failed_hub.fact_state == "failed"

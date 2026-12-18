@@ -213,31 +213,13 @@ class PackageBuildWrite:
 
 @dataclass(slots=True)
 class SourceMutationEffects:
-    """Exact invalidation signals derived from true input changes on SPEC and OBS writes."""
+    """Exact invalidation signals derived from changes to SPEC inputs."""
 
     changed_provides: set[CapabilityEdge]
     changed_requires_topo: set[CapabilityEdge]
     rev_dep_dirty_pkgs: set[int]
     self_requires_dirty_pkgs: set[int]
-    provider_scope: dict[int, set[str] | None]
-
-    def mark_provider_scope(
-        self,
-        pkg_id: int,
-        targets: AbstractSet[str] | None = None,
-    ) -> None:
-        """Merge whole-package (None) or non-empty target-scoped provider invalidation."""
-        if targets is None:
-            self.provider_scope[pkg_id] = None
-            return
-        if not targets:
-            return
-        if pkg_id not in self.provider_scope:
-            self.provider_scope[pkg_id] = set(targets)
-            return
-        existing = self.provider_scope[pkg_id]
-        if existing is not None:
-            existing.update(targets)
+    changed_providers: set[int]
 
 
 def prune_removed_packages(
@@ -414,7 +396,7 @@ def apply_package_source_write(
             effects=effects,
         )
     elif source_version_changed:
-        effects.mark_provider_scope(pkg_id)
+        effects.changed_providers.add(pkg_id)
 
     return pkg_id
 
@@ -438,7 +420,7 @@ def write_package_build_rows(
     pkg_id: int,
     build: PackageBuildWrite,
     prior: Mapping[str, str],
-) -> set[str]:
+) -> bool:
     """Compare one package update with its snapshot under the write lock."""
     removed: set[str] = (
         prior.keys() - build.target_builds.keys() if build.replace_all_targets else set()
@@ -458,4 +440,4 @@ def write_package_build_rows(
             """,
             ((pkg_id, build.stream_id, tid, build.target_builds[tid]) for tid in changed),
         )
-    return removed | changed
+    return bool(removed or changed)

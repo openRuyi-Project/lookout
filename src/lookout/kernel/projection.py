@@ -63,8 +63,6 @@ from lookout.kernel.inventory import (
 
 type _ObsGates = dict[PackageKey, tuple[bool, str | None]]
 
-_CASCADE_DOMAINS: Final[frozenset[str]] = frozenset({"rpm_spec", "obs_build"})
-
 PROJECTION_DOMAIN_COLUMNS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "rpm_spec": "source_state",
@@ -82,10 +80,18 @@ PROJECTION_DOMAIN_COLUMNS: Final[Mapping[str, str]] = MappingProxyType(
 # Use the same domain order for SQL columns and bound values. A new facet must not
 # silently shift its neighbours when a projection is rebuilt or refreshed.
 _PROJECTION_COLUMNS: Final = (
-    "pkg_id", "stream_id", "name", "name_sort", "buildsystem",
+    "pkg_id",
+    "stream_id",
+    "name",
+    "name_sort",
+    "buildsystem",
     *PROJECTION_DOMAIN_COLUMNS.values(),
-    "reverse_dep_count", "has_active_observation", "has_check_error",
-    "min_stale_at", "updated_at", "summary_json",
+    "reverse_dep_count",
+    "has_active_observation",
+    "has_check_error",
+    "min_stale_at",
+    "updated_at",
+    "summary_json",
 )
 _UPSERT_PROJECTION_SQL: Final = f"""
 INSERT INTO package_projection ({", ".join(_PROJECTION_COLUMNS)})
@@ -218,8 +224,41 @@ class UpstreamRequirementsPoll:
             raise StorageError("publication only accepts upstream_requirements evidence")
 
 
+MONITOR_DOMAINS = frozenset(
+    {
+        "yanked",
+        "license",
+        "security",
+        "eol",
+        "github",
+        "toolchain",
+        "ecosystem_requires",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MonitorPoll:
+    """A read-only inventory consumer cannot publish builds or change SPEC inputs."""
+
+    stream_id: str
+    revision: int
+
+    def check_scope(
+        self,
+        sources: Sequence[PackageSourceWrite],
+        builds: Sequence[PackageBuildWrite],
+        observations: Sequence[ObservationWrite],
+        upstream: Sequence[UpstreamEvidenceWrite],
+    ) -> None:
+        if sources or builds or any(w.domain != "monitor_http" for w in upstream):
+            raise StorageError("monitor poll outside release evidence")
+        if any(w.domain not in MONITOR_DOMAINS for w in observations):
+            raise StorageError("monitor poll outside release checks")
+
+
 type _Publication = (
-    SpecInventory | ObsPoll | VersionPoll | RequiresEval | UpstreamRequirementsPoll
+    SpecInventory | ObsPoll | VersionPoll | RequiresEval | UpstreamRequirementsPoll | MonitorPoll
 )
 
 
@@ -288,9 +327,7 @@ def _dependency_projection(
     ):
         return "unknown"
     if obs["domain"] == "upstream_requirements" and (
-        candidate is None
-        or (obs["project"], obs["candidate"]) != candidate
-        or obs["changed_input"]
+        candidate is None or (obs["project"], obs["candidate"]) != candidate or obs["changed_input"]
     ):
         return "unknown"
     return state
@@ -322,6 +359,25 @@ def _version_projection(pkg: sqlite3.Row, version: sqlite3.Row | None) -> _Versi
     return _VersionProjection(state, latest, project, candidate)
 
 
+def _project_state(
+    pkg: sqlite3.Row,
+    obs: sqlite3.Row,
+    checks: Mapping[str, sqlite3.Row],
+    version: _VersionProjection,
+) -> str:
+    domain = obs["domain"]
+    if domain in {"requires", "upstream_requirements"}:
+        return _dependency_projection(pkg, obs, checks, version.candidate)
+    if domain == "upstream_version":
+        return version.state
+    if domain in MONITOR_DOMAINS and obs["anchor"] is not None:
+        if obs["anchor"] != pkg["spec_commit"] or obs["rpm_version"] != pkg["packaged_version"]:
+            return "unknown"
+        if obs["candidate"] and version.candidate != (obs["project"], obs["candidate"]):
+            return "unknown"
+    return str(obs["fact_state"])
+
+
 def _build_projection_row(
     pkg_row: sqlite3.Row,
     pkg_obs: Mapping[str, sqlite3.Row],
@@ -343,11 +399,7 @@ def _build_projection_row(
 
     version = _version_projection(pkg_row, pkg_obs.get("upstream_version"))
     for domain, obs in pkg_obs.items():
-        fact_state = str(obs["fact_state"])
-        if domain in {"requires", "upstream_requirements"}:
-            fact_state = _dependency_projection(pkg_row, obs, pkg_obs, version.candidate)
-        elif domain == "upstream_version":
-            fact_state = version.state
+        fact_state = _project_state(pkg_row, obs, pkg_obs, version)
         check_state = str(obs["check_state"])
         stale_at = None if obs["stale_at"] is None else int(obs["stale_at"])
 
@@ -441,13 +493,21 @@ def _materialize_chunk(
     obs_by_pkg: dict[int, dict[str, sqlite3.Row]] = defaultdict(dict)
     for row in conn.execute(
         f"SELECT pkg_id, domain, fact_state, check_state, stale_at, "
-        "CASE WHEN domain IN ('requires', 'upstream_requirements') "
+        "CASE WHEN domain NOT IN ('rpm_spec', 'obs_build', 'upstream_version') "
         "THEN json_extract(fact_json, '$.spec_commit') END anchor, "
         "CASE WHEN domain = 'upstream_requirements' "
-        "THEN json_extract(fact_json, '$.upgrade.version') END candidate, "
+        "THEN json_extract(fact_json, '$.upgrade.version') "
+        "WHEN domain IN ('license', 'toolchain', 'ecosystem_requires') "
+        "THEN json_extract(fact_json, '$.candidate') END candidate, "
         "CASE WHEN domain = 'upstream_requirements' "
         "THEN json_extract(fact_json, '$.ecosystem') || ':' || "
-        "json_extract(fact_json, '$.upstream_name') END project, "
+        "json_extract(fact_json, '$.upstream_name') "
+        "WHEN domain IN ('license','toolchain','ecosystem_requires') THEN "
+        "json_extract(fact_json,'$.ecosystem') || ':' || json_extract(fact_json,'$.project') "
+        "END project, "
+        "CASE WHEN domain NOT IN ('rpm_spec','obs_build','upstream_version','requires',"
+        "'upstream_requirements') THEN json_extract(fact_json,'$.packaged_version') "
+        "END rpm_version, "
         "attempt_fingerprint != input_fingerprint AS changed_input, "
         f"CASE WHEN domain IN ({','.join('?' * len(payloads))}) THEN fact_json END AS fact_json "
         f"FROM observations WHERE pkg_id IN ({placeholders}) ORDER BY pkg_id, domain",
@@ -651,27 +711,27 @@ def _read_prior_cascade_states(
     conn: sqlite3.Connection,
     live_obs: Sequence[tuple[int, ObservationWrite]],
     paired_pkgs: AbstractSet[int],
-) -> dict[tuple[int, str], tuple[str, str]]:
+) -> dict[int, tuple[str, str]]:
     probe_ids = sorted(
         {
             pid
             for pid, obs in live_obs
-            if obs.domain in _CASCADE_DOMAINS
+            if obs.domain == "rpm_spec"
             and (obs.kind == "revalidated" or (obs.kind == "fresh" and pid in paired_pkgs))
         }
     )
     # Healthy renewals cannot change dependency inputs. Paired facts also need the old value.
-    prior: dict[tuple[int, str], tuple[str, str]] = {}
+    prior: dict[int, tuple[str, str]] = {}
     for chunk in batched(probe_ids, SQL_CHUNK_SIZE, strict=False):
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
-            f"SELECT pkg_id, domain, check_state, fact_state FROM observation_checks "
-            f"WHERE domain IN ('rpm_spec', 'obs_build') AND pkg_id IN ({placeholders}) "
+            f"SELECT pkg_id, check_state, fact_state FROM observation_checks "
+            f"WHERE domain = 'rpm_spec' AND pkg_id IN ({placeholders}) "
             "AND (? OR check_state != 'ok')",
             (*chunk, bool(paired_pkgs)),
         )
-        for pid, domain, check, fact in rows:
-            prior[pid, domain] = check, fact
+        for pid, check, fact in rows:
+            prior[pid] = check, fact
     return prior
 
 
@@ -680,23 +740,17 @@ def _needs_full_package_cascade(
     obs: ObservationWrite,
     *,
     paired_spec_pkgs: AbstractSet[int],
-    paired_build_pkgs: AbstractSet[int],
-    provider_scope: Mapping[int, AbstractSet[str] | None],
-    prior_states: Mapping[tuple[int, str], tuple[str, str]],
+    prior_states: Mapping[int, tuple[str, str]],
 ) -> bool:
-    if obs.domain not in _CASCADE_DOMAINS:
+    if obs.domain != "rpm_spec":
         return False
-    prior = prior_states.get((pkg_id, obs.domain))
+    prior = prior_states.get(pkg_id)
     if obs.kind == "revalidated":
         return prior is not None and prior[0] != "ok"
     if obs.kind != "fresh":
         return True
     if prior is None or prior[0] != obs.fresh_check_state:
         return True
-    if obs.domain == "obs_build":
-        return pkg_id not in paired_build_pkgs or (
-            pkg_id not in provider_scope and prior[1] != obs.fact_state
-        )
     return pkg_id not in paired_spec_pkgs or prior[1] != obs.fact_state
 
 
@@ -716,7 +770,7 @@ def _apply_live_writes(
     dirty_projection_pkgs: set[int] = set()
     dirty_fts_pkgs: set[int] = set()
     paired_spec_pkgs: set[int] = set()
-    effects = SourceMutationEffects(set(), set(), set(), set(), {})
+    effects = SourceMutationEffects(set(), set(), set(), set(), set())
 
     for ev_write in upstream_evidence:
         apply_upstream_write(conn, ev_write, ts)
@@ -738,34 +792,26 @@ def _apply_live_writes(
     }
     snapshots = read_package_builds(conn, active_builds)
     for pid, build in active_builds.items():
-        changed_targets = write_package_build_rows(conn, pid, build, snapshots.get(pid, {}))
-        if changed_targets:
+        # Static requires observes SPEC declarations, not OBS availability.
+        if write_package_build_rows(conn, pid, build, snapshots.get(pid, {})):
             dirty_projection_pkgs.add(pid)
-            effects.mark_provider_scope(pid, changed_targets)
 
-    prior_cascade = _read_prior_cascade_states(
-        conn, live_obs, paired_spec_pkgs | active_builds.keys()
-    )
+    prior_cascade = _read_prior_cascade_states(conn, live_obs, paired_spec_pkgs)
     for obs_pkg_id, obs_write in live_obs:
         if _needs_full_package_cascade(
             obs_pkg_id,
             obs_write,
             paired_spec_pkgs=paired_spec_pkgs,
-            paired_build_pkgs=active_builds.keys(),
-            provider_scope=effects.provider_scope,
             prior_states=prior_cascade,
         ):
-            effects.mark_provider_scope(obs_pkg_id)
+            effects.changed_providers.add(obs_pkg_id)
         if apply_observation_write(conn, obs_pkg_id, obs_write, ts):
             dirty_fts_pkgs.add(obs_pkg_id)
         dirty_projection_pkgs.add(obs_pkg_id)
 
-    if effects.provider_scope:
+    if effects.changed_providers:
         collect_package_capabilities(
-            conn,
-            sorted(effects.provider_scope),
-            effects.changed_provides,
-            target_scope=effects.provider_scope,
+            conn, sorted(effects.changed_providers), effects.changed_provides
         )
     return source_ids, dirty_projection_pkgs, dirty_fts_pkgs, effects, dropped
 
@@ -827,7 +873,7 @@ def read_published_head(
 
 
 def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: int) -> None:
-    if isinstance(publication, (VersionPoll, RequiresEval, UpstreamRequirementsPoll)):
+    if isinstance(publication, (VersionPoll, RequiresEval, UpstreamRequirementsPoll, MonitorPoll)):
         if read_meta_state(conn).revision != publication.revision:
             raise StalePublicationError("database changed during collection; rerun the pass")
         return
@@ -863,7 +909,8 @@ def commit_package_batch(
         sources
         or upstream_evidence
         or isinstance(
-            publication, (SpecInventory, VersionPoll, RequiresEval, UpstreamRequirementsPoll)
+            publication,
+            (SpecInventory, VersionPoll, RequiresEval, UpstreamRequirementsPoll, MonitorPoll),
         )
     )
     if not (has_non_obs or builds or observations):

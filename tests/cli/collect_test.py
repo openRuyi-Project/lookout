@@ -237,9 +237,10 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
     with closing(open_writer(db_path)) as writer:
         enqueue_dirty_capabilities(writer, {("creek", "libssl.so.3", "rva23")}, 201)
     tick = run(manager, obs_status_only=True)
-    evaluated = tick.streams[0].requires
-    assert not tick.has_stage_error and tick.drained_dirty_packages == 1
-    assert evaluated and evaluated.revalidated_packages == 1
+    assert not tick.has_stage_error and tick.drained_dirty_packages == 0
+    assert tick.streams[0].requires is None
+    with closing(open_reader(db_path)) as reader:
+        assert reader.execute("SELECT COUNT(*) FROM dirty_capabilities").fetchone()[0] == 1
 
     # Matching Git HEAD is not a successful SPEC publication under new macros.
     obs.requests.clear()
@@ -298,7 +299,7 @@ def test_obs_tick_uses_published_inventory_and_skips_a_busy_writer(
     stage = tick(manager).streams[0]
     assert not stage.has_stage_error
     assert stage.obs_build and stage.obs_build.updated_packages == 1
-    assert stage.requires is not None
+    assert stage.requires is None
     assert stage.rpm_spec is stage.upstream_version is stage.upstream_requirements is None
     assert obs.requests == ["/build/openruyi/_result"]
 
