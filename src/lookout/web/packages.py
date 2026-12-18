@@ -7,6 +7,7 @@
 
 """Package HTTP adapters. HTML and JSON share queries, not representation validators."""
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +44,7 @@ from lookout.web.listing import (
     listing_snapshot,
     listing_targets,
     public_item,
+    review_signals,
 )
 
 _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
@@ -58,6 +60,14 @@ def _spec_versions_diverge(fact: SpecFact) -> bool:
 
 def _detail_href(package_name: str, query: str) -> str:
     return f"/packages/{quote(package_name, safe='')}{query}"
+
+
+def _github_link(value: str) -> bool:
+    # Keep other provider details inert, including lookalikes and URLs with credentials.
+    return bool(re.fullmatch(
+        r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*/(?:pull|issues)/[1-9][0-9]*",
+        value,
+    ))
 
 
 def _utc_clock(timestamp: int) -> str:
@@ -76,6 +86,8 @@ def create_jinja_env() -> Environment:
     filters = cast(dict[str, Any], env.filters)
     filters["release_comparison"] = release_comparison
     filters["utc_clock"] = _utc_clock
+    filters["github_link"] = _github_link
+    filters["review_signals"] = review_signals
     filters["build_groups"] = build_groups
     filters["obs_status"] = describe_obs_status
     filters["requires_status"] = describe_requires_state
@@ -183,7 +195,7 @@ _CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "No
 @router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "matrix-page-v5", theme)
+    etag, view = _listing(request, params, "matrix-page-v6", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -230,7 +242,7 @@ def get_package_detail_html(
     theme = resolve_theme(request)
     # Carry only listing parameters, never a caller-supplied return URL.
     listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v4:{listing}", theme)
+    etag, detail = _detail(request, name, params.stream, f"dossier-v5:{listing}", theme)
     headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -247,7 +259,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v3")
+    etag, detail = _detail(request, name, stream, "json-detail-v4")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)

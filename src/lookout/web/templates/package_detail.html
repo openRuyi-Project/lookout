@@ -68,12 +68,15 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% endif %}
       </a>
       {% endif %}
+      {% if detail.monitoring %}
+        <a href="#monitoring-heading">Release checks</a>
+      {% endif %}
       <a href="#spec-heading">SPEC <code>{{ pkg.packaged_version or pkg.source_state }}</code></a>
       {% if not summary_only %}
         <a href="#rule-heading">Rules</a>
       {% endif %}
       <a href="#checks-heading">Collection
-        {% if pkg.has_check_error %}<span class="state error">Check error</span>{% endif %}
+        {% if pkg.has_check_error %}<span class="quality">Check error</span>{% endif %}
         {% if pkg.is_stale %}<span class="state warn">Stale</span>{% endif %}
       </a>
       <small>Revision {{ detail.revision }}</small>
@@ -452,6 +455,37 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% endif %}
   </section>
   {% endif %}
+  {% if detail.monitoring %}
+    <section class="panel evidence" aria-labelledby="monitoring-heading">
+      <h2 id="monitoring-heading">Release checks &amp; activity</h2>
+      {% for domain, signal in detail.monitoring.items() %}
+        <div class="monitor" id="monitor-{{ domain }}">
+          <h3>{{ signal.label }}
+            {% if signal.disabled %}<span class="state">Disabled</span>{% endif %}
+            {% if signal.historical %}<span class="state warn">Historical{% if signal.is_stale %} · stale{% endif %}</span>{% endif %}
+            {% if signal.state != "disabled" %}<span class="state">{{ signal.state | replace("_", " ") }}</span>{% endif %}
+          </h3>
+          <p>{{ signal.summary }}</p>
+          {% if signal.advisory_ids %}<code>{{ signal.advisory_ids | join(", ") }}</code>{% endif %}
+          {% for note in signal.details %}
+            {% if domain == "github" and note | github_link %}
+              <a href="{{ note }}" rel="noopener noreferrer">{{ note }}</a>
+            {% else %}
+              <div>{{ note }}</div>
+            {% endif %}
+          {% endfor %}
+          {% if signal.observed_at is not none %}
+            <small class="meta-text">
+              {% if signal.project %}{{ signal.ecosystem or "" }} {{ signal.project }} {{ signal.version or "" }} · {% endif %}
+              {% if signal.packaged_version %}Packaged {{ signal.packaged_version }} · {% endif %}
+              {% if signal.candidate %}Candidate {{ signal.candidate }} · {% endif %}
+              Observed {{ signal.observed_at | utc_clock }}
+            </small>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </section>
+  {% endif %}
   <section class="panel evidence" aria-labelledby="spec-heading">
     <h2 id="spec-heading">Git RPM SPEC Declaration</h2>
     {% if pkg.buildsystem != "unknown" %}<p>Build system: <code>{{ pkg.buildsystem }}</code></p>{% endif %}
@@ -585,7 +619,7 @@ SPDX-License-Identifier: MulanPSL-2.0
               <th scope="row">{{ obs.label }}</th>
               <td><code>{{ obs.fact_state }}</code></td>
               <td>
-                <span class="badge {% if obs.check_state == 'ok' and not obs.is_stale %}badge-ok{% elif obs.check_state in ('error', 'degraded') %}badge-error{% elif obs.is_stale %}badge-warn{% endif %}">
+                <span class="badge {% if obs.check_state == 'ok' and not obs.is_stale %}badge-ok{% elif obs.is_stale or obs.check_state in ('error', 'degraded') %}badge-warn{% endif %}">
                   {{ obs.check_state }}{% if obs.is_stale %} (stale){% endif %}
                 </span>
               </td>

@@ -11,8 +11,10 @@ import sqlite3
 from dataclasses import dataclass, replace
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 from lookout.config import BuildTarget, PackagePolicy, ResolvedCatalog, StreamConfig
+from lookout.domains.monitoring.models import Finding
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -40,6 +42,7 @@ from lookout.domains.upstream_version.models import (
     decode_upstream_version_fact,
 )
 from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
+from lookout.kernel.projection import MONITOR_DOMAINS
 from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
@@ -51,6 +54,9 @@ DOMAIN_LABELS: dict[str, str] = {
     "obs_build": "OBS Build",
     "upstream_version": "Upstream Version",
     "security": "Security",
+    "github": "GitHub activity",
+    "toolchain": "Toolchain",
+    "ecosystem_requires": "Ecosystem dependencies",
     "eol": "End of Life",
     "license": "License",
     "yanked": "Yanked",
@@ -154,6 +160,69 @@ def _stream_peers(
 
 
 @dataclass(frozen=True, slots=True)
+class MonitoringView(Finding):
+    """A retained provider fact can outlive its scope, its inputs or the check itself."""
+
+    spec_commit: str | None = None
+    packaged_version: str | None = None
+    ecosystem: str | None = None
+    project: str | None = None
+    version: str | None = None
+    candidate: str | None = None
+    check_state: str = "not_applicable"
+    observed_at: int | None = None
+    disabled: bool = False
+    historical: bool = False
+    is_stale: bool = False
+
+    @property
+    def label(self) -> str:
+        return DOMAIN_LABELS[self.domain]
+
+
+_MONITOR = TypeAdapter(MonitoringView)
+
+
+def _monitoring(
+    facts: dict[str, str],
+    checks: dict[str, sqlite3.Row],
+    policy: PackagePolicy,
+    item: PackageListItem,
+    published: bool,
+    candidate: tuple[str, str] | None,
+    ts: int,
+) -> dict[str, MonitoringView]:
+    views: dict[str, MonitoringView] = {}
+    for domain in sorted(MONITOR_DOMAINS & (facts.keys() | policy.disabled_monitors)):
+        disabled = domain in policy.disabled_monitors
+        if domain not in facts:
+            views[domain] = MonitoringView(domain, "disabled", "No stored evidence", disabled=True)
+            continue
+        try:
+            fact = _MONITOR.validate_json(facts[domain], strict=True)
+        except ValueError as exc:
+            raise StorageError(f"invalid {domain} evidence for {item.name!r}") from exc
+        if fact.domain != domain:
+            raise StorageError(f"mismatched {domain} evidence for {item.name!r}")
+        row = checks[domain]
+        stale = row["stale_at"] is not None and row["stale_at"] <= ts
+        historical = (
+            disabled or stale or not published or not row["current_input"]
+            or row["check_state"] != "ok"
+            or fact.spec_commit != item.spec_commit
+            or fact.packaged_version != item.packaged_version
+            or (fact.candidate is not None and candidate != (
+                f"{fact.ecosystem}:{fact.project}", fact.candidate
+            ))
+        )
+        views[domain] = replace(
+            fact, disabled=disabled, is_stale=stale, historical=historical,
+            observed_at=row["observed_at"], check_state=row["check_state"],
+        )
+    return views
+
+
+@dataclass(frozen=True, slots=True)
 class PackageDetailView:
     """Single-package evidence dossier evaluated in one consistent WAL snapshot."""
 
@@ -172,6 +241,7 @@ class PackageDetailView:
     requires_pending: bool
     upstream_requirements: UpstreamRequirementsFact | None
     upstream_requirements_historical: bool
+    monitoring: dict[str, MonitoringView]
     rule_proposal: RuleProposalView
     inventory_published: bool = False
 
@@ -317,25 +387,40 @@ def _requires_due(check: sqlite3.Row | None, ts: int) -> bool:
     return check["check_state"] == "untracked" or check["next_due_at"] <= ts
 
 
+def _candidate_release(
+    item: PackageListItem,
+    catalog: ResolvedCatalog,
+    policy: PackagePolicy,
+    version: UpstreamVersionFact | None,
+) -> tuple[str, str] | None:
+    # A label or watch can change without moving the release; a reused track ID cannot prove it.
+    track = catalog.tracks.get(policy.comparison_track or "")
+    if (
+        item.version_state == "outdated"
+        and item.upstream_version
+        and track
+        and version
+        and version.upstream_id
+        and version.matches_comparison(policy, track)
+    ):
+        return version.upstream_id, item.upstream_version
+    return None
+
+
 def _previous_assessment(
     fact: UpstreamRequirementsFact | None,
     item: PackageListItem,
     catalog: ResolvedCatalog,
     statuses: tuple[ObservationStatusView, ...],
     policy: PackagePolicy,
-    version: UpstreamVersionFact | None,
+    candidate: tuple[str, str] | None,
 ) -> bool:
     if fact is None:
         return False
-    # A label or watch can need collection without changing the release under review.
-    if fact.upgrade.version is not None:
-        track = catalog.tracks.get(policy.comparison_track or "")
-        if track is None or version is None or not version.matches_comparison(policy, track):
-            return True
-        if (version.upstream_id, item.upstream_version) != (
-            f"{fact.ecosystem}:{fact.upstream_name}", fact.upgrade.version
-        ):
-            return True
+    if fact.upgrade.version is not None and candidate != (
+        f"{fact.ecosystem}:{fact.upstream_name}", fact.upgrade.version
+    ):
+        return True
     return (
         UPSTREAM_REQUIREMENTS_DOMAIN_ID in policy.disabled_monitors
         or fact.spec_commit != item.spec_commit
@@ -409,14 +494,14 @@ def detail_snapshot(
         facts: dict[str, str] = dict(
             conn.execute(
                 "SELECT domain, fact_json FROM observation_facts "
-                "WHERE pkg_id = ? AND domain IN "
-                "('rpm_spec', 'upstream_version', 'requires', 'upstream_requirements')",
+                "WHERE pkg_id = ? AND domain != 'obs_build'",
                 (row.pkg_id,),
             )
         )
 
     spec, version, requires, upstream_reqs = _decode_detail_facts(name, facts)
     item = public_item(row, stream, bound)
+    candidate = _candidate_release(item, catalog, policy, version)
     different_inputs = requires is not None and (
         requires.fact_state != item.requires_state
         or requires.spec_commit != item.spec_commit
@@ -452,7 +537,8 @@ def detail_snapshot(
         requires_pending=not disabled and (requires_due or different_inputs),
         upstream_requirements=upstream_reqs,
         upstream_requirements_historical=_previous_assessment(
-            upstream_reqs, item, catalog, statuses, policy, version,
+            upstream_reqs, item, catalog, statuses, policy, candidate,
         ),
+        monitoring=_monitoring(facts, checks, policy, item, head is not None, candidate, ts),
         rule_proposal=proposal,
     )

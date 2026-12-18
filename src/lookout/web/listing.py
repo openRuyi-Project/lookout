@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from pydantic import BaseModel, ValidationError
 
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
+from lookout.domains.monitoring.models import REVIEW_STATES
 from lookout.domains.obs_build.models import ObsStatusMeta, describe_obs_status
 from lookout.kernel import (
     MAX_QUERY_NODES,
@@ -238,12 +239,30 @@ def build_groups(targets: dict[str, str]) -> list[tuple[ObsStatusMeta, list[str]
 
 
 _BUILD_ERRORS = ("broken", "failed", "unresolvable")
+_MONITOR_QUEUES = {
+    "security": (REVIEW_STATES["security"], "Advisory"),
+    "yanked": (REVIEW_STATES["yanked"], "Withdrawn"),
+    "eol": (REVIEW_STATES["eol"], "End of life"),
+    "license": (REVIEW_STATES["license"], "License change"),
+}
+
+
+def review_signals(item: PackageListItem) -> list[tuple[str, str]]:
+    """Only expose actionable states; source outages belong in observation health."""
+    return [
+        (domain, label)
+        for domain, (value, label) in _MONITOR_QUEUES.items()
+        if getattr(item, domain + "_state") == value
+    ]
+
+
 _QUEUES = (
     ("Build errors", "build", _BUILD_ERRORS),
     ("Blocked", "build", ("blocked",)),
     ("Upstream changes", "version", ("changed", "outdated")),
     ("New upgrade gaps", "upstream_requirements", ("blocked",)),
     ("SPEC conflicts", "requires", ("conflict",)),
+    *((title, key, (value,)) for key, (value, title) in _MONITOR_QUEUES.items()),
 )
 
 
@@ -302,6 +321,8 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
             tokens = tuple(f"{facet}={value}" for value in values)
             # One aggregate state per package. Target counts would double-count mixed failures.
             buckets = view.facet_counts.get(facet, {})
+            if facet in _MONITOR_QUEUES and not buckets.get(values[0]):
+                continue
             count = None if params else sum(buckets.get(value, 0) for value in values)
             if count != 0:
                 presets.append((title, href(tokens, sort=priority), params == tokens, count))

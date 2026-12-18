@@ -101,6 +101,12 @@ SPDX-License-Identifier: MulanPSL-2.0
               {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
               <a class="state {{ impact.kind }}" href="{{ url }}#upstream-reqs-heading">{{ impact.text }}</a>
             {% endif %}
+            {% if not summary_only %}
+              {% for domain, label in pkg | review_signals %}
+                <a href="{{ url }}#monitor-{{ domain }}" title="Last recorded {{ domain }} evidence"
+                   class="{{ 'quality' if pkg.is_stale or not view.inventory_published else 'state warn' }}">{{ label }}</a>
+              {% endfor %}
+            {% endif %}
             {% if pkg.is_stale or pkg.has_check_error %}
               <a class="quality" href="{{ url }}#checks-heading">
                 {% if pkg.is_stale %}Stale{% endif %}

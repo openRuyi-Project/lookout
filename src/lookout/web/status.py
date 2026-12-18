@@ -61,6 +61,11 @@ def _probe_failures(
             source = track.source
         elif domain == "upstream_requirements" and key.startswith("pypi:"):
             source = "PyPI releases"
+        elif domain == "monitor_http":
+            source = key.partition(":")[0]
+            reason = error if error == "Provider unavailable" else "other"
+            counts[source, reason] += 1
+            continue
         elif domain == "obs_build":
             source = "OBS checkpoints"
         else:
