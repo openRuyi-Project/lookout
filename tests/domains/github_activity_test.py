@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Open repository activity is a hint with explicit provenance, not a per-branch verdict."""
+
+import json
+from typing import Any
+
+import pytest
+
+from lookout.domains.monitoring.github import check
+from lookout.domains.monitoring.models import FetchError
+
+_REPO = "https://github.com/org/project"
+_API = "https://api.github.com/repos/org/project"
+_OPEN = f"{_API}/issues?state=open&per_page=100&page="
+_NAMES = frozenset({"foo", "bar", "make", "go"})
+
+
+class Api(dict[str, object]):
+    def __call__(self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600) -> bytes:
+        assert body is None and ttl == 600
+        if url not in self:
+            raise FetchError("GitHub offline")
+        return json.dumps(self[url]).encode()
+
+
+def _issue(number: int, title: str, **fields: object) -> dict[str, object]:
+    return {
+        "number": number,
+        "state": "open",
+        "title": title,
+        "body": "private text",
+        "repository_url": _API,
+        **fields,
+    }
+
+
+def test_pr_changes_precede_titles_and_activity_links_are_local_to_the_repo() -> None:
+    api = Api()
+    api[_OPEN + "1"] = [
+        _issue(24, "go: new snapshot", pull_request={}, html_url="https://other.invalid/"),
+        _issue(19, "SPECS: foo: update"),
+        _issue(7, "make it go", labels=[{"name": "package: bar"}]),
+        _issue(6, "make it go"),
+    ]
+    api[f"{_API}/pulls/24/files?per_page=100&page=1"] = [
+        {"filename": "SPECS/foo/foo.spec", "previous_filename": "SPECS/bar/old.spec"},
+        {"filename": "SPECS/go/../other"},
+    ]
+    found = check(_REPO + ".git", _NAMES, api)
+    assert set(found) == {"foo", "bar"}
+    assert found["foo"].details == (
+        _REPO + "/pull/24",
+        "PR #24 · changed path",
+        _REPO + "/issues/19",
+        "Issue #19 · title",
+    )
+    assert found["bar"].details[-1] == "Issue #7 · label"
+    assert found["foo"].state == "active"
+    assert "private text" not in repr(found)
+
+
+def test_paginate_and_reject_drift_or_missing_pages() -> None:
+    api = Api()
+    api[_OPEN + "1"] = [_issue(i, "work") for i in range(1, 101)]
+    with pytest.raises(FetchError):
+        check(_REPO, _NAMES, api)
+    api[_OPEN + "2"] = [_issue(100, "[foo] update")]
+    with pytest.raises(FetchError):
+        check(_REPO, _NAMES, api)
+    api[_OPEN + "2"] = [_issue(101, "[foo] update")]
+    assert set(check(_REPO, _NAMES, api)) == {"foo"}
+
+
+def test_incomplete_pr_paths_never_indicate_empty_activity() -> None:
+    api = Api()
+    api[_OPEN + "1"] = [_issue(3, "Update", pull_request={})]
+    with pytest.raises(FetchError):
+        check(_REPO, _NAMES, api)
+    api[_OPEN + "1"] = [_issue(4, "foo: update"), _issue(3, "Update", pull_request={})]
+    assert check(_REPO, _NAMES, api)["foo"].state == "partial"
+    api[_OPEN + "1"] = []
+    assert check(_REPO, _NAMES, api) == {}
+
+
+def test_untrusted_repo_or_malformed_listing_is_not_empty_success() -> None:
+    api = Api()
+    api[_OPEN + "1"] = [_issue(1, "foo: work", repository_url="https://api.github.com/repos/a/b")]
+    with pytest.raises(FetchError):
+        check(_REPO, _NAMES, api)
+    api[_OPEN + "1"] = {"error": "unavailable"}
+    with pytest.raises(FetchError):
+        check(_REPO, _NAMES, api)
+    with pytest.raises(FetchError):
+        check("https://github.com/org/..", _NAMES, api)
+
+
+def test_lost_second_file_page_keeps_first_page_proof_without_claiming_completeness() -> None:
+    api = Api()
+    api[_OPEN + "1"] = [_issue(7, "go: work", pull_request={})]
+    api[_API + "/pulls/7/files?per_page=100&page=1"] = [
+        {"filename": f"SPECS/foo/patch-{i}"} for i in range(100)
+    ]
+    found = check(_REPO, _NAMES, api)
+    assert set(found) == {"foo"}
+    assert found["foo"].state == "partial"

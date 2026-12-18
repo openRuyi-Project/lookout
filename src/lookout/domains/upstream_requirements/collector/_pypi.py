@@ -8,7 +8,7 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import quote
 
@@ -117,7 +117,25 @@ def fetch_pypi_release_requirements(
     if not _matches_release(metadata, canonical_name, expected):
         return ReleaseFetchOutcome(error="PyPI release identity missing or mismatched")
     release = parse_pypi_release_metadata(canonical_name, version, metadata, source_url=url)
-    return ReleaseFetchOutcome(release=release, etag=tag)
+    profile = _release_profile(metadata, cast(dict[str, object], payload).get("urls"))
+    return ReleaseFetchOutcome(release=replace(release, registry_json=profile), etag=tag)
+
+
+def _release_profile(info: dict[str, object], urls: object) -> str | None:
+    # File withdrawal can change independently of dependency declarations.
+    # Preserve the distinction between a response with no files and no file list.
+    if not isinstance(urls, list):
+        return None
+    files: list[dict[str, object]] = []
+    for item in cast(list[object], urls):
+        if not isinstance(item, dict):
+            return None
+        row = cast(dict[str, object], item)
+        files.append({"filename": row.get("filename"), "yanked": row.get("yanked")})
+    fields = ("name", "version", "license", "license_expression")
+    return json.dumps(
+        {"info": {k: info.get(k) for k in fields}, "urls": files}, separators=(",", ":")
+    )
 
 
 def _matches_release(info: dict[str, object], name: str, version: Version) -> bool:

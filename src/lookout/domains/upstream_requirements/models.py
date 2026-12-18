@@ -109,6 +109,7 @@ class UpstreamReleaseRequirements:
     clauses: tuple[UpstreamRequirementClause, ...] = ()
     note: str | None = None
     source_url: str | None = None
+    registry_json: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.version:

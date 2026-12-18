@@ -1,0 +1,252 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Current withdrawals and upgrade checks do not share a version-selection policy."""
+
+import importlib
+import json
+import re
+from typing import cast
+from urllib.parse import quote, urlsplit
+
+from packaging.licenses import InvalidLicenseExpression, canonicalize_license_expression
+from packaging.utils import InvalidName, canonicalize_name, parse_sdist_filename
+from packaging.version import Version
+
+from lookout.domains.upstream_requirements.models import public_pypi_version
+from lookout.domains.upstream_version.models import parse_semver, resolve_plugin_request_url
+
+from .models import Fetch, FetchError, Finding, Subject
+
+type _Row = dict[str, object]
+_BAD_RESPONSE = FetchError, ValueError, RecursionError
+_licenses = importlib.import_module("license_expression")
+_licensing = _licenses.Licensing()
+
+
+def _row(value: object) -> _Row:
+    if not isinstance(value, dict):
+        raise ValueError("invalid registry object")
+    return cast(_Row, value)
+
+
+def _rows(value: object) -> list[_Row]:
+    if not isinstance(value, list):
+        raise ValueError("invalid registry collection")
+    return [_row(r) for r in cast(list[object], value)]
+
+
+def _failed(reason: str, **checks: object) -> list[Finding]:
+    return [Finding(domain, "error", reason) for domain, active in checks.items() if active]
+
+
+def _withdrawal(value: object, scope: str) -> Finding:
+    if not isinstance(value, bool):
+        return Finding("yanked", "unknown", f"No withdrawal evidence for {scope}")
+    state = "yanked" if value else "available"
+    return Finding("yanked", state, f"{scope}: {state}")
+
+
+def _spdx(raw: object) -> str:
+    if not isinstance(raw, str) or len(raw) > 1024 or raw.count("(") > 16 or len(raw.split()) > 64:
+        raise InvalidLicenseExpression("Missing or excessive license metadata")
+    return canonicalize_license_expression(raw)
+
+
+def _license(current: object, candidate: object) -> Finding:
+    try:
+        before, after = _spdx(current), _spdx(candidate)
+        same = _licensing.is_equivalent(before, after, simple=True)
+    except InvalidLicenseExpression, _licenses.ExpressionError:
+        return Finding("license", "unknown", "No comparable SPDX declarations")
+    return Finding(
+        "license",
+        "same" if same else "changed",
+        "Equivalent SPDX declarations" if same else "SPDX declaration changed",
+        (f"Current: {before}", f"Candidate: {after}"),
+    )
+
+
+def _pypi(fetch: Fetch, project: str, version: str) -> tuple[_Row, _Row]:
+    url = f"https://pypi.org/pypi/{project}/{quote(version, safe='')}/json"
+    payload = _row(json.loads(fetch(url)))
+    info = _row(payload.get("info"))
+    name, published = info.get("name"), info.get("version")
+    if not (
+        isinstance(name, str)
+        and canonicalize_name(name, validate=True) == project
+        and isinstance(published, str)
+        and Version(published) == Version(version)
+    ):
+        raise ValueError("PyPI release mismatch")
+    return info, payload
+
+
+def _pypi_filename(s: Subject, project: str) -> str | None:
+    try:
+        url = urlsplit(s.source_url or "")
+        if url.scheme != "https" or url.hostname != "files.pythonhosted.org":
+            return None
+        filename = url.path.rsplit("/", 1)[-1]
+        name, version = parse_sdist_filename(filename)
+        return filename if name == project and version == Version(s.version) else None
+    except ValueError:
+        return None
+
+
+def _file_status(filename: str, payload: _Row) -> Finding:
+    # A release may have an active wheel and a withdrawn sdist, or vice versa.
+    try:
+        matches = [r for r in _rows(payload.get("urls", [])) if r.get("filename") == filename]
+    except ValueError:
+        return Finding("yanked", "error", "Invalid PyPI files")
+    return _withdrawal(matches[0].get("yanked") if len(matches) == 1 else None, filename)
+
+
+def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
+    results: list[Finding] = []
+    filename = None
+    if "yanked" not in s.disabled:
+        filename = _pypi_filename(s, name)
+        if not filename:
+            results.append(Finding("yanked", "unknown", "No identified PyPI Source0 file"))
+    candidate = s.candidate if "license" not in s.disabled else None
+    if candidate and public_pypi_version(candidate) is None:
+        candidate = None
+    if not filename and not candidate:
+        return results
+    try:
+        current, payload = _pypi(fetch, name, s.version)
+    except _BAD_RESPONSE:
+        return results + _failed(
+            "PyPI release unavailable or invalid", yanked=filename, license=candidate
+        )
+    if filename:
+        results.append(_file_status(filename, payload))
+    if candidate:
+        try:
+            target, _ = _pypi(fetch, name, candidate)
+        except _BAD_RESPONSE:
+            results.append(Finding("license", "error", "PyPI candidate unavailable or invalid"))
+        else:
+            results.append(
+                _license(
+                    current.get("license_expression") or current.get("license"),
+                    target.get("license_expression") or target.get("license"),
+                )
+            )
+    return results
+
+
+def _crate_versions(
+    rows: list[_Row], name_key: str, version_key: str, crate: str
+) -> dict[str, _Row]:
+    result: dict[str, _Row] = {}
+    for row in rows:
+        project, release = row.get(name_key), row.get(version_key)
+        if not (
+            isinstance(project, str)
+            and project.lower() == crate.lower()
+            and isinstance(release, str)
+            and release not in result
+        ):
+            raise ValueError("Invalid or ambiguous crate record")
+        result[release] = row
+    if not result:
+        raise ValueError("Empty registry response")
+    return result
+
+
+def _candidate(rows: dict[str, _Row], target: str) -> _Row:
+    if target in rows:
+        return rows[target]
+    # Some tracks strip +build. An unambiguous upstream record can recover it;
+    # selecting between different builds would invent a candidate.
+    matches = [v for k, v in rows.items() if k.startswith(f"{target}+") and parse_semver(k)]
+    return matches[0] if len(matches) == 1 else {}
+
+
+def _msrv(s: Subject, release: _Row) -> Finding:
+    if release.get("yanked") is not False:
+        return Finding("toolchain", "unknown", "Candidate release is withdrawn or unverified")
+    required = release.get("rust_version")
+    local = s.versions.get(s.mappings.get("rust", ""))
+    numeric = r"[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4})?"
+    if not (
+        isinstance(required, str)
+        and re.fullmatch(numeric, required)
+        and local
+        and re.fullmatch(numeric, local)
+    ):
+        return Finding("toolchain", "unknown", "Missing Rust minimum or mapped toolchain")
+    return Finding(
+        "toolchain",
+        "blocked" if Version(local) < Version(required) else "compatible",
+        f"Candidate {release['vers']} needs Rust {required}; observed {local}",
+    )
+
+
+def _cargo(s: Subject, project: str, fetch: Fetch) -> list[Finding]:
+    yanked = "yanked" not in s.disabled
+    candidate = s.candidate if parse_semver(s.candidate) else None
+    msrv = candidate if "toolchain" not in s.disabled else None
+    results: list[Finding] = []
+    if yanked or msrv:
+        url = resolve_plugin_request_url({"source": "crates_index", "cratesio": project})
+        try:
+            records = [_row(json.loads(line)) for line in fetch(url).splitlines()]
+            versions = _crate_versions(records, "name", "vers", project)
+        except _BAD_RESPONSE:
+            results.extend(
+                _failed("Cargo index unavailable or invalid", yanked=yanked, toolchain=msrv)
+            )
+        else:
+            if yanked:
+                results.append(
+                    _withdrawal(versions.get(s.version, {}).get("yanked"), f"{project} {s.version}")
+                )
+            if msrv:
+                results.append(_msrv(s, _candidate(versions, msrv)))
+    if candidate and "license" not in s.disabled:
+        try:
+            results.append(_crate_license(fetch, project, s.version, candidate))
+        except _BAD_RESPONSE:
+            results.append(Finding("license", "error", "Crate metadata unavailable or invalid"))
+    return results
+
+
+def _crate_license(fetch: Fetch, project: str, version: str, candidate: str) -> Finding:
+    # Cargo's index does not carry SPDX declarations. Query once per project, not per line.
+    url = f"https://crates.io/api/v1/crates/{project}"
+    data = _row(json.loads(fetch(url, ttl=7 * 86400)))
+    records = _crate_versions(_rows(data.get("versions")), "crate", "num", project)
+
+    def declaration(row: _Row) -> str | None:
+        raw = row.get("license")
+        return raw.replace("/", " OR ") if isinstance(raw, str) else None
+
+    return _license(
+        declaration(records.get(version, {})), declaration(_candidate(records, candidate))
+    )
+
+
+def check(subject: Subject, fetch: Fetch) -> tuple[Finding, ...]:
+    """Assess current files without requiring a candidate or a comparison track."""
+    project = subject.project
+    if project and subject.ecosystem == "PyPI" and public_pypi_version(subject.version):
+        try:
+            name = canonicalize_name(project, validate=True)
+        except InvalidName:
+            return ()
+        return tuple(_pypi_checks(subject, name, fetch))
+    if (
+        project
+        and subject.ecosystem == "crates.io"
+        and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", project)
+        and parse_semver(subject.version)
+    ):
+        return tuple(_cargo(subject, project, fetch))
+    return ()

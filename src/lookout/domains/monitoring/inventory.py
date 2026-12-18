@@ -1,0 +1,201 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Read a single published inventory. A missing release track does not erase Source0."""
+
+import sqlite3
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+
+from lookout.config import PackagePolicy, ResolvedCatalog, VersionTrack, canonical_digest
+from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact, is_usable_rpm_version
+from lookout.domains.upstream_version.models import (
+    decode_upstream_version_fact,
+    extract_pinned_commit,
+    resolve_source_release,
+    track_registry_identity,
+    track_upstream_id,
+)
+from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
+
+from .models import Subject
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    subject: Subject
+    anchor: str | None
+    deadline: int
+    candidate_deadline: int
+    origin: str
+    track: str | None
+    version_state: str
+    dependents: int
+    tests: tuple[tuple[str, str, str | None], ...]
+    bundled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Inventory:
+    stream_id: str
+    revision: int
+    head: str
+    entries: dict[str, Entry]
+    dependency_key: str
+    total: int
+
+
+def _candidate(row: sqlite3.Row, policy: PackagePolicy, track: VersionTrack | None) -> str | None:
+    if not track or not row["version_json"]:
+        return None
+    fact = decode_upstream_version_fact(row["version_json"], expected_name=row["name"])
+    if (
+        fact.fact_state == "outdated"
+        and fact.matches_comparison(policy, track)
+        and fact.upstream_id == track_upstream_id(track)
+        and fact.spec_commit == row["spec_commit"]
+        and fact.packaged_version == row["packaged_version"]
+    ):
+        return fact.latest_version
+    return None
+
+
+def _source(row: sqlite3.Row) -> SpecFact | None:
+    if not row["spec_json"]:
+        return None
+    spec = decode_spec_fact(row["spec_json"])
+    if (
+        spec.spec_commit == row["spec_commit"]
+        and spec.version == row["packaged_version"]
+        and is_usable_rpm_version(spec.version)
+    ):
+        return spec
+    return None
+
+
+def _identify(base: Subject, spec: SpecFact, track: VersionTrack | None) -> tuple[Subject, str]:
+    binding = track_registry_identity(track.source, track.options) if track else None
+    release, conflict = resolve_source_release(spec, binding)
+    if release:
+        return replace(
+            base,
+            ecosystem=release.ecosystem,
+            project=release.name,
+            version=release.version,
+            source_url=release.url,
+        ), ("source0_track_conflict" if conflict else "source0")
+    if conflict or sum(item.number == 0 for item in spec.sources) > 1:
+        return base, "conflict"
+    if track and (pinned := extract_pinned_commit(spec, track)):
+        return replace(base, source_commit=pinned[2]), "source_commit"
+    if binding:
+        return replace(base, ecosystem=binding[0], project=binding[1]), "track"
+    return base, "no_registry"
+
+
+def _entry(
+    row: sqlite3.Row, catalog: ResolvedCatalog, stream: str, versions: dict[str, str]
+) -> Entry:
+    name = str(row["name"])
+    policy = catalog.policy_for(name, stream)
+    track = catalog.tracks.get(policy.comparison_track or "")
+    spec = _source(row)
+    subject = Subject(
+        name,
+        "",
+        monitors=policy.monitors,
+        disabled=policy.disabled_monitors,
+        versions=MappingProxyType(versions),
+        mappings=catalog.dependencies.packages,
+    )
+    origin = "unavailable"
+    checks: tuple[tuple[str, str, str | None], ...] = ()
+    if spec and spec.version:
+        versions[name] = spec.version
+        subject = replace(
+            subject,
+            version=spec.version,
+            rpm_version=spec.version,
+            cves=spec.cve_ids,
+            go_module=spec.go_module,
+            sources=tuple(ref.location for ref in spec.sources),
+        )
+        subject, origin = _identify(subject, spec, track)
+        if (
+            origin in {"track", "source0"}
+            and track
+            and track_registry_identity(track.source, track.options)
+        ):
+            subject = replace(subject, candidate=_candidate(row, policy, track))
+        checks = tuple((t.target_id, t.status, t.check_state) for t in spec.targets.values())
+    return Entry(
+        subject,
+        row["spec_commit"],
+        row["spec_due"] or 0,
+        row["version_due"] or 0,
+        origin,
+        track.track_id if track else None,
+        row["version_state"],
+        row["reverse_dep_count"],
+        checks,
+        bool(spec and spec.has_bundled_vendor),
+    )
+
+
+def load_inventory(
+    conn: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    stream: str,
+    now: int,
+    *,
+    explain: str | None = None,
+    gaps: bool = False,
+    limit: int = 0,
+) -> Inventory:
+    """Narrow only offline reports; evaluators may depend on unselected providers."""
+    versions: dict[str, str] = {}
+    with read_tx(conn):
+        head = read_published_head(conn, catalog, stream)
+        if not head:
+            raise StorageError(f"{stream}: no published SPEC inventory")
+        revision = read_meta_state(conn).revision
+        rows = conn.execute(
+            """
+            SELECT p.name, p.packaged_version, p.spec_commit, x.version_state, x.reverse_dep_count,
+                   s.stale_at spec_due, sf.fact_json spec_json,
+                   v.stale_at version_due, vf.fact_json version_json
+            FROM packages p JOIN package_projection x USING(pkg_id)
+            LEFT JOIN observation_checks s ON s.pkg_id=p.pkg_id AND s.domain='rpm_spec'
+                AND s.check_state IN ('ok','degraded') AND s.input_fingerprint=s.attempt_fingerprint
+                AND s.stale_at > :now
+            LEFT JOIN observation_facts sf ON sf.pkg_id=s.pkg_id AND sf.domain=s.domain
+            LEFT JOIN observation_checks v ON v.pkg_id=p.pkg_id AND v.domain='upstream_version'
+                AND v.check_state='ok' AND v.input_fingerprint=v.attempt_fingerprint
+                AND v.stale_at > :now AND v.fact_state='outdated'
+            LEFT JOIN observation_facts vf ON vf.pkg_id=v.pkg_id AND vf.domain=v.domain
+            WHERE p.stream_id=:stream AND (:name IS NULL OR p.name=:name)
+                AND (NOT :gaps OR x.version_state='untracked')
+            ORDER BY x.reverse_dep_count DESC, p.name LIMIT :limit
+        """,
+            {"now": now, "stream": stream, "name": explain, "gaps": gaps, "limit": limit or -1},
+        )
+        # The version map is populated exactly once and exposed only after the scan.
+        entries = {row["name"]: _entry(row, catalog, stream, versions) for row in rows}
+        total = len(entries)
+        if gaps and limit:
+            total = conn.execute(
+                "SELECT count(*) FROM package_projection "
+                "WHERE stream_id=? AND version_state='untracked'",
+                (stream,),
+            ).fetchone()[0]
+    return Inventory(
+        stream,
+        revision,
+        head,
+        entries,
+        canonical_digest((versions, catalog.dependencies.fingerprint)),
+        total,
+    )

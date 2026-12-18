@@ -1,0 +1,363 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Go language floors and static CPAN runtime prerequisites, not RPM installability."""
+
+import json
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, cast
+from urllib.parse import quote
+
+from packaging.version import Version
+
+from lookout.domains.upstream_version.models import (
+    is_valid_go_module_path,
+    parse_semver,
+    semver_sort_key,
+)
+
+from .models import Fetch, FetchError, Finding, Subject
+
+_DOMAIN = "ecosystem_requires"
+_INVALID = (ValueError, TypeError, KeyError, IndexError, RecursionError)
+_GO_FLOOR = r"[1-9][0-9]{0,5}\.(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5}))?"
+_GO_ARCHIVE = re.compile(
+    r"https://github.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/archive/(?:refs/tags/)?"
+    r"([A-Za-z0-9_./+-]+)/v([A-Za-z0-9.+-]+)\.(?:tar\.gz|zip)"
+)
+
+
+def _escaped(name: str) -> str:
+    return quote(re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name), safe="/!")
+
+
+def _tag(version: str) -> str:
+    raw = version.removeprefix("v")
+    if not parse_semver(raw) or ("+" in raw and not raw.endswith("+incompatible")):
+        raise ValueError("No exact Go release")
+    return "v" + raw
+
+
+def _proxy(module: str) -> str:
+    if not is_valid_go_module_path(module):
+        raise ValueError("Invalid Go module")
+    return f"https://proxy.golang.org/{_escaped(module)}/@v/"
+
+
+def _module(body: bytes, expected: str) -> dict[str, list[str]]:
+    """Read only unescaped directives, never execute a build or resolve its dependency graph."""
+    if len(body) > 512 * 1024:
+        raise ValueError("Oversized go.mod")
+    values: dict[str, list[str]] = {"module": [], "go": [], "retract": []}
+    block = ""
+    for raw in body.decode().splitlines():
+        line = raw.partition("//")[0].strip()
+        if not line:
+            continue
+        if line == ")" and block:
+            block = ""
+            continue
+        key, _, value = (block, "", line) if block else line.replace("\t", " ").partition(" ")
+        value = value.strip()
+        if value == "(" and not block and key not in {"module", "go"}:
+            block = key
+        elif key in values:
+            values[key].append(value)
+        elif re.search(r"[()]|^retract", line):
+            raise ValueError("Unsupported go.mod block")
+    if block or values["module"] not in ([expected], [f'"{expected}"'], [f"`{expected}`"]):
+        raise ValueError("Ambiguous module identity")
+    return values
+
+
+def _retraction(line: str, current: str) -> bool:
+    if line.startswith("[") and line.endswith("]"):
+        low, high = map(str.strip, line[1:-1].split(","))
+    else:
+        low = high = line
+    if not low.startswith("v") or not high.startswith("v"):
+        raise ValueError("Invalid Go retraction")
+    left, right = semver_sort_key(low[1:]), semver_sort_key(high[1:])
+    if left > right:
+        raise ValueError("Reversed Go retraction")
+    return left <= semver_sort_key(current[1:]) <= right
+
+
+def _withdrawal(module: str, version: str, fetch: Fetch) -> Finding:
+    current, base = _tag(version), _proxy(module)
+    tags = fetch(base + "list").decode().splitlines()
+    if current not in tags and current + "+incompatible" not in tags:
+        return Finding("yanked", "unknown", "No exact Go tag in the proxy index")
+
+    # @latest may hide the release that retracts itself and earlier versions.
+    def order(tag: str):
+        if not tag.startswith("v"):
+            raise ValueError("Invalid proxy tag")
+        key = semver_sort_key(tag[1:])
+        return key[1], key
+
+    latest = max(tags, key=order)
+    mod = _module(fetch(base + _escaped(latest) + ".mod"), module)
+    withdrawn = any(_retraction(row, current) for row in mod["retract"])
+    state = "yanked" if withdrawn else "available"
+    return Finding("yanked", state, f"{module} {current}: {state}", (f"go.mod: {latest}",))
+
+
+def _floor(doc: bytes, module: str) -> str:
+    # A suggested toolchain is not a minimum. Only assert an explicit stable go directive.
+    floors = _module(doc, module)["go"]
+    if len(floors) != 1 or not re.fullmatch(_GO_FLOOR, floors[0]):
+        raise ValueError("No explicit stable Go minimum")
+    return floors[0]
+
+
+def _path(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_./+-]{1,512}", value) or any(
+        item in ("", ".", "..") for item in value.split("/")
+    ):
+        raise ValueError("Invalid Go archive path")
+    return value
+
+
+def _components(s: Subject, fetch: Fetch, cfg: Mapping[str, Any]) -> dict[str, str]:
+    anchors: dict[str, str] = {}
+    floors: dict[str, str] = {}
+    for archive in s.sources:
+        match = _GO_ARCHIVE.fullmatch(archive.split("#")[0])
+        if not match:
+            continue
+        repo, path, release = _path(match[1]), _path(match[2]), _tag(match[3])
+        module = f"github.com/{repo}/{path}"
+        if f"github.com/{repo}" != s.project or module in anchors or len(anchors) >= 64:
+            raise ValueError("Ambiguous component archive")
+        base = f"https://raw.githubusercontent.com/{repo}/refs/tags/{path}/{release}/"
+        anchors[module] = base
+        floors[module] = _floor(fetch(base + path + "/go.mod"), module)
+    includes: Sequence[Mapping[str, Any]] = cfg["include"]
+    if not 0 < len(includes) <= 64:
+        raise ValueError("Invalid Go include set")
+    for item in includes:
+        module, origin, path = item["module"], item["from_module"], _path(item["path"])
+        if module in floors or not isinstance(module, str) or not is_valid_go_module_path(module):
+            raise ValueError("Duplicate or invalid component")
+        floors[module] = _floor(fetch(anchors[origin] + path + "/go.mod"), module)
+    return floors
+
+
+def _go(s: Subject, project: str, fetch: Fetch) -> Finding:
+    value = s.versions.get(s.mappings.get("go", "go"), "")
+    components = s.monitors.get("upstream_requirements", {}).get("go")
+    if components is not None:
+        # A bundled sibling is pinned by its containing source archive, not the next tag.
+        floors = _components(s, fetch, components)
+        scope = "Current components"
+    else:
+        tag = _tag(s.candidate or s.version)
+        base = _proxy(project)
+        floors = {project: _floor(fetch(base + _escaped(tag) + ".mod"), project)}
+        scope = tag
+    floor = max(floors.values(), key=Version)
+    state = "unknown"
+    if re.fullmatch(_GO_FLOOR, value):
+        state = "compatible" if Version(value) >= Version(floor) else "blocked"
+    return Finding(
+        _DOMAIN,
+        state,
+        f"{scope}: Go >= {floor}, local {value or 'unknown'}",
+        tuple(f"{k}: go {v}" for k, v in sorted(floors.items())),
+    )
+
+
+def _perl_version(value: str) -> tuple[int, ...]:
+    # Perl decimal 1.02 means v1.20.0, not v1.2.0.
+    if not re.fullmatch(r"v?[0-9]{1,9}(?:\.[0-9]{1,9}){0,8}", value):
+        raise ValueError("Unsupported Perl version")
+    parts = value.removeprefix("v").split(".")
+    if len(parts) == 2 and not value.startswith("v"):
+        digits = parts.pop()
+        parts.extend(digits[i : i + 3].ljust(3, "0") for i in range(0, len(digits), 3))
+    return tuple(map(int, parts)) + (0,) * (9 - len(parts))
+
+
+def _object(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("Invalid MetaCPAN object")
+    return cast(dict[str, Any], value)
+
+
+def _release(project: str, version: str, fetch: Fetch) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_+-]{0,199}", project):
+        raise ValueError("Not a CPAN distribution")
+    _perl_version(version)
+    terms = {"distribution": project, "version": version, "authorized": True}
+    query = {"bool": {"filter": [{"term": {k: v}} for k, v in terms.items()]}}
+    data = _object(
+        json.loads(
+            fetch(
+                "https://fastapi.metacpan.org/v1/release/_search", body={"size": 2, "query": query}
+            ),
+            parse_float=str,
+        )
+    )
+    hits = data["hits"]["hits"]
+    if data.get("timed_out") or _object(data.get("_shards", {})).get("failed") or len(hits) != 1:
+        raise ValueError("No unambiguous MetaCPAN result")
+    record = hits[0]["_source"]
+    if (
+        record["distribution"] != project
+        or str(record["version"]) != version
+        or record["authorized"] is not True
+    ):
+        raise ValueError("MetaCPAN returned a different release")
+    return _object(record["metadata"])
+
+
+def _runtime(meta: dict[str, Any]) -> dict[str, Any]:
+    if (
+        meta.get("dynamic_config") not in (False, 0, "0")
+        or str(meta["meta-spec"]["version"]) != "2"
+    ):
+        raise ValueError("Dynamic or unsupported CPAN metadata")
+    runtime = _object(_object(meta.get("prereqs", {})).get("runtime", {}))
+    if runtime.get("conflicts") or runtime.keys() - {
+        "requires",
+        "recommends",
+        "suggests",
+        "conflicts",
+    }:
+        raise ValueError("Unsupported runtime relationships")
+    required = _object(runtime.get("requires", {}))
+    if len(required) > 256:
+        raise ValueError("Excessive runtime prerequisites")
+    return required
+
+
+@dataclass
+class _Packages:
+    inventory: Mapping[str, Subject]
+    distributions: Mapping[str, list[Subject]]
+    fetch: Fetch
+
+    def installed(self, s: Subject, module: str) -> str | None:
+        if module == "perl":
+            return s.versions.get(s.mappings.get("perl", "perl"))
+        key = "cpanmodule." + module.lower().replace("::", ".")
+        owner = self.inventory.get(s.mappings[key]) if key in s.mappings else None
+        if key not in s.mappings:
+            # A name match only selects where to look. The manifest must prove the module.
+            candidates = self.distributions.get(module.replace("::", "-"), [])
+            if len(candidates) == 1:
+                owner = candidates[0]
+        if owner is None or owner.ecosystem != "CPAN" or not owner.project:
+            return None
+        provider = _release(owner.project, owner.version, self.fetch)
+        info = _object(_object(provider.get("provides", {})).get(module, {}))
+        version = info.get("version")
+        return (
+            version
+            if isinstance(version, str) and re.fullmatch(r"v?[0-9.]{1,100}", version)
+            else None
+        )
+
+    def cpan(self, s: Subject, project: str) -> Finding:
+        version = s.candidate or s.version
+        required = _runtime(_release(project, version, self.fetch))
+        details: list[str] = []
+        checks: set[str] = set()
+        for module, expr in sorted(required.items()):
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_:]{0,100}", module) or not (
+                isinstance(expr, str | int) and len(str(expr)) < 128 and str(expr).isprintable()
+            ):
+                raise ValueError("Invalid runtime prerequisite")
+            observed = self.installed(s, module)
+            try:
+                minimum = _perl_version(str(expr).removeprefix(">=").strip())
+                status = "compatible" if _perl_version(observed or "") >= minimum else "blocked"
+            except ValueError:
+                status = "unknown"
+            checks.add(status)
+            details.append(f"{module} requires {expr}: {observed or 'unknown'} ({status})")
+        state = (
+            "blocked" if "blocked" in checks else "unknown" if "unknown" in checks else "compatible"
+        )
+        return Finding(
+            _DOMAIN, state, f"{project} {version}: {len(required)} runtime minimums", tuple(details)
+        )
+
+
+def check_many(
+    subjects: Sequence[Subject], fetch: Fetch, *, selected: frozenset[str] = frozenset()
+) -> dict[str, tuple[Finding, ...]]:
+    """Selected packages may reference component evidence from elsewhere in the same stream."""
+    groups: dict[str, list[Subject]] = {}
+    for item in subjects:
+        if item.ecosystem == "CPAN" and item.project:
+            groups.setdefault(item.project, []).append(item)
+    packages = _Packages({item.name: item for item in subjects}, groups, fetch)
+    return {
+        s.name: _check(s, packages, bool(selected))
+        for s in subjects
+        if s.ecosystem in {"Go", "CPAN"} and (not selected or s.name in selected)
+    }
+
+
+def _requirements(s: Subject, project: str, packages: _Packages) -> Finding:
+    try:
+        if s.ecosystem == "Go":
+            return _go(s, project, packages.fetch)
+        return packages.cpan(s, project)
+    except FetchError:
+        return Finding(_DOMAIN, "error", "Release metadata unavailable")
+    except _INVALID:
+        return Finding(_DOMAIN, "unknown", "No verified static release declarations")
+
+
+def _compare(s: Subject, project: str, packages: _Packages) -> Finding:
+    current = _requirements(replace(s, candidate=None), project, packages)
+    if not s.candidate or (
+        s.ecosystem == "Go" and "go" in s.monitors.get("upstream_requirements", {})
+    ):
+        return replace(current, summary=f"Current only: {current.summary}")
+    target = _requirements(s, project, packages)
+    # A blocked target is not necessarily a regression; a failed current read is not a pass.
+    return replace(
+        target,
+        summary=f"Candidate {s.candidate}: {target.state}; current {s.version}: {current.state}",
+        details=(
+            f"Current — {current.summary}",
+            *current.details,
+            f"Candidate — {target.summary}",
+            *target.details,
+        ),
+    )
+
+
+def _check(s: Subject, packages: _Packages, explicit: bool) -> tuple[Finding, ...]:
+    result: list[Finding] = []
+    if not s.project:
+        return ()
+    withdrawal = s.ecosystem == "Go" and "yanked" not in s.disabled
+    requirements = (s.candidate or explicit or "upstream_requirements" in s.monitors) and not (
+        {_DOMAIN, "upstream_requirements"} & s.disabled
+    )
+    if s.ecosystem == "Go" and s.go_module and s.go_module != s.project:
+        return tuple(
+            Finding(domain, "unknown", "SPEC and upstream Go module disagree")
+            for domain, enabled in (("yanked", withdrawal), (_DOMAIN, requirements))
+            if enabled
+        )
+    if withdrawal:
+        try:
+            result.append(_withdrawal(s.project, s.version, packages.fetch))
+        except FetchError:
+            result.append(Finding("yanked", "error", "Go proxy unavailable"))
+        except _INVALID:
+            result.append(Finding("yanked", "unknown", "Go withdrawal evidence unavailable"))
+    if requirements:
+        result.append(_compare(s, s.project, packages))
+    return tuple(result)
