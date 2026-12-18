@@ -140,7 +140,7 @@ systemctl --user daemon-reload
   a tick cannot renew the 3,600-second project metadata lease. It never drains
   dependency cursors or evaluates SPEC requirements. Stop OBS polling if the
   full collector is paused; backup remains independent.
-* [Additional release checks](monitoring.md) are manual. Rebuild the runtime
+* [Additional release checks](monitoring.md) are manual by default. Rebuild the runtime
   lock after dependency changes and publish the updated catalog with a full
   collection before using them. No new service or schema reset is required.
 * `lookout-ng-backup.timer` schedules a daily, offline-network online SQLite
@@ -211,7 +211,7 @@ podman run --rm --pull=never --http-proxy=false \
 
 Review `only_in_legacy`, `only_in_ng`, `target_coord_mismatches`, `not_comparable` / `exclusions`, and `different` / `differences` in order, classifying differences into NextGen defect, legacy defect, sampling drift, intentional design, or insufficient evidence.
 
-Reconciliation checks status against a single unfiltered `/api/v1/worklist`, then checks detail revisions and publication. A mismatch discards the attempt; repeated drift aborts. A matching stream, inventory HEAD and packaged version allow a release comparison (`source_basis.same_inventory`); they do not prove identical package evaluations. Keep `spec_commit` differences. Git tracks compare repository, branch and packaged commit first, then `git_commit` and finally `git_relation` for equal tips. Zero comparable rows are **no evidence**, not agreement. Never advance the timer while reviewing a moving snapshot.
+Reconciliation checks status against a single unfiltered `/api/v1/worklist?monitoring=true`, then checks detail revisions and publication. A mismatch discards the attempt; repeated drift aborts. A matching stream, inventory HEAD and packaged version allow a release comparison (`source_basis.same_inventory`); they do not prove identical package evaluations. Keep `spec_commit` differences. Git tracks compare repository, branch and packaged commit first, then `git_commit` and finally `git_relation` for equal tips. Zero comparable rows are **no evidence**, not agreement. Never advance the timer while reviewing a moving snapshot.
 
 Only after both passes, reconciliation, restore drill and explicit approval, install the Web auto-start drop-in and enable the **timers only**. [Quadlet generates transient services](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html); do not enable a generated service with systemctl.
 
@@ -229,3 +229,41 @@ To pause or stop collection safely, disable the timers before stopping any activ
 systemctl --user disable --now lookout-ng-{collect,obs,backup}.timer
 systemctl --user stop lookout-ng-{obs,collect,backup}.service
 ```
+
+## Optional monitor instances
+
+Before cutover, also inspect `monitoring.domains` and `monitoring.review` in
+the shadow JSON. These compare visibility, not matching diagnoses. Inspect
+KEV first, then unmatched query identities and one-sided findings. Verify
+negative controls against their source. Never count missing, stale, disabled,
+partial or incomparable evidence as agreement. Keep old and new timestamps.
+
+The [template units](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html#template-files)
+in `deploy/optional/` are deliberately outside the default installation.
+Each instance runs **one** check against a published inventory. No secret
+mount, no background scheduler in the application. For an isolated trial
+prepare a separate `$ROOT/exp-monitors/` with its own restored `data/` and
+`config/web.toml` resolving the same catalog. Use the same pinned image as
+the trial's full collector. Render for inspection only:
+
+```sh
+test -f "$ROOT/exp-monitors/data/lookout.sqlite3"
+test -f "$ROOT/exp-monitors/config/web.toml"
+sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|@MONITOR_ROOT@|$ROOT/exp-monitors|g" \
+  "$BUILD/deploy/optional/lookout-ng-monitor@.container" > "$BUILD/lookout-ng-monitor@.container"
+```
+
+After review, install the rendered container template and the optional timer
+template in the user Quadlet and systemd directories, respectively. Verify the
+generated unit with Quadlet dry-run. Exercise the **service** manually first,
+e.g. `lookout-ng-monitor@registry.service`. Valid instances: registry, security,
+github, eol, license, ecosystems. Check request counts, warm replay, expired
+inputs and writer contention. Exit 75 skips an occupied writer; 1 requires
+review, even when HTTP cache warm-up made progress. A completed scan must
+fit the cache lifetime and provider quota: if progress stalls, narrow the
+selection or adjust the measured budget, not the correctness checks.
+
+Only after explicit sign-off schedule the corresponding instance, e.g.
+`lookout-ng-monitor@registry.timer`. Stagger checks, verify OBS freshness and
+actual progress. Stop these timers with the full collector: no release
+check can renew the SPEC inventory. Never point a trial at the live data path.

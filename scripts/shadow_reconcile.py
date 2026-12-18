@@ -15,13 +15,21 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from random import Random
 from typing import Any
 from urllib.parse import quote, urlencode
 
 import httpx2
 
 from lookout.config import CatalogManager, ConfigError, StreamConfig
-from lookout.domains.upstream_version.models import is_commit_hash
+from lookout.domains.monitoring.models import REVIEW_STATES
+from lookout.domains.upstream_version.models import (
+    is_commit_hash,
+    parse_semver,
+    release_from_registry_url,
+    release_matches_rpm_version,
+    track_registry_identity,
+)
 
 type Row = dict[str, Any]
 type Fetch = Callable[[str], Row]
@@ -51,6 +59,7 @@ class Snapshot:
     meta: Row
     targets: Coordinates
     packages: dict[str, Row]
+    monitoring: dict[str, Row] = field(default_factory=dict[str, Row])
 
     def __post_init__(self) -> None:
         if not self.packages or not self.targets:
@@ -124,7 +133,7 @@ def load_ng_snapshot(base: str, stream: StreamConfig, fetch: Fetch) -> Snapshot:
         raise ValueError("NextGen inventory does not match the selected stream configuration")
 
     # Read all matches at one clock tick; 36 HTTP pages can cross expiry without a write.
-    listing = fetch(f"{base}/api/v1/worklist?{query}")
+    listing = fetch(f"{base}/api/v1/worklist?{query}&monitoring=true")
     keys = ("stream_id", "revision", "total", "git_head_commit", "catalog_digest")
     if any(status[k] != listing[k] for k in keys):
         raise SnapshotDriftError("status and inventory differ")
@@ -136,7 +145,10 @@ def load_ng_snapshot(base: str, stream: StreamConfig, fetch: Fetch) -> Snapshot:
     rows = _index(listing["items"], "name")
     if any(r["stream_id"] != stream.stream_id for r in rows.values()):
         raise ValueError("package belongs to another stream")
-    return Snapshot({**status, "now": listing["sampled_at"]}, targets, rows)
+    monitoring = listing.get("monitoring", {})
+    if monitoring.keys() - rows.keys():
+        raise ValueError("monitoring data outside the selected inventory")
+    return Snapshot({**status, "now": listing["sampled_at"]}, targets, rows, monitoring)
 
 
 @dataclass(slots=True)
@@ -386,6 +398,245 @@ def _current_detail(
     return detail
 
 
+# Unlike an observation, an absent GitHub link says nothing about scan completeness.
+_NEGATIVE = {
+    "security": "no_match",
+    "yanked": "available",
+    "eol": "not_eol",
+    "license": "same",
+    "github": None,
+}
+
+
+def _legacy_signal(monitors: Row, domain: str) -> tuple[str, list[str]]:
+    data = _observed(monitors, domain)
+    if "labels" not in data:
+        return "unavailable", []
+    labels = sorted(str(x["label"]) for x in data["labels"] if x["stale"] is False)
+    if labels:
+        return "signal", labels
+    return ("stale" if data["labels"] else "clear"), []
+
+
+def _ng_signal(domain: str, fact: Row) -> str:
+    if not fact:
+        return "missing"
+    if fact["disabled"] or fact["historical"] or fact["is_stale"] or fact["check_state"] != "ok":
+        return "unavailable"
+    if fact["state"] == REVIEW_STATES[domain]:
+        return "signal"
+    if _NEGATIVE[domain] and fact["state"] == _NEGATIVE[domain]:
+        return "clear"
+    return "inconclusive"
+
+
+def _security_key(finding: Row) -> tuple[str, str, str] | None:
+    q = {f["key"]: f["value"] for f in finding.get("facts", []) if f.get("code") == "query"}
+    if commit := q.get("Query commit"):
+        return ("commit", "", commit)
+    version = q.get("Query version")
+    if not version:
+        return None
+    if q.get("Query vendor") and q.get("Query product"):
+        vendor = q["Query vendor"]
+        if q.get("Query part", "a") != "a":
+            vendor = f"{q['Query part']}:{vendor}"
+        return ("NVD", f"{vendor}:{q['Query product']}", version)
+    if q.get("Query ecosystem") and q.get("Query name"):
+        return (q["Query ecosystem"], q["Query name"], version)
+    return None
+
+
+def _legacy_query(monitors: Row) -> tuple[str, str, str] | None:
+    findings = _observed(monitors, "security").get("findings", [])
+    keys = {_security_key(f) for f in findings if not f.get("stale")}
+    return keys.pop() if len(keys) == 1 else None
+
+
+def _go_retraction(monitors: Row, version: Row) -> Row | None:
+    # The .mod tag published the retract directive; it is NOT the withdrawn version.
+    current = version.get("current")
+    upstream: Row = version.get("upstream") or {}
+    track: Row = upstream.get("source") or {}
+    if track.get("source") != "go_proxy" or not parse_semver(current):
+        return None
+    key = track_registry_identity("go_proxy", track)
+    data = _observed(monitors, "yanked")
+    active: list[Row] = [f for f in data.get("findings", []) if f.get("stale") is False]
+    if not key or len(active) != 1 or _legacy_signal(monitors, "yanked")[1] != ["Yanked"]:
+        return None
+    finding = active[0]
+    if finding.get("scope") != "current" or finding.get("title") != f"{key[1]} {current}":
+        return None
+    url = finding.get("evidence_url")
+    if not isinstance(url, str) or not _verified_retraction(finding, url, key):
+        return None
+    return dict(ecosystem="Go", name=key[1], version=current, url=url, basis="retraction")
+
+
+def _verified_retraction(finding: Row, url: str, key: tuple[str, str]) -> bool:
+    base, _, tag = url.rpartition("/@v/v")
+    if not base.startswith("https://proxy.golang.org/") or not tag.endswith(".mod"):
+        return False
+    publisher = track_registry_identity("go_proxy", {"url": base + "/@latest"})
+    if publisher != key or not parse_semver(tag.removesuffix(".mod")):
+        return False
+    facts: list[Row] = [f for f in finding.get("facts", []) if f.get("code") == "release_yanked"]
+    return (
+        len(facts) == 1
+        and facts[0].get("source") == "Go module proxy"
+        and facts[0].get("status") == "observed"
+        and facts[0].get("value") is True
+        and facts[0].get("url") == url
+    )
+
+
+def _legacy_release(domain: str, monitors: Row) -> Row | None:
+    version = _observed(monitors, "version")
+    if domain != "yanked":
+        return version.get("source_release")
+    current = _observed(monitors, "source").get("version")
+    if version:
+        if version.get("current", current) != current:
+            return None
+        if version.get("source_release") is None:
+            return _go_retraction(monitors, version)
+        return version["source_release"]
+
+    return _untracked_release(monitors.get("version") or {}, current)
+
+
+def _untracked_release(monitor: Row, current: str | None) -> Row | None:
+    # Source0 identifies a current artifact even when no upgrade track was configured.
+    check: Row = monitor.get("check", {})
+    data: Row = monitor.get("data", {})
+    if (
+        check.get("status") != "not_configured"
+        or check.get("stale") is not False
+        or data.get("stale")
+        or not isinstance(current, str)
+        or current != data.get("current")
+    ):
+        return None
+    release: Row = data.get("source_release") or {}
+    url = release.get("url")
+    archive = release_from_registry_url(url) if isinstance(url, str) else None
+    if not archive or not release_matches_rpm_version(archive, current):
+        return None
+    key = release.get("ecosystem"), release.get("name"), release.get("version")
+    return release if key == (archive.ecosystem, archive.name, archive.version) else None
+
+
+def _signal_basis(domain: str, monitors: Row, fact: Row) -> str:
+    if domain == "github":
+        return ""
+    old = _observed(monitors, "source").get("version")
+    if not old or old != fact.get("packaged_version"):
+        return "different_or_missing_spec"
+    if domain in ("license", "yanked"):
+        release = _legacy_release(domain, monitors)
+        identity = fact.get("ecosystem"), fact.get("project"), fact.get("version")
+        if not release or not all(identity) or identity != (
+            release.get("ecosystem"), release.get("name"), release.get("version")
+        ):
+            return "different_or_missing_release"
+        if domain == "license":
+            target = _observed(monitors, "version").get("latest")
+            if not target or target != fact.get("candidate"):
+                return "different_or_missing_candidate"
+    if domain == "security":
+        # A negative legacy probe carries no query key. Never infer it from the package name.
+        key = _legacy_query(monitors)
+        if key is None or key != tuple(fact.get("query") or ()):
+            return "different_or_missing_query"
+    return ""
+
+
+def _signal_detail(
+    domain: str, monitors: Row, labels: list[str], fact: Row, outcome: str
+) -> Row:
+    data = _observed(monitors, domain)
+    findings: list[Row] = [f for f in data.get("findings", []) if not f.get("stale")]
+    detail: Row = {
+        "outcome": outcome,
+        "legacy_version": _observed(monitors, "source").get("version"),
+        "legacy_release": _legacy_release(domain, monitors),
+        "legacy_labels": labels,
+        "legacy_titles": [f["title"] for f in findings],
+        "legacy_query": _legacy_query(monitors) if domain == "security" else None,
+        "legacy_kev_ids": [f["title"] for f in findings if "KEV" in f.get("tags", [])],
+        "ng": fact or None,
+    }
+    if domain == "security" and outcome == "both_signal":
+        # Aliases can differ. An unmatched ID requires review, not an automatic verdict.
+        detail["legacy_ids_not_seen"] = sorted(
+            set(detail["legacy_titles"]).difference(fact.get("advisory_ids", ()))
+        )
+        kev = fact.get("kev_ids")
+        detail["legacy_kev_not_confirmed"] = (
+            None if kev is None else sorted(set(detail["legacy_kev_ids"]).difference(kev))
+        )
+    return detail
+
+
+def monitor_report(old: Snapshot, ng: Snapshot) -> Row:
+    """Compare visibility, not diagnosis: two signals need not describe the same advisory."""
+    names = sorted(old.packages.keys() | ng.packages.keys())
+    review: dict[str, Row] = {}
+    domains: Row = {}
+    for domain in _NEGATIVE:
+        totals: Counter[str] = Counter(
+            both_signal=0, both_clear=0, legacy_only_signal=0, ng_only_signal=0
+        )
+        excluded: Counter[str] = Counter()
+        controls: list[str] = []
+        for name in names:
+            monitors = old.packages.get(name, {}).get("monitors", {})
+            fact = ng.monitoring.get(name, {}).get(domain, {})
+            before, labels = _legacy_signal(monitors, domain)
+            after = _ng_signal(domain, fact)
+            totals["legacy_signals"] += before == "signal"
+            totals["ng_signals"] += after == "signal"
+            if before not in ("signal", "clear"):
+                outcome = "legacy_" + before
+            elif after not in ("signal", "clear"):
+                outcome = "ng_" + after
+            else:
+                outcome = _signal_basis(domain, monitors, fact)
+            if outcome:
+                excluded[outcome] += 1
+            else:
+                outcome = f"both_{before}" if before == after else (
+                    "legacy_only_signal" if labels else "ng_only_signal"
+                )
+                totals[outcome] += 1
+            if before == "clear":
+                controls.append(name)
+            if labels or after == "signal":
+                review.setdefault(name, {})[domain] = _signal_detail(
+                    domain, monitors, labels, fact, outcome
+                )
+        domains[domain] = {
+            **totals,
+            "not_comparable": excluded.total(),
+            "exclusions": dict(excluded),
+            # Use the same control group when replaying a frozen legacy export.
+            "legacy_negative_sample": Random(0).sample(controls, min(5, len(controls))),
+        }
+
+    def priority(name: str) -> tuple[bool, str]:
+        sec = review[name].get("security", {})
+        latest: Row = sec.get("ng") or {}
+        kev = "KEV" in sec.get("legacy_labels", []) or bool(latest.get("kev_ids"))
+        return (not kev, name)
+
+    return {
+        "domains": domains,
+        "review_count": len(review),
+        "review": [{"package": n, "signals": review[n]} for n in sorted(review, key=priority)],
+    }
+
+
 def reconcile_snapshots(old: Snapshot, ng: Snapshot, fetch_detail: Callable[[str], Row]) -> Row:
     shared = old.packages.keys() & ng.packages.keys()
     targets = {t: c for t, c in old.targets.items() if ng.targets.get(t) == c}
@@ -430,6 +681,7 @@ def reconcile_snapshots(old: Snapshot, ng: Snapshot, fetch_detail: Callable[[str
         "target_coord_mismatches": sorted(
             (old.targets.keys() | ng.targets.keys()) - targets.keys()
         ),
+        "monitoring": monitor_report(old, ng),
         "coverage": _index(ng.meta["domains"], "domain"),
         "dimensions": {key: c.summary() for key, c in dims.items()},
     }
@@ -499,6 +751,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"{key}: matched={s['matched']} different={s['different']} "
                 f"not_comparable={s['not_comparable']}"
+            )
+        for domain, stats in report["monitoring"]["domains"].items():
+            print(
+                f"{domain}: legacy_signals={stats['legacy_signals']} "
+                f"ng_signals={stats['ng_signals']} not_comparable={stats['not_comparable']}"
             )
     return 0
 

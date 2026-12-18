@@ -164,6 +164,7 @@ def test_reconcile_requires_same_published_complete_inventory(
         sort="name",
         sampled_at=2,
         items=[item, dict(item, name="b")],
+        monitoring={"a": {"github": _signal("active")}},
     )
     coords = {k: (v.repository, v.architecture) for k, v in stream.targets.items()}
     old = rec.Snapshot({"total": 1}, coords, {"a": {"monitors": {}}})
@@ -177,11 +178,14 @@ def test_reconcile_requires_same_published_complete_inventory(
     report = rec.compare_live(old, "http://localhost", stream, fetch)
     assert report["ng_sampled_at"] == 2 and report["only_in_ng"] == ["b"]
     assert len(calls) == 4 and calls[0] == calls[2] and "/worklist?" in calls[1]
+    assert "monitoring=true" in calls[1]
+    assert report["monitoring"]["review"][0]["package"] == "a"
     for invalid in (dict(status, inventory_published=False), dict(status, stream_fingerprint="x")):
         answers = iter([invalid])
         with pytest.raises(ValueError):
             rec.load_ng_snapshot("http://localhost", stream, fetch)
     for invalid in (
+        dict(listing, monitoring={"other": {}}),
         dict(listing, items=[item, item]),
         dict(listing, items=[item]),
         dict(listing, targets=[]),
@@ -421,3 +425,210 @@ def test_git_relation_requires_the_same_branch_and_tip(evidence: Evidence) -> No
     detail["revision"] = 99
     with pytest.raises(rec.SnapshotDriftError):
         _dimensions(evidence)
+
+
+def _legacy_check(*labels: str) -> rec.Row:
+    return {
+        "check": {"status": "ok", "stale": False},
+        "data": {"labels": [{"label": label, "stale": False} for label in labels]},
+    }
+
+
+def _signal(state: str, **overrides: Any) -> rec.Row:
+    return {
+        "state": state,
+        "packaged_version": "1",
+        "ecosystem": "PyPI",
+        "project": "demo",
+        "version": "1",
+        "check_state": "ok",
+        "disabled": False,
+        "is_stale": False,
+        "historical": False,
+        "summary": "evidence",
+        **overrides,
+    }
+
+
+def test_monitor_comparison_is_bidirectional_and_ranks_kev_first(evidence: Evidence) -> None:
+    old, ng, _ = evidence
+    old.packages["demo"]["monitors"].update(
+        security=_legacy_check("Advisory", "KEV"),
+        yanked=_legacy_check("Yanked"),
+        github=_legacy_check("PR"),
+        eol=_legacy_check(),
+        license=_legacy_check(),
+    )
+    old.packages["demo"]["monitors"]["security"]["data"]["findings"] = [
+        {
+            "title": "CVE-2026-1234",
+            "tags": ["KEV"],
+            "facts": [{"key": "Query commit", "code": "query", "value": "c" * 40}],
+        }
+    ]
+    ng.monitoring["demo"] = {
+        "security": _signal(
+            "advisory", query=["commit", "", "c" * 40], advisory_ids=["CVE-2026-1234"]
+        ),
+        "yanked": _signal("available"),
+        "eol": _signal("eol"),
+        "license": _signal("same", candidate="2"),
+    }
+    ng.packages["abc"] = {"name": "abc"}
+    ng.monitoring["abc"] = {"github": _signal("active")}
+    report = rec.monitor_report(old, ng)
+    demo, abc = report["review"]
+    assert demo["package"] == "demo" and abc["package"] == "abc"
+    assert abc["signals"]["github"]["outcome"] == "legacy_unavailable"
+    assert demo["signals"]["github"]["outcome"] == "ng_missing"
+    assert demo["signals"]["security"]["ng"]["advisory_ids"] == ["CVE-2026-1234"]
+    domains = report["domains"]
+    assert domains["security"]["both_signal"] == 1
+    assert domains["yanked"]["legacy_only_signal"] == 1
+    assert domains["eol"]["ng_only_signal"] == 1
+    assert domains["license"]["both_clear"] == 1
+    assert domains["license"]["legacy_negative_sample"] == ["demo"]
+    assert demo["signals"]["security"]["legacy_kev_ids"] == ["CVE-2026-1234"]
+    assert demo["signals"]["security"]["legacy_ids_not_seen"] == []
+    assert demo["signals"]["security"]["legacy_kev_not_confirmed"] is None
+    ng.monitoring["demo"]["security"].update(advisory_ids=["OTHER"], kev_ids=[])
+    diff = rec.monitor_report(old, ng)["review"][0]["signals"]["security"]
+    assert diff["legacy_ids_not_seen"] == diff["legacy_kev_not_confirmed"] == ["CVE-2026-1234"]
+    ng.monitoring["demo"]["security"]["query"][2] = "d" * 40
+    ng.monitoring["demo"]["license"]["candidate"] = "3"
+    ng.monitoring["demo"]["yanked"]["project"] = "other"
+    check = rec.monitor_report(old, ng)["domains"]
+    assert check["security"]["exclusions"]["different_or_missing_query"] == 1
+    assert check["license"]["exclusions"]["different_or_missing_candidate"] == 1
+    assert check["yanked"]["exclusions"]["different_or_missing_release"] == 1
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [
+        _signal("partial"),
+        _signal("unknown"),
+        _signal("no_match", historical=True),
+        _signal("no_match", disabled=True),
+        _signal("no_match", is_stale=True),
+        _signal("advisory", check_state="error"),
+        _signal("no_match", packaged_version="2"),
+        _signal("no_match"),
+    ],
+)
+def test_unsafe_signal_is_not_a_negative(evidence: Evidence, fact: rec.Row) -> None:
+    old, ng, _ = evidence
+    old.packages["demo"]["monitors"]["security"] = _legacy_check("Advisory")
+    ng.monitoring["demo"] = {"security": fact}
+    report = rec.monitor_report(old, ng)
+    assert report["domains"]["security"]["not_comparable"] == 1
+    assert report["domains"]["security"]["legacy_only_signal"] == 0
+    assert report["review"][0]["package"] == "demo"
+
+
+def test_stale_label_is_not_a_negative_control(evidence: Evidence) -> None:
+    old, ng, _ = evidence
+    monitor = _legacy_check("Yanked")
+    monitor["data"]["labels"][0]["stale"] = True
+    old.packages["demo"]["monitors"]["yanked"] = monitor
+    ng.monitoring["demo"] = {"yanked": _signal("available")}
+    report = rec.monitor_report(old, ng)
+    assert report["review"] == []
+    assert report["domains"]["yanked"]["exclusions"] == {"legacy_stale": 1}
+    assert report["domains"]["yanked"]["legacy_negative_sample"] == []
+
+
+def _assert_unverified_withdrawal(old: rec.Snapshot, ng: rec.Snapshot) -> None:
+    report = rec.monitor_report(old, ng)["domains"]["yanked"]
+    assert report["exclusions"] == {"different_or_missing_release": 1}
+
+
+def test_untracked_withdrawal_uses_verified_source_not_upgrade(evidence: Evidence) -> None:
+    old, ng, _ = evidence
+    monitors = old.packages["demo"]["monitors"]
+    monitors.update(yanked=_legacy_check("Yanked"), license=_legacy_check("License"))
+    monitors["source"]["data"]["version"] = "1.0.0"
+    release: rec.Row = dict(
+        ecosystem="crates.io",
+        name="lib",
+        version="1.0.0+vendor",
+        url="https://static.crates.io/crates/lib/1.0.0+vendor/download",
+    )
+    version = monitors["version"]
+    version["check"]["status"] = "not_configured"
+    version["data"].update(source_release=release, current="1.0.0")
+    fact = _signal(
+        "yanked",
+        ecosystem="crates.io",
+        project="lib",
+        version="1.0.0+vendor",
+        packaged_version="1.0.0",
+    )
+    ng.monitoring["demo"] = {"yanked": fact, "license": dict(fact, state="same", candidate="2")}
+    signals = rec.monitor_report(old, ng)["review"][0]["signals"]
+    assert signals["yanked"]["outcome"] == "both_signal"
+    assert signals["yanked"]["legacy_release"] == release
+    assert signals["license"]["outcome"] == "different_or_missing_release"
+
+    for row, key, value in (
+        (version["check"], "stale", True),
+        (version["check"], "status", "error"),
+        (version["data"], "stale", True),
+        (version["data"], "current", "2.0.0"),
+        (release, "url", None),
+        (release, "url", "https://static.crates.io/crates/other/1.0.0+vendor/download"),
+        (fact, "version", "1.0.0"),
+    ):
+        original = row.get(key)
+        row[key] = value
+        _assert_unverified_withdrawal(old, ng)
+        row[key] = original
+
+
+def test_go_withdrawal_binds_current_not_publisher_of_retraction(evidence: Evidence) -> None:
+    old, ng, _ = evidence
+    monitors = old.packages["demo"]["monitors"]
+    monitors["source"]["data"]["version"] = "1.0.0"
+    module = "github.com/Org/lib"
+    path = "github.com/!org/lib"
+    url = f"https://proxy.golang.org/{path}/@v/v1.0.1.mod"
+    track: rec.Row = dict(source="go_proxy", url=f"https://proxy.golang.com.cn/{path}/@latest")
+    monitors["version"]["data"].update(
+        current="1.0.0", source_release=None, upstream={"source": track}
+    )
+    assertion: rec.Row = dict(
+        code="release_yanked", source="Go module proxy", status="observed", value=True, url=url
+    )
+    finding: rec.Row = dict(
+        title=f"{module} 1.0.0", scope="current", stale=False, facts=[assertion], evidence_url=url
+    )
+    monitors["yanked"] = _legacy_check("Yanked")
+    monitors["yanked"]["data"]["findings"] = [finding]
+    fact = _signal(
+        "available", ecosystem="Go", project=module, version="1.0.0", packaged_version="1.0.0"
+    )
+    ng.monitoring["demo"] = {"yanked": fact}
+    report = rec.monitor_report(old, ng)["review"][0]["signals"]["yanked"]
+    assert report["outcome"] == "legacy_only_signal"
+    assert report["legacy_release"]["version"] == "1.0.0"
+    assert report["legacy_release"]["url"] == url
+
+    for row, key, value in (
+        (track, "url", "https://proxy.golang.org/github.com/org/lib/@latest"),
+        (finding, "scope", "upgrade"),
+        (finding, "title", f"{module} 1.0.1"),
+        (finding, "stale", True),
+        (assertion, "status", "error"),
+        (assertion, "value", False),
+        (assertion, "url", "https://example.org"),
+        (fact, "project", module.lower()),
+        (fact, "version", "1.0.1"),
+    ):
+        original = row[key]
+        row[key] = value
+        _assert_unverified_withdrawal(old, ng)
+        row[key] = original
+    finding["evidence_url"] = assertion["url"] = url.replace("/lib/", "/other/")
+    _assert_unverified_withdrawal(old, ng)
+    monitors["yanked"] = _legacy_check()
+    _assert_unverified_withdrawal(old, ng)
