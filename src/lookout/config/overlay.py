@@ -24,16 +24,17 @@ def _shallow_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[st
     return {**base, **patch}
 
 
-def _merge_table_map(
+def _patched_entries(
     base_table: Mapping[str, Any],
     patch_table: Mapping[str, Any],
     entry_merger: Callable[[Mapping[str, Any], Mapping[str, Any]], dict[str, Any]],
 ) -> dict[str, Any]:
+    """Only touched entries need reparsing. Their nested tables still inherit siblings."""
     # Non-table patch values pass through untouched so the downstream parser
     # rejects them with uniform field context instead of duplicating validation here.
-    merged = dict(base_table)
+    merged: dict[str, Any] = {}
     for key, patch_val in patch_table.items():
-        base_val = merged.get(key)
+        base_val = base_table.get(key)
         if is_table(base_val) and is_table(patch_val):
             merged[key] = entry_merger(base_val, patch_val)
         else:
@@ -49,7 +50,9 @@ def _merge_stream_entry(
     base_targets = base_entry.get("targets")
     patch_targets = patch_entry.get("targets")
     if is_table(base_targets) and is_table(patch_targets):
-        combined["targets"] = _merge_table_map(base_targets, patch_targets, _shallow_merge)
+        combined["targets"] = {
+            **base_targets, **_patched_entries(base_targets, patch_targets, _shallow_merge)
+        }
     return combined
 
 
@@ -61,24 +64,26 @@ def _merge_package_entry(
     base_branches = base_entry.get("branches")
     patch_branches = patch_entry.get("branches")
     if is_table(base_branches) and is_table(patch_branches):
-        combined["branches"] = _merge_table_map(base_branches, patch_branches, merge_policy_fields)
+        combined["branches"] = {
+            **base_branches, **_patched_entries(base_branches, patch_branches, merge_policy_fields)
+        }
     return combined
 
 
-def merge_stream_tables(
+def patched_stream_entries(
     base_streams: Mapping[str, Any],
     patch_streams: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Merge raw [streams.<id>] overrides while merging target fields per target_id."""
-    return _merge_table_map(base_streams, patch_streams, _merge_stream_entry)
+    return _patched_entries(base_streams, patch_streams, _merge_stream_entry)
 
 
-def merge_package_tables(
+def patched_package_entries(
     base_packages: Mapping[str, Any],
     patch_packages: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Merge raw [packages.<pkg>] overrides while replacing touched monitors atomically."""
-    return _merge_table_map(base_packages, patch_packages, _merge_package_entry)
+    return _patched_entries(base_packages, patch_packages, _merge_package_entry)
 
 
 def merge_dependency_tables(
@@ -92,7 +97,9 @@ def merge_dependency_tables(
         combined["packages"] = {**base_pkgs, **patch_pkgs}
     base_envs, patch_envs = base_deps.get("environments"), patch_deps.get("environments")
     if is_table(base_envs) and is_table(patch_envs):
-        combined["environments"] = _merge_table_map(base_envs, patch_envs, _shallow_merge)
+        combined["environments"] = {
+            **base_envs, **_patched_entries(base_envs, patch_envs, _shallow_merge)
+        }
     return combined
 
 

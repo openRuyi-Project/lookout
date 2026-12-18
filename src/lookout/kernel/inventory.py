@@ -258,120 +258,85 @@ def prune_removed_packages(
         conn.execute(f"DELETE FROM packages WHERE pkg_id IN ({','.join('?' * len(group))})", group)
 
 
-def _retain_untouched_capabilities(
-    old_caps: set[_FullCapRow],
-    evaluated_targets: frozenset[str],
-    active_targets: frozenset[str] | None,
+def _capability_topology(
+    stream_id: str, rows: Iterable[_FullCapRow],
+) -> tuple[set[CapabilityEdge], set[CapabilityEdge]]:
+    # The graph counts consumers, not constraints or build/run declarations.
+    provides: set[CapabilityEdge] = set()
+    requires: set[CapabilityEdge] = set()
+    for name, relation, target, _ in rows:
+        edges = provides if relation == "provides" else requires
+        edges.add((stream_id, name, target))
+    return provides, requires
+
+
+def _resolved_capabilities(
+    pkg: PackageSourceWrite, previous: Iterable[_FullCapRow], *, spec_commit_changed: bool,
 ) -> set[_FullCapRow]:
-    return {
-        row
-        for row in old_caps
-        if row[2] not in evaluated_targets and (active_targets is None or row[2] in active_targets)
+    """Failed targets retain only active edges from this same SPEC commit."""
+    current: set[_FullCapRow] = {
+        (c.capability_name, c.relation, c.target_id, c.version_constraint)
+        for c in pkg.capabilities or ()
     }
+    evaluated, active = pkg.evaluated_targets, pkg.active_targets
+    if evaluated is not None and not spec_commit_changed:
+        current.update(
+            row for row in previous
+            if row[2] not in evaluated and (active is None or row[2] in active)
+        )
 
-
-def _read_and_sync_capability_rows(
-    conn: sqlite3.Connection,
-    pkg_id: int,
-    stream_id: str,
-    declared: tuple[CapabilitySpec, ...],
-    *,
-    evaluated_targets: frozenset[str] | None,
-    active_targets: frozenset[str] | None,
-    spec_commit_changed: bool,
-) -> tuple[set[_FullCapRow], set[_FullCapRow]]:
-    rows = conn.execute(
-        "SELECT capability_name, relation, target_id, version_constraint "
-        "FROM package_capabilities WHERE pkg_id = ?",
-        (pkg_id,),
-    ).fetchall()
-    old_caps: set[_FullCapRow] = set()
-    for r in rows:
-        vc = None if r["version_constraint"] is None else str(r["version_constraint"])
-        old_caps.add((str(r["capability_name"]), str(r["relation"]), str(r["target_id"]), vc))
-    new_caps: set[_FullCapRow] = {
-        (c.capability_name, c.relation, c.target_id, c.version_constraint) for c in declared
-    }
-    if evaluated_targets is not None and not spec_commit_changed and old_caps:
-        new_caps |= _retain_untouched_capabilities(old_caps, evaluated_targets, active_targets)
-    if old_caps != new_caps:
-        conn.execute("DELETE FROM package_capabilities WHERE pkg_id = ?", (pkg_id,))
-        if new_caps:
-            conn.executemany(
-                "INSERT INTO package_capabilities ("
-                "stream_id, target_id, capability_name, pkg_id, relation, version_constraint"
-                ") VALUES (?, ?, ?, ?, ?, ?)",
-                [
-                    (stream_id, tid, cap_name, pkg_id, rel, vc)
-                    for cap_name, rel, tid, vc in new_caps
-                ],
-            )
-    return old_caps, new_caps
-
-
-def _partition_capabilities(
-    stream_id: str,
-    caps: set[_FullCapRow],
-) -> tuple[set[_FullCapRow], set[CapabilityEdge], set[_FullCapRow], set[CapabilityEdge]]:
-    prov_full: set[_FullCapRow] = set()
-    prov_topo: set[CapabilityEdge] = set()
-    req_full: set[_FullCapRow] = set()
-    req_topo: set[CapabilityEdge] = set()
-    for cap_name, rel, tid, vc in caps:
-        row = (cap_name, rel, tid, vc)
-        edge = (stream_id, cap_name, tid)
-        if rel == "provides":
-            prov_full.add(row)
-            prov_topo.add(edge)
-        else:
-            req_full.add(row)
-            req_topo.add(edge)
-    return prov_full, prov_topo, req_full, req_topo
+    return current
 
 
 def _sync_package_capabilities(
     conn: sqlite3.Connection,
     pkg_id: int,
-    stream_id: str,
-    declared: tuple[CapabilitySpec, ...],
+    pkg: PackageSourceWrite,
     *,
-    evaluated_targets: frozenset[str] | None,
-    active_targets: frozenset[str] | None,
     spec_commit_changed: bool,
     source_version_changed: bool,
     effects: SourceMutationEffects,
 ) -> None:
-    old_caps, new_caps = _read_and_sync_capability_rows(
-        conn,
-        pkg_id,
-        stream_id,
-        declared,
-        evaluated_targets=evaluated_targets,
-        active_targets=active_targets,
-        spec_commit_changed=spec_commit_changed,
-    )
-    if old_caps == new_caps and not source_version_changed:
+    # Row IDs are locators only inside this write transaction, never capability identities.
+    old: dict[_FullCapRow, int] = {
+        (name, relation, target, version): rowid
+        for rowid, name, relation, target, version in conn.execute(
+            "SELECT rowid, capability_name, relation, target_id, version_constraint "
+            "FROM package_capabilities WHERE pkg_id = ?", (pkg_id,)
+        )
+    }
+    current = _resolved_capabilities(pkg, old, spec_commit_changed=spec_commit_changed)
+    if old.keys() == current and not source_version_changed:
         return
-    old_prov_full, old_prov_topo, old_req_full, old_req_topo = _partition_capabilities(
-        stream_id, old_caps
-    )
-    new_prov_full, new_prov_topo, new_req_full, new_req_topo = _partition_capabilities(
-        stream_id, new_caps
-    )
-    if old_prov_topo != new_prov_topo:
+    removed = old.keys() - current
+    added = current - old.keys()
+    if old and len(removed) == len(old):
+        conn.execute("DELETE FROM package_capabilities WHERE pkg_id = ?", (pkg_id,))
+    elif removed:
+        conn.executemany(
+            "DELETE FROM package_capabilities WHERE rowid = ?", ((old[row],) for row in removed)
+        )
+    if added:
+        conn.executemany(
+            "INSERT INTO package_capabilities (pkg_id, stream_id, capability_name, "
+            "relation, target_id, version_constraint) VALUES (?, ?, ?, ?, ?, ?)",
+            ((pkg_id, pkg.stream_id, *row) for row in added),
+        )
+
+    old_prov, old_req = _capability_topology(pkg.stream_id, old)
+    new_prov, new_req = _capability_topology(pkg.stream_id, current)
+    if old_prov != new_prov:
         effects.rev_dep_dirty_pkgs.add(pkg_id)
+    effects.changed_requires_topo.update(old_req ^ new_req)
 
-    # Version or SPEC commit changes may alter downstream version-constraint satisfaction even
-    # when provided capability names did not change, without needing reverse_dep_count rescans.
+    # Even a version-only edit can change satisfaction without changing degree.
     if source_version_changed:
-        effects.changed_provides.update(old_prov_topo | new_prov_topo)
-    elif old_prov_full != new_prov_full:
-        for cap_name, _, tid, _ in old_prov_full ^ new_prov_full:
-            effects.changed_provides.add((stream_id, cap_name, tid))
-
-    if old_req_full != new_req_full:
-        effects.self_requires_dirty_pkgs.add(pkg_id)
-        effects.changed_requires_topo.update(old_req_topo ^ new_req_topo)
+        effects.changed_provides.update(old_prov | new_prov)
+    for name, relation, target, _ in removed | added:
+        if relation == "provides":
+            effects.changed_provides.add((pkg.stream_id, name, target))
+        else:
+            effects.self_requires_dirty_pkgs.add(pkg_id)
 
 
 def _upsert_package_metadata_row(conn: sqlite3.Connection, pkg: PackageSourceWrite) -> int:
@@ -440,15 +405,10 @@ def apply_package_source_write(
         known_packages[(pkg.stream_id, pkg.name)] = (pkg_id, pkg.spec_commit)
 
     if pkg.capabilities is not None or spec_commit_changed:
-        assert pkg.evaluated_targets is None or isinstance(pkg.evaluated_targets, frozenset)
-        assert pkg.active_targets is None or isinstance(pkg.active_targets, frozenset)
         _sync_package_capabilities(
             conn,
             pkg_id,
-            pkg.stream_id,
-            pkg.capabilities or (),
-            evaluated_targets=pkg.evaluated_targets,
-            active_targets=pkg.active_targets,
+            pkg,
             spec_commit_changed=spec_commit_changed,
             source_version_changed=source_version_changed,
             effects=effects,

@@ -271,7 +271,6 @@ def test_filter_query_normalizes_aliases_enforces_128_node_bound_and_freezes_map
     with pytest.raises(QueryError, match=str(MAX_QUERY_NODES)):
         FilterQuery({"security": tuple(f"s-{i}" for i in range(MAX_QUERY_NODES + 1))})
 
-    # Distinct build:<target_id> facets are bounded below SQLite's 64-table join limit.
     exact_targets = FilterQuery.from_select_params(
         [f"build:t{i:02d}=succeeded" for i in range(MAX_TARGET_FACETS)]
     )
@@ -339,6 +338,36 @@ def test_trigram_search_short_prefix_ranges_and_literal_injection_safety(
         reader.close()
 
 
+def test_max_target_filters_preserve_alternative_counts_and_search(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog
+) -> None:
+    db_path = tmp_path / "targets.sqlite3"
+    _seed_diverse_fixture(db_path, shipped_catalog)
+    extra = {f"t{i}": "succeeded" for i in range(MAX_TARGET_FACETS - 2)}
+    writer = open_writer(db_path, now=300)
+    try:
+        commit_package_batch(
+            writer,
+            builds=(
+                PackageBuildWrite("creek", "OpenSSL", extra),
+                PackageBuildWrite("creek", "rust-openssl", {**extra, "t0": "failed"}),
+            ),
+            now=300,
+        )
+        filters = FilterQuery.from_select_params([
+            *(f"build:{tid}=succeeded" for tid in extra),
+            "build:t0=failed", "build:rva20=failed", "build:rva23=failed",
+        ])
+        for search in ("", "ssl"):
+            result = query_packages(writer, stream_id="creek", filters=filters, q=search, now=300)
+            assert [item.name for item in result.items] == ["rust-openssl"]
+            assert result.total == 1
+            assert result.facet_counts["build:rva23"] == {"succeeded": 1, "failed": 1}
+            assert result.facet_counts["build:t0"] == {"succeeded": 0, "failed": 1}
+    finally:
+        writer.close()
+
+
 def test_zero_write_dynamic_staleness_impact_sort_pagination_and_wal_snapshot(
     tmp_path: Path,
     shipped_catalog: ResolvedCatalog,
@@ -364,20 +393,6 @@ def test_zero_write_dynamic_staleness_impact_sort_pagination_and_wal_snapshot(
         assert by_name["%percent-pkg"].has_active_observation is False
         assert by_name["\ud7ff-boundary"].has_active_observation is False
         assert unfiltered_300.facet_counts["check"] == {"error": 2, "ok": 2, "stale": 0}
-
-        # MAX_TARGET_FACETS distinct build:<target_id> joins execute cleanly within SQLite limits.
-        max_join_filters = FilterQuery.from_select_params(
-            [f"build:t{i:02d}=succeeded" for i in range(MAX_TARGET_FACETS)]
-        )
-        assert (
-            query_packages(reader, stream_id="creek", filters=max_join_filters, now=300).total == 0
-        )
-        assert (
-            query_packages(
-                reader, stream_id="creek", q="ssl", filters=max_join_filters, now=300
-            ).total
-            == 0
-        )
 
         # Data-driven IN (...) target counting handles 500 explicit target facets on both
         # unfiltered homepage and search without hitting SQLite's compound-SELECT limit.

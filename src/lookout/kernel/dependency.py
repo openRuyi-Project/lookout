@@ -9,6 +9,7 @@
 import sqlite3
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from itertools import batched, chain
 from typing import Final
 
 from lookout.kernel.db import (
@@ -36,14 +37,13 @@ def collect_package_capabilities(
 ) -> None:
     """Collect provides and optional requires edges for pkg_ids via covering index."""
     relation_filter = " AND relation = 'provides'" if changed_requires is None else ""
-    for start in range(0, len(pkg_ids), SQL_CHUNK_SIZE):
-        chunk = pkg_ids[start : start + SQL_CHUNK_SIZE]
+    for chunk in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
             f"SELECT pkg_id, relation, stream_id, capability_name, target_id "
             f"FROM package_capabilities WHERE pkg_id IN ({placeholders}){relation_filter}",
-            tuple(chunk),
-        ).fetchall()
+            chunk,
+        )
         for row in rows:
             pid = int(row["pkg_id"])
             tid = str(row["target_id"])
@@ -128,10 +128,8 @@ def invalidate_downstream_requires(
     ts: int,
 ) -> int:
     """Pull active future 'requires' observations forward to ts and return rows advanced."""
-    ordered = sorted(pkg_ids)
     advanced = 0
-    for start in range(0, len(ordered), SQL_CHUNK_SIZE):
-        chunk = ordered[start : start + SQL_CHUNK_SIZE]
+    for chunk in batched(sorted(pkg_ids), SQL_CHUNK_SIZE, strict=False):
         placeholders = ",".join("?" for _ in chunk)
         cur = conn.execute(
             f"UPDATE observation_checks SET next_due_at = ? "
@@ -175,24 +173,23 @@ def refresh_upstream_reverse_dep_counts(
     rev_count_computed_pkgs: set[int],
 ) -> None:
     """Recompute reverse_dep_count on upstream providers affected by requirement topology edits."""
-    if not changed_requires_topo:
-        return
+    # Drive the covering index from changed coordinates, not the entire package graph.
     provider_ids: set[int] = set()
-    for stream_id, cap_name, target_id in changed_requires_topo:
+    for edges in batched(changed_requires_topo, SQL_CHUNK_SIZE // 3, strict=False):
         rows = conn.execute(
-            "SELECT pkg_id FROM package_capabilities "
-            "WHERE stream_id = ? AND capability_name = ? AND target_id = ? "
-            "AND relation = 'provides'",
-            (stream_id, cap_name, target_id),
-        ).fetchall()
-        for row in rows:
-            pid = int(row[0])
-            if pid not in rev_count_computed_pkgs:
-                provider_ids.add(pid)
-
-    ordered = sorted(provider_ids)
-    for start in range(0, len(ordered), SQL_CHUNK_SIZE):
-        chunk = ordered[start : start + SQL_CHUNK_SIZE]
+            f"""
+            WITH changed(stream_id, capability_name, target_id) AS (
+                VALUES {",".join("(?,?,?)" for _ in edges)}
+            )
+            SELECT c.pkg_id FROM changed CROSS JOIN package_capabilities AS c
+            USING (stream_id, capability_name, target_id)
+            WHERE c.relation = 'provides'
+            """,
+            tuple(chain.from_iterable(edges)),
+        )
+        provider_ids.update(row[0] for row in rows)
+    provider_ids.difference_update(rev_count_computed_pkgs)
+    for chunk in batched(sorted(provider_ids), SQL_CHUNK_SIZE, strict=False):
         rev_counts = query_reverse_dep_counts(conn, chunk)
         conn.executemany(
             "UPDATE package_projection SET reverse_dep_count = ? WHERE pkg_id = ?",

@@ -440,6 +440,10 @@ def test_partial_target_updates_preserve_failed_siblings_and_clear_zero_dep_targ
             now=200,
         )
 
+        writer.execute(
+            "CREATE TEMP TRIGGER preserve_sibling BEFORE DELETE ON package_capabilities "
+            "WHEN old.target_id = 'x86_64' BEGIN SELECT RAISE(ABORT, 'sibling rewritten'); END"
+        )
         # Same spec_commit c1: rva20 updates to 'new', rva23 succeeds with zero capabilities,
         # x86_64 fails evaluation (omitted from evaluated_targets), and retired rv32 is pruned.
         commit_package_batch(

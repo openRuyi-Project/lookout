@@ -489,8 +489,7 @@ def test_single_package_overlay_never_perturbs_sibling_packages(
 
     for pkg_name, base_policy in base.catalog.packages.items():
         if pkg_name != target_pkg:
-            assert merged.packages[pkg_name] == base_policy
-            assert merged.packages[pkg_name].fingerprint == base_policy.fingerprint
+            assert merged.packages[pkg_name] is base_policy
 
     if flip_compare:
         assert merged.packages[target_pkg].fingerprint != base_target.fingerprint

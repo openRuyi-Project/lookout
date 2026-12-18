@@ -17,7 +17,7 @@ from lookout.kernel.db import SQL_CHUNK_SIZE, StorageError, now_sec, read_meta_s
 from lookout.kernel.projection import PROJECTION_DOMAIN_COLUMNS
 
 type SortOrder = Literal["name", "impact"]
-type _SqlScope = tuple[str, str, str, list[object]]
+type _SqlScope = tuple[str, str, list[object]]
 
 MAX_QUERY_NODES: Final[int] = 128
 MAX_TARGET_FACETS: Final[int] = 32
@@ -53,9 +53,9 @@ _CHECK_VALUES: Final[tuple[str, str, str]] = ("ok", "stale", "error")
 _SORT_ORDERS: Final[frozenset[str]] = frozenset({"name", "impact"})
 
 _ITEM_SELECT_COLUMNS: Final[str] = (
-    "p.pkg_id, p.stream_id, p.name, p.buildsystem, p.source_state, p.build_state, "
-    "p.version_state, p.security_state, p.eol_state, p.license_state, p.yanked_state, "
-    "p.requires_state, p.upstream_requirements_state, p.reverse_dep_count, "
+    "p.pkg_id, p.stream_id, p.name, p.buildsystem, "
+    f"{', '.join(f'p.{col}' for col in PROJECTION_DOMAIN_COLUMNS.values())}, "
+    "p.reverse_dep_count, "
     "p.has_active_observation, p.has_check_error, "
     "p.min_stale_at, p.updated_at, p.summary_json"
 )
@@ -289,32 +289,25 @@ def _compile_text_ctes(
 
     mode = "MATERIALIZED" if materialize else "NOT MATERIALIZED"
     if len(query_text) >= 3:
+        # Stream FTS hits into the projection. Only the facet branches reuse candidates.
         ctes = [
-            "fts_hits(pkg_id) AS MATERIALIZED ("
-            "SELECT rowid FROM package_fts WHERE package_fts MATCH ?)",
             f"base_cand AS {mode} ("
-            f"SELECT {columns_sql} FROM fts_hits AS f "
-            f"CROSS JOIN package_projection AS p ON p.pkg_id = f.pkg_id "
-            f"WHERE p.stream_id = ?)",
+            f"SELECT {columns_sql} FROM package_fts "
+            "CROSS JOIN package_projection AS p ON p.pkg_id = package_fts.rowid "
+            "WHERE package_fts MATCH ? AND p.stream_id = ?)",
         ]
         return ctes, [_escape_fts_phrase(query_text), stream_id], True
 
     folded = query_text.casefold()
     upper = _prefix_upper_bound(folded)
-    if upper is None:
-        ctes = [
-            f"base_cand AS {mode} ("
-            f"SELECT {columns_sql} FROM package_projection AS p "
-            f"WHERE p.stream_id = ? AND p.name_sort >= ?)"
-        ]
-        return ctes, [stream_id, folded], True
-
-    ctes = [
-        f"base_cand AS {mode} ("
-        f"SELECT {columns_sql} FROM package_projection AS p "
-        f"WHERE p.stream_id = ? AND p.name_sort >= ? AND p.name_sort < ?)"
-    ]
-    return ctes, [stream_id, folded, upper], True
+    predicate = "p.stream_id = ? AND p.name_sort >= ?"
+    params: list[object] = [stream_id, folded]
+    if upper is not None:
+        predicate += " AND p.name_sort < ?"
+        params.append(upper)
+    return [
+        f"base_cand AS {mode} (SELECT {columns_sql} FROM package_projection AS p WHERE {predicate})"
+    ], params, True
 
 
 def _compile_check_predicate(values: tuple[str, ...], ts: int) -> tuple[str, list[object]]:
@@ -335,6 +328,28 @@ def _compile_check_predicate(values: tuple[str, ...], ts: int) -> tuple[str, lis
     return "(" + " OR ".join(parts) + ")", params
 
 
+def _multi_target_predicate(
+    targets: Mapping[str, tuple[str, ...]], stream_id: str | None
+) -> tuple[str, list[object]]:
+    # One build per (pkg_id, target_id): counting matched pairs implements OR within
+    # a target and AND across targets, without expanding N joins in each of N facets.
+    pairs = [(tid, state) for tid, states in targets.items() for state in states]
+    marks = ",".join("(?,?)" for _ in pairs)
+    args = [value for pair in pairs for value in pair]
+    match = f"(b.target_id, b.build_state) IN (VALUES {marks})"
+    if stream_id is None:
+        # Probe only the search hits, not all builds in the stream.
+        return (
+            f"(SELECT COUNT(*) FROM package_builds b WHERE b.pkg_id = p.pkg_id AND {match}) = ?",
+            [*args, len(targets)],
+        )
+    return (
+        f"p.pkg_id IN (SELECT b.pkg_id FROM package_builds b WHERE b.stream_id = ? AND {match} "
+        "GROUP BY b.pkg_id HAVING COUNT(*) = ?)",
+        [stream_id, *args, len(targets)],
+    )
+
+
 def _compile_scope_clauses(
     active_selections: Sequence[tuple[str, tuple[str, ...]]],
     *,
@@ -342,31 +357,14 @@ def _compile_scope_clauses(
     stream_id: str,
     ts: int,
 ) -> _SqlScope:
-    """Build parameterized (from_sql, joins_sql, where_sql, ordered_params) for a facet subset."""
+    """Build parameterized (from_sql, where_sql, ordered_params) for a facet subset."""
     from_sql = "base_cand AS p" if has_base_cand else "package_projection AS p"
-    join_parts: list[str] = []
-    join_params: list[object] = []
     where_parts = [] if has_base_cand else ["p.stream_id = ?"]
     where_params: list[object] = [] if has_base_cand else [stream_id]
-
-    for idx, (facet, values) in enumerate(active_selections):
+    targets: dict[str, tuple[str, ...]] = {}
+    for facet, values in active_selections:
         if facet.startswith("build:"):
-            target_id = facet.removeprefix("build:")
-            marks = ",".join("?" for _ in values)
-            alias = f"pb_{idx}"
-            if has_base_cand:
-                join_parts.append(
-                    f" CROSS JOIN package_builds AS {alias} ON {alias}.pkg_id = p.pkg_id "
-                    f"AND {alias}.target_id = ? AND {alias}.build_state IN ({marks})"
-                )
-                join_params.extend((target_id, *values))
-            else:
-                join_parts.append(
-                    f" JOIN package_builds AS {alias} ON {alias}.pkg_id = p.pkg_id "
-                    f"AND {alias}.stream_id = ? AND {alias}.target_id = ? "
-                    f"AND {alias}.build_state IN ({marks})"
-                )
-                join_params.extend((stream_id, target_id, *values))
+            targets[facet.removeprefix("build:")] = values
         elif facet == "check":
             pred_sql, pred_params = _compile_check_predicate(values, ts)
             where_parts.append(pred_sql)
@@ -377,8 +375,25 @@ def _compile_scope_clauses(
             where_parts.append(f"p.{col} IN ({marks})")
             where_params.extend(values)
 
+    if len(targets) == 1:
+        target_id, states = next(iter(targets.items()))
+        marks = ",".join("?" for _ in states)
+        join = "CROSS JOIN" if has_base_cand else "JOIN"
+        from_sql += f" {join} package_builds pb ON pb.pkg_id = p.pkg_id"
+        if not has_base_cand:
+            where_parts.append("pb.stream_id = ?")
+            where_params.append(stream_id)
+        where_parts.append(f"pb.target_id = ? AND pb.build_state IN ({marks})")
+        where_params.extend((target_id, *states))
+    elif targets:
+        pred_sql, pred_params = _multi_target_predicate(
+            targets, None if has_base_cand else stream_id
+        )
+        where_parts.append(pred_sql)
+        where_params.extend(pred_params)
+
     where_sql = (" WHERE " + " AND ".join(where_parts)) if where_parts else ""
-    return from_sql, "".join(join_parts), where_sql, [*join_params, *where_params]
+    return from_sql, where_sql, where_params
 
 
 def _target_build_branches(
@@ -389,15 +404,13 @@ def _target_build_branches(
     wildcard_targets: bool,
     excluded_targets: Sequence[str],
 ) -> Iterable[tuple[str, list[object]]]:
-    source, joins, where, args = scope
+    source, where, args = scope
     if direct_stream_id is not None:
         base_tail = "FROM package_builds AS b WHERE b.stream_id = ?"
         base_args: list[object] = [direct_stream_id]
         has_where = True
     else:
-        base_tail = (
-            f"FROM {source}{joins} CROSS JOIN package_builds AS b ON b.pkg_id = p.pkg_id{where}"
-        )
+        base_tail = f"FROM {source} CROSS JOIN package_builds AS b ON b.pkg_id = p.pkg_id{where}"
         base_args = args
         has_where = bool(where)
 
@@ -439,8 +452,8 @@ def _facet_branches(
     ts: int,
 ) -> Iterable[tuple[str, list[object]]]:
     """Compile GROUP BY / COUNT branches for dimensions sharing one candidate scope."""
-    source, joins, where, args = scope
-    tail = f"FROM {source}{joins}{where}"
+    source, where, args = scope
+    tail = f"FROM {source}{where}"
     for facet, col in PROJECTION_FACET_COLUMNS.items():
         if facet in facets:
             yield f"SELECT ?, p.{col}, COUNT(*) {tail} GROUP BY p.{col}", [facet, *args]
@@ -553,15 +566,15 @@ def _execute_total_and_facets(
         list(selected.items()), has_base_cand=has_base, stream_id=stream_id, ts=ts
     )
     if selected and (shared or requested is None):
-        src, joins, whr, args = scope
-        ctes.append(f"matched AS MATERIALIZED (SELECT {cols} FROM {src}{joins}{whr})")
+        src, whr, args = scope
+        ctes.append(f"matched AS MATERIALIZED (SELECT {cols} FROM {src}{whr})")
         params.extend(args)
-        scope = ("matched AS p", "", "", list[object]())
+        scope = ("matched AS p", "", list[object]())
 
     branches: list[tuple[str, list[object]]] = []
     if partition is None:
-        src, joins, whr, args = scope
-        branches.append((f"SELECT '__total__', '', COUNT(*) FROM {src}{joins}{whr}", args))
+        src, whr, args = scope
+        branches.append((f"SELECT '__total__', '', COUNT(*) FROM {src}{whr}", args))
 
     branches.extend(
         _facet_branches(
@@ -616,13 +629,13 @@ def _execute_page_items(
         columns_sql=f"{_ITEM_SELECT_COLUMNS}, p.name_sort",
         materialize=False,
     )
-    from_sql, joins_sql, where_sql, scope_params = _compile_scope_clauses(
+    from_sql, where_sql, scope_params = _compile_scope_clauses(
         list(filters.selections.items()), has_base_cand=has_base, stream_id=stream_id, ts=ts
     )
     with_prefix = f"WITH {', '.join(ctes)} " if ctes else ""
     sql = (
         f"{with_prefix}SELECT {_ITEM_SELECT_COLUMNS} "
-        f"FROM {from_sql}{joins_sql}{where_sql} {order_sql} LIMIT ? OFFSET ?"
+        f"FROM {from_sql}{where_sql} {order_sql} LIMIT ? OFFSET ?"
     )
     rows = conn.execute(sql, (*params, *scope_params, limit, offset))
     return tuple(_projected_row(row, ts) for row in rows)

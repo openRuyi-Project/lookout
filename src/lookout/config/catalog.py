@@ -33,8 +33,8 @@ from lookout.config.dependencies import (
 from lookout.config.overlay import (
     filter_enabled_streams,
     merge_dependency_tables,
-    merge_package_tables,
-    merge_stream_tables,
+    patched_package_entries,
+    patched_stream_entries,
     validate_overlay_sections,
 )
 from lookout.config.packages import PackagePolicy, PackageRules, parse_packages
@@ -329,9 +329,8 @@ def apply_overlay(
     dependencies = cat.dependencies
 
     if patch_streams:
-        all_streams = parse_streams(
-            merge_stream_tables(base.raw_streams, patch_streams), source_ctx
-        )
+        changed = patched_stream_entries(base.raw_streams, patch_streams)
+        all_streams = {**cat.streams, **parse_streams(changed, source_ctx)}
     streams = all_streams
     if enabled_streams is not None:
         streams = filter_enabled_streams(
@@ -342,9 +341,8 @@ def apply_overlay(
             tracks, track_options, patch_versions, source_ctx
         )
     if patch_packages:
-        packages = parse_packages(
-            merge_package_tables(base.raw_packages, patch_packages), source_ctx
-        )
+        changed = patched_package_entries(base.raw_packages, patch_packages)
+        packages = {**cat.packages, **parse_packages(changed, source_ctx)}
         validate_declared_policies(packages, patch_packages, all_streams, tracks, source_ctx)
     if patch_dependencies:
         dependencies = parse_dependencies(
