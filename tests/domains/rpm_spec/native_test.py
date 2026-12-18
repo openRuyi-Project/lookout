@@ -12,7 +12,7 @@ import pytest
 
 from lookout.config import ResolvedCatalog
 from lookout.domains.rpm_spec.collector import collect_stream_specs
-from lookout.domains.rpm_spec.models import decode_spec_fact
+from lookout.domains.rpm_spec.models import DisabledCheck, decode_spec_fact
 from lookout.kernel import EMPTY_FILTERS, open_writer, query_packages, sync_catalog_streams
 from lookout.kernel.sandbox import SandboxConfig, SandboxPool
 from tests.domains.rpm_spec.conftest import (
@@ -55,6 +55,7 @@ Native Linux end-to-end Git bare clone to SQLite WAL test.
 """
 
 _RISCV_ONLY_SPEC = b"""\
+%bcond tests 0
 Name:           opensbi-rv-demo
 Version:        1.5
 Release:        1.ruyi
@@ -65,6 +66,11 @@ Provides:       opensbi-firmware = 1.5
 
 %description
 RISC-V exclusive package verifying RPMSPEC_NONE vs RPMSPEC_ANYARCH classification.
+
+%if %{with tests}
+%check
+make check
+%endif
 """
 
 
@@ -178,6 +184,8 @@ def test_native_linux_confined_git_to_sqlite_spec_collection(
             sbi_fact = decode_spec_fact(sbi_raw)
             assert sbi_fact.version == "1.5"
             assert sbi_fact.targets["rva23"].status == "ok"
+            assert sbi_fact.targets["rva23"].disabled_by == DisabledCheck(1, "tests")
             assert sbi_fact.targets["x86_64"].status == "not_applicable"
+            assert sbi_fact.targets["x86_64"].disabled_by is None
     finally:
         writer.close()

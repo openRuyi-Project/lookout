@@ -18,6 +18,7 @@ from typing import Final
 
 from lookout.config import ResolvedCatalog, StreamConfig
 from lookout.config._common import ConfigValue, canonical_digest
+from lookout.domains.rpm_spec.collector._checks import check_providers, probe_disabled_checks
 from lookout.domains.rpm_spec.collector._git import (
     REGULAR_GIT_MODES,
     PackageTree,
@@ -33,6 +34,7 @@ from lookout.domains.rpm_spec.collector._git import (
 )
 from lookout.domains.rpm_spec.models import (
     SPEC_DOMAIN_ID,
+    DisabledCheck,
     SpecChangelogEntry,
     SpecFact,
     SpecFactState,
@@ -74,7 +76,7 @@ from lookout.kernel.sandbox import (
     TargetSpecNotApplicable,
 )
 
-SPEC_COLLECTOR_VERSION: Final[int] = 1
+SPEC_COLLECTOR_VERSION: Final[int] = 2
 _MAX_CHANGELOG_PATHSPECS: Final[int] = 256
 _BOOTSTRAP_CHECK_STUB_RE: Final[re.Pattern[bytes]] = re.compile(
     rb"(?m)^(%buildsystem_\w+_check\([^\n)]*\)[ \t]+)%nil[ \t]*$"
@@ -520,7 +522,7 @@ def _build_eval_request_for_candidate(
     return SpecEvalRequest(spec_bytes, run.sandbox_targets, run.stream_macros, tuple(local_inputs))
 
 
-type _Evaluation = tuple[bytes, SpecEvalResult] | str
+type _Evaluation = tuple[bytes, str, _TargetOutcomes] | str
 
 
 def _evaluate_requests(
@@ -538,11 +540,17 @@ def _evaluate_requests(
                     needed_oids.append(loc.oid)
 
     blobs, oversized = batch_read_blobs(run.repo_dir, needed_oids, git_bin=run.git_bin)
+    providers = check_providers(run.stream_macros)
 
     def _run_one(cand: _EvalCandidate) -> _Evaluation:
         try:
             req = _build_eval_request_for_candidate(run, cand, blobs, oversized)
-            return req.spec_bytes, sandbox.evaluate(req)
+            result = sandbox.evaluate(req)
+            if result.worker_error is not None:
+                return result.worker_error
+            disabled = probe_disabled_checks(sandbox, req, result, providers)
+            outcomes = _summarize_target_outcomes(run.stream, result, disabled)
+            return req.spec_bytes, result.spec_sha256, outcomes
         except SandboxInputError as err:
             return str(err)
         except SandboxError as err:
@@ -587,6 +595,7 @@ def _collect_patch_cves(
 def _summarize_target_outcomes(
     stream: StreamConfig,
     eval_res: SpecEvalResult,
+    disabled: Mapping[str, DisabledCheck],
 ) -> _TargetOutcomes:
     succeeded: dict[str, TargetSpecEvaluation] = {}
     summaries: dict[str, TargetSpecSummary] = {}
@@ -615,6 +624,7 @@ def _summarize_target_outcomes(
                 buildsystem=outcome.buildsystem,
                 check_state=outcome.check_state,
                 check_excerpt=outcome.check_excerpt,
+                disabled_by=disabled.get(tid),
                 patches=tuple(SpecFileRef(p.number, p.location) for p in outcome.patches),
                 subpackages=outcome.subpackages,
                 provides_count=counts["provides"],
@@ -836,16 +846,10 @@ def _execute_evaluations(
         if isinstance(evaluation, str):
             fail(cand, evaluation)
             continue
-        spec_bytes, result = evaluation
-        if result.worker_error is not None:
-            fail(cand, result.worker_error)
-            continue
-        outcomes = _summarize_target_outcomes(run.stream, result)
+        spec_bytes, spec_sha256, outcomes = evaluation
         if outcomes.succeeded:
             succeeded.append(
-                _SucceededEval(
-                    cand, result.spec_sha256, extract_spec_changelog_cves(spec_bytes), outcomes
-                )
+                _SucceededEval(cand, spec_sha256, extract_spec_changelog_cves(spec_bytes), outcomes)
             )
         elif (reason := outcomes.first_error) is not None:
             fail(cand, reason, outcomes.resolved_targets)

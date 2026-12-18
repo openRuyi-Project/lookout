@@ -174,6 +174,18 @@ class SpecChangelogEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class DisabledCheck:
+    """One SPEC edit that restored commands on this target; None denotes %check -a."""
+
+    line: int
+    option: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.line < 1 or (self.option is not None and not self.option):
+            raise ValueError("invalid disabled_by evidence")
+
+
+@dataclass(frozen=True, slots=True)
 class TargetSpecSummary:
     """Per-target SPEC evaluation outcome persisted inside SpecFact.targets."""
 
@@ -191,6 +203,13 @@ class TargetSpecSummary:
     requires_build_count: int = 0
     requires_run_count: int = 0
     error: str | None = None
+    disabled_by: DisabledCheck | None = None
+
+    def __post_init__(self) -> None:
+        if self.disabled_by and (
+            self.status != "ok" or self.check_state not in ("absent", "empty", "comments")
+        ):
+            raise ValueError("disabled_by requires a successfully evaluated inactive %check")
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,7 +254,7 @@ def _file_ref_to_dict(ref: SpecFileRef) -> dict[str, object]:
 
 
 def _target_to_dict(item: TargetSpecSummary) -> dict[str, object]:
-    return {
+    result: dict[str, object] = {
         "architecture": item.architecture,
         "status": item.status,
         "version": item.version,
@@ -250,6 +269,9 @@ def _target_to_dict(item: TargetSpecSummary) -> dict[str, object]:
         "requires_run_count": item.requires_run_count,
         "error": item.error,
     }
+    if action := item.disabled_by:
+        result["disabled_by"] = {"line": action.line, "option": action.option}
+    return result
 
 
 def _changelog_to_dict(entry: SpecChangelogEntry) -> dict[str, object]:
@@ -367,6 +389,15 @@ def _decode_file_refs(obj: Mapping[str, Any], key: str) -> tuple[SpecFileRef, ..
     return tuple(out)
 
 
+def _decode_disabled_by(raw: object) -> DisabledCheck | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("disabled_by must be an object")
+    data = cast(dict[str, Any], raw)
+    return DisabledCheck(_req_nonneg_int(data, "line"), _opt_str(data, "option"))
+
+
 def _decode_target_summary(tid: str, raw: object) -> TargetSpecSummary:
     if not tid:
         raise ValueError("SpecFact.targets keys must be non-empty target_ids")
@@ -390,6 +421,7 @@ def _decode_target_summary(tid: str, raw: object) -> TargetSpecSummary:
         buildsystem=_opt_str(d, "buildsystem"),
         check_state=cast(CheckSectionState | None, check_raw),
         check_excerpt=_opt_str(d, "check_excerpt"),
+        disabled_by=_decode_disabled_by(d.get("disabled_by")),
         patches=_decode_file_refs(d, "patches"),
         subpackages=_str_tuple(d, "subpackages"),
         provides_count=_req_nonneg_int(d, "provides_count"),
