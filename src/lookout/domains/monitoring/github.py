@@ -8,11 +8,16 @@
 
 import re
 from collections import defaultdict
-from typing import Annotated, Literal
+from collections.abc import Iterator
+from typing import Annotated, Literal, Protocol
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
 
-from .models import Fetch, FetchError, Finding
+from .models import BudgetReached, FetchError, Finding
+
+
+class _Fetch(Protocol):
+    def __call__(self, url: str, *, ttl: int, revision: str | None = None) -> bytes: ...
 
 
 class _Label(BaseModel):
@@ -23,6 +28,7 @@ class _Issue(BaseModel):
     number: int = Field(gt=0)
     title: str
     state: Literal["open"]
+    updated_at: AwareDatetime | None = None
     repository_url: str | None = None
     pull_request: dict[str, object] | None = None
     labels: list[_Label] = Field(default_factory=list[_Label])
@@ -39,11 +45,16 @@ _TITLE = re.compile(r"^\s*(?:SPECS:\s*)?(?:\[([\w.+-]+)\]|([\w.+-]+)\s*:)")
 _ROOT = re.compile(r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)")
 
 
-def _issues(api: str, fetch: Fetch) -> tuple[list[_Issue], int]:
+def _issues(api: str, fetch: _Fetch) -> tuple[list[_Issue], str | None]:
     issues: dict[int, _Issue] = {}
     for page in range(1, 21):
         url = f"{api}/issues?state=open&per_page=100&page={page}"
-        batch = _ISSUES.validate_json(fetch(url, ttl=600), strict=True)
+        try:
+            batch = _ISSUES.validate_json(fetch(url, ttl=600), strict=True)
+        except (BudgetReached, FetchError) as exc:
+            if not issues:
+                raise
+            return list(issues.values()), str(exc)
         for item in batch:
             if item.repository_url and item.repository_url.lower() != api.lower():
                 raise FetchError("Unexpected GitHub repository")
@@ -51,20 +62,19 @@ def _issues(api: str, fetch: Fetch) -> tuple[list[_Issue], int]:
                 raise FetchError("GitHub activity changed during pagination")
             issues[item.number] = item
         if len(batch) < 100:
-            # Budget per repository, not per package. Spend spare calls on recent PRs.
-            return list(issues.values()), max(0, 10 - page)
-    raise FetchError("GitHub issue page limit reached")
+            return list(issues.values()), None
+    return list(issues.values()), "GitHub issue page limit reached"
 
 
-def _paths(api: str, number: int, fetch: Fetch, budget: int) -> tuple[set[str], int | None]:
-    """Keep positive matches from earlier pages. None means incomplete, not a clean miss."""
-    paths: set[str] = set()
-    for page in range(1, budget + 1):
-        url = f"{api}/pulls/{number}/files?per_page=100&page={page}"
-        try:
-            files = _FILES.validate_json(fetch(url, ttl=600), strict=True)
-        except ValueError, FetchError:
-            break
+def _paths(api: str, item: _Issue, fetch: _Fetch) -> Iterator[str]:
+    # Rechecking a large repository can outlast the issue list TTL. An activity
+    # timestamp invalidates cached file pages early; it is not a content hash.
+    stamp = item.updated_at.isoformat() if item.updated_at else None
+    # GitHub only returns the first 3,000 files. A full 30th page cannot prove absence.
+    for page in range(1, 31):
+        url = f"{api}/pulls/{item.number}/files?per_page=100&page={page}"
+        raw = fetch(url, ttl=86400 if stamp else 600, revision=stamp)
+        files = _FILES.validate_json(raw, strict=True)
         for change in files:
             for path in (change.filename, change.previous_filename):
                 if not path:
@@ -77,10 +87,10 @@ def _paths(api: str, number: int, fetch: Fetch, budget: int) -> tuple[set[str], 
                     and parts[1] not in ("", ".")
                     and parts[2]
                 ):
-                    paths.add(parts[1])
+                    yield parts[1]
         if len(files) < 100:
-            return paths, budget - page
-    return paths, None
+            return
+    raise FetchError("GitHub PR file limit reached")
 
 
 def _hints(item: _Issue, names: frozenset[str]) -> dict[str, str]:
@@ -95,43 +105,51 @@ def _hints(item: _Issue, names: frozenset[str]) -> dict[str, str]:
     return matches
 
 
-def check(repo_url: str, names: frozenset[str], fetch: Fetch) -> dict[str, Finding]:
-    """Return positive links only. Incomplete evidence must not retire previous links."""
+def _repository(repo_url: str) -> str:
     match = _ROOT.fullmatch(repo_url.removesuffix("/").removesuffix(".git"))
     if not match or match[1].split("/")[1] in (".", ".."):
         raise FetchError("Not a GitHub repository")
-    repo = match[1]
+    return match[1]
+
+
+def check(
+    repo_url: str, names: frozenset[str], fetch: _Fetch
+) -> tuple[dict[str, Finding], str | None]:
+    """Return proven links and, independently, why coverage is incomplete."""
+    repo = _repository(repo_url)
     api = f"https://api.github.com/repos/{repo}"
     try:
-        items, budget = _issues(api, fetch)
+        items, reason = _issues(api, fetch)
     except ValueError:
         raise FetchError("Invalid GitHub issues response") from None
 
     links: dict[str, list[str]] = defaultdict(list)
+    stopped = reason is not None
     for item in items:
         paths: set[str] = set()
         is_pr = item.pull_request is not None
-        if is_pr and budget is not None:
-            paths, budget = _paths(api, item.number, fetch, budget)
+        if is_pr and not stopped:
+            # Only the HTTP layer charges requests. Cached pages replay for free on retry.
+            try:
+                paths.update(_paths(api, item, fetch))
+            except BudgetReached as exc:
+                reason = str(exc)
+                stopped = True
+            except ValueError, FetchError:
+                reason = "Incomplete GitHub PR path coverage"
         matches = {name: "changed path" for name in paths & names} if paths else _hints(item, names)
         kind = "pull" if is_pr else "issues"
         link = f"https://github.com/{repo}/{kind}/{item.number}"
-        for name, reason in matches.items():
-            links[name].extend((link, f"{'PR' if is_pr else 'Issue'} #{item.number} · {reason}"))
+        for name, source in matches.items():
+            links[name].extend((link, f"{'PR' if is_pr else 'Issue'} #{item.number} · {source}"))
 
-    return _summaries(links, budget is None)
-
-
-def _summaries(links: dict[str, list[str]], partial: bool) -> dict[str, Finding]:
-    if partial and not links:
-        raise FetchError("Incomplete GitHub path coverage")
-    note = "; partial PR path coverage" if partial else ""
+    note = "; partial repository scan" if reason else ""
     return {
         name: Finding(
             "github",
-            "partial" if partial else "active",
-            f"Open repository items: {len(items) // 2}{note}",
-            tuple(items[:16]),
+            "active",
+            f"Open repository items: {len(details) // 2}{note}",
+            tuple(details[:16]),
         )
-        for name, items in links.items()
-    }
+        for name, details in links.items()
+    }, reason

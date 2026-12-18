@@ -20,7 +20,7 @@ import httpx2
 from lookout.domains.upstream_requirements.models import pypi_subject_key
 from lookout.kernel import UpstreamEvidenceWrite
 
-from ..models import FetchError
+from ..models import BudgetReached, FetchError
 
 _HOSTS = frozenset(
     {
@@ -38,10 +38,6 @@ _HOSTS = frozenset(
 )
 _SPACING = {"services.nvd.nist.gov": 6.5, "crates.io": 1.05, "api.github.com": 1.0}
 _MAX_BYTES = 8 * 1024 * 1024
-
-
-class BudgetReached(RuntimeError):
-    """Stop a pass without turning unattempted requests into negative results."""
 
 
 def _host(url: str) -> str:
@@ -157,14 +153,15 @@ class EvidenceClient:
             ) else None
 
     def _lookup(
-        self, key: str, url: str, host: str, body: dict[str, Any] | None, ttl: int
+        self, key: str, fp: str, url: str, host: str, body: dict[str, Any] | None, ttl: int
     ) -> tuple[bytes, int]:
         cached = self.conn.execute(
             """
             SELECT evidence_json, checked_at, etag, next_due_at, check_state, last_error
-            FROM upstream_evidence WHERE domain='monitor_http' AND subject_key=?
+            FROM upstream_evidence
+            WHERE domain='monitor_http' AND subject_key=? AND input_fingerprint=?
         """,
-            (key,),
+            (key, fp),
         ).fetchone()
         if cached and cached[3] > self.now:
             if cached[4] != "ok":
@@ -182,7 +179,7 @@ class EvidenceClient:
             self.writes[key] = UpstreamEvidenceWrite.revalidated(
                 domain="monitor_http",
                 subject_key=key,
-                input_fingerprint=key,
+                input_fingerprint=fp,
                 etag=tag,
                 stale_after_sec=ttl,
                 next_due_at=until,
@@ -194,7 +191,7 @@ class EvidenceClient:
         self.writes[key] = UpstreamEvidenceWrite.fresh(
             domain="monitor_http",
             subject_key=key,
-            input_fingerprint=key,
+            input_fingerprint=fp,
             etag=tag,
             evidence_json=json.dumps(text, ensure_ascii=False),
             stale_after_sec=ttl,
@@ -208,28 +205,36 @@ class EvidenceClient:
             return "Provider unavailable"
         return str(exc) if isinstance(exc, FetchError) else "Invalid response"
 
-    def __call__(self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600) -> bytes:
+    def __call__(
+        self,
+        url: str,
+        *,
+        body: dict[str, Any] | None = None,
+        ttl: int = 21600,
+        revision: str | None = None,
+    ) -> bytes:
         host = _host(url)
         key = (
             host
             + ":"
             + hashlib.sha256(json.dumps([url, body], sort_keys=True).encode()).hexdigest()
         )
+        fp = f"{key}@{revision}" if revision else key
         before = self.remaining
-        if key in self._memory:
-            data, deadline = self._memory[key]
+        if fp in self._memory:
+            data, deadline = self._memory[fp]
         elif key in self.writes and self.writes[key].error:
             raise FetchError("Retry pending")
         else:
             try:
-                data, deadline = self._lookup(key, url, host, body, ttl)
+                data, deadline = self._lookup(key, fp, url, host, body, ttl)
             except (httpx2.HTTPError, ValueError, RecursionError, FetchError) as exc:
                 if self.remaining != before:
                     msg = self._failure(host, exc)
                     self.writes[key] = UpstreamEvidenceWrite.failed(
                         domain="monitor_http",
                         subject_key=key,
-                        input_fingerprint=key,
+                        input_fingerprint=fp,
                         error=msg,
                         stale_after_sec=ttl,
                         next_due_at=self.now + 600,
@@ -242,7 +247,7 @@ class EvidenceClient:
             if self._size > 128 * 1024 * 1024:
                 raise BudgetReached("response budget exhausted; select fewer packages")
             if key in self.writes or host == "endoflife.date":
-                self._memory[key] = (data, deadline)
+                self._memory[fp] = (data, deadline)
         if self.remaining == before:
             self.hits += 1
         self.deadline = min(self.deadline, deadline)

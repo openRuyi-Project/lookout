@@ -9,16 +9,27 @@
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from itertools import batched
 from typing import Annotated, Any
 from urllib.parse import quote, urlencode
 
+from packaging.utils import canonicalize_name
 from pydantic import AwareDatetime, BaseModel, Field
 
 from lookout.domains.upstream_requirements.models import public_pypi_version
-from lookout.domains.upstream_version.models import is_commit_hash, parse_semver
+from lookout.domains.upstream_version.models import is_commit_hash, parse_semver, semver_sort_key
 
-from .models import Fetch, FetchError, Finding, Subject
+from .models import (
+    AdvisoryEvidence,
+    BudgetReached,
+    Fetch,
+    FetchError,
+    Finding,
+    FixEvent,
+    Subject,
+    is_advisory_url,
+)
 
 _OSV = "https://api.osv.dev/v1"
 _NVD = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -32,9 +43,26 @@ class _Summary(BaseModel):
     modified: AwareDatetime
 
 
+class _Range(BaseModel):
+    type: str
+    repo: str | None = None
+    events: list[dict[str, str]]
+
+    def simple(self) -> bool:
+        # Neither last_affected nor limit is an upstream fix.
+        return all(len(e) == 1 and e.keys() <= {"introduced", "fixed"} for e in self.events)
+
+
+class _Affected(BaseModel):
+    package: dict[str, Any] | None = None
+    ranges: list[_Range] = Field(default_factory=list[_Range])
+
+
 class _Detail(_Summary):
     aliases: list[_Id] = Field(default_factory=list[_Id])
     withdrawn: AwareDatetime | None = None
+    references: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
+    affected: list[_Affected] = Field(default_factory=list[_Affected])
 
 
 class _Page(BaseModel, extra="forbid"):
@@ -55,13 +83,16 @@ def _subject_key(s: Subject, policy: Mapping[str, Any]) -> _Key | None:
         return ("commit", "", str(s.source_commit))
     if not isinstance(name, str) or not name or not isinstance(eco, str):
         return None
+    if eco == "GIT" and not policy:
+        return eco, name, s.version
+    version = (s.rpm_version or s.version) if policy else s.version
     if eco == "PyPI":
-        valid = public_pypi_version(s.version) is not None
+        valid = public_pypi_version(version) is not None
     elif eco in ("Go", "crates.io", "npm"):
-        valid = parse_semver(s.version.removeprefix("v") if eco == "Go" else s.version) is not None
+        valid = parse_semver(version.removeprefix("v") if eco == "Go" else version) is not None
     else:
         return None
-    return (eco, name, s.version) if valid else None
+    return (eco, name, version) if valid else None
 
 
 def _query(key: _Key, token: str | None) -> dict[str, Any]:
@@ -76,9 +107,10 @@ def _query(key: _Key, token: str | None) -> dict[str, Any]:
     return data
 
 
-def _page_ids(page: _Page, fetch: Fetch) -> tuple[set[str], bool]:
-    ids: set[str] = set()
-    partial = False
+type _Matches = dict[str, _Detail | _Cve | None]
+
+
+def _read_page(page: _Page, fetch: Fetch, matches: _Matches) -> None:
     for summary in page.vulns:
         try:
             raw = fetch(f"{_OSV}/vulns/{quote(summary.id, safe='')}")
@@ -87,21 +119,19 @@ def _page_ids(page: _Page, fetch: Fetch) -> tuple[set[str], bool]:
                 raise ValueError("Advisory changed since query")
         except ValueError, FetchError:
             # A summary still proves an upstream match; never attach stale aliases to it.
-            ids.add(summary.id)
-            partial = True
+            matches[summary.id] = None
             continue
         if detail.withdrawn is None:
-            ids.add(detail.id)
-            ids.update(detail.aliases)
-    return ids, partial
+            matches[detail.id] = detail
+        else:
+            matches.pop(detail.id, None)
 
 
-def _osv(keys: Sequence[_Key], fetch: Fetch) -> dict[_Key, tuple[set[str], bool]]:
+def _osv(keys: Sequence[_Key], fetch: Fetch) -> dict[_Key, _Matches]:
     pending: dict[_Key, str | None] = dict.fromkeys(keys)
     seen: dict[_Key, set[str]] = defaultdict(set)
-    complete: dict[_Key, tuple[set[str], bool]] = {}
-    ids: dict[_Key, set[str]] = defaultdict(set)
-    partial: set[_Key] = set()
+    complete: dict[_Key, _Matches] = {}
+    matches: dict[_Key, _Matches] = defaultdict(dict)
     for _ in range(16):
         if not pending:
             break
@@ -120,29 +150,155 @@ def _osv(keys: Sequence[_Key], fetch: Fetch) -> dict[_Key, tuple[set[str], bool]
                 page = _Page.model_validate(data)
             except ValueError:
                 continue
-            matches, incomplete = _page_ids(page, fetch)
-            ids[key].update(matches)
-            if incomplete:
-                partial.add(key)
+            _read_page(page, fetch, matches[key])
             token = page.next_page_token
             if not token:
-                complete[key] = ids[key], key in partial
+                complete[key] = matches[key]
             elif token not in seen[key]:
                 seen[key].add(token)
                 pending[key] = token
     return complete
 
 
-def _finding(s: Subject, basis: str, ids: set[str], partial: bool = False) -> Finding:
-    if not ids:
-        return Finding("security", "no_match", f"No matching advisory · {basis}")
+def _references(rows: list[dict[str, Any]]) -> tuple[str, ...]:
+    links: dict[str, int] = {}
+    for row in rows:
+        url = row.get("url")
+        if is_advisory_url(url):
+            rank = {"FIX": 0, "ADVISORY": 1}.get(str(row.get("type")), 2)
+            links[url] = min(links.get(url, 2), rank)
+    return tuple(sorted(links, key=lambda url: (links[url], url))[:3])
+
+
+def _version_order(eco: str, text: str) -> tuple[Any, ...]:
+    if len(text) > 200 or not text.isprintable():
+        raise ValueError("Invalid release identifier")
+    if eco == "PyPI":
+        value = public_pypi_version(text)
+        if value is None:
+            raise ValueError("Not a public version")
+        return (value,)
+    return semver_sort_key(text.removeprefix("v") if eco == "Go" else text)
+
+
+def _version_fix(eco: str, version: str, span: _Range) -> FixEvent | None:
+    kinds = ("ECOSYSTEM",) if eco == "PyPI" else ("ECOSYSTEM", "SEMVER")
+    if span.type not in kinds or not span.simple():
+        return None
+    # A query hit is advisory-wide. Only expose the interval containing this release,
+    # not a fix from another maintenance line or a last_affected/limit boundary.
+    try:
+        current = _version_order(eco, version)
+        timeline = sorted(
+            (() if event == {"introduced": "0"} else _version_order(eco, value), kind, value)
+            for event in span.events
+            for kind, value in event.items()
+        )
+    except ValueError:
+        return None
+    match = None
+    for pair in batched(timeline, 2, strict=False):
+        if len(pair) != 2:
+            return match if pair[0][1] == "introduced" else None
+        (lo, start, intro), (hi, end, fixed) = pair
+        if start != "introduced" or end != "fixed" or lo >= hi:
+            return None
+        if lo <= current < hi:
+            match = FixEvent(span.type, intro, fixed)
+    return match
+
+
+def _same_project(pkg: dict[str, Any] | None, eco: str, project: str) -> bool:
+    if not pkg or pkg.get("ecosystem") != eco:
+        return False
+    name = pkg.get("name")
+    if eco == "PyPI" and isinstance(name, str):
+        return canonicalize_name(name) == canonicalize_name(project)
+    return name == project
+
+
+def _git_range(detail: _Detail, repository: str) -> _Range | None:
+    spans = [
+        span
+        for item in detail.affected
+        if item.package is None or _same_project(item.package, "GIT", repository)
+        for span in item.ranges
+        if span.type == "GIT" and (span.repo or "").rstrip("/").removesuffix(".git") == repository
+    ]
+    # Commit hashes have no intrinsic ordering. Without ancestry never associate
+    # a fix with one of several ranges or invent a version from a commit.
+    return spans[0] if len(spans) == 1 else None
+
+
+def _git_fixes(detail: _Detail, repository: str | None) -> tuple[FixEvent, ...]:
+    if not repository or not is_advisory_url(repository):
+        return ()
+    span = _git_range(detail, repository)
+    if not span or not span.simple():
+        return ()
+    starts = [e["introduced"] for e in span.events if "introduced" in e]
+    fixes = [e["fixed"] for e in span.events if "fixed" in e]
+    if len(starts) != 1 or starts[0] in fixes:
+        return ()
+    if starts[0] != "0" and not is_commit_hash(starts[0]):
+        return ()
+    return tuple(
+        FixEvent("GIT", starts[0], commit, repository) for commit in fixes if is_commit_hash(commit)
+    )
+
+
+def _fixes(s: Subject, key: _Key, detail: _Detail) -> tuple[FixEvent, ...]:
+    eco, project, version = key
+    if eco in ("GIT", "commit"):
+        events = _git_fixes(detail, project or s.source_repository)
+    else:
+        events = (
+            fix
+            for item in detail.affected
+            if _same_project(item.package, eco, project)
+            for span in item.ranges
+            if (fix := _version_fix(eco, version, span))
+        )
+    return tuple(sorted(set(events), key=lambda e: (e.kind, e.introduced, e.fixed))[:8])
+
+
+def _finding(s: Subject, key: _Key, matches: _Matches) -> Finding:
+    eco, project, version = key
+    if eco == "NVD":
+        basis = f"NVD · {project}@{version}"
+    elif eco == "commit":
+        basis = f"OSV · repository commit {version}"
+    else:
+        basis = f"OSV · {eco} {project}@{version}"
+    if not matches:
+        return Finding("security", "no_match", f"No matching advisory · {basis}", query=key)
+    ids = set(matches)
+    advisories: list[AdvisoryEvidence] = []
+    root = "https://nvd.nist.gov/vuln/detail/" if eco == "NVD" else "https://osv.dev/vulnerability/"
+    for item_id, record in sorted(matches.items()):
+        fixes = ()
+        if isinstance(record, _Detail):
+            ids.update(record.aliases)
+            fixes = _fixes(s, key, record)
+        links = _references(record.references) if record else ()
+        advisories.append(AdvisoryEvidence(item_id, root + quote(item_id, safe=""), links, fixes))
     details = ["Review upstream matches; artifact applicability and local fixes are unverified."]
-    if partial:
+    if eco in {"GIT", "commit"}:
+        details.append("Repository match only; verify the packaged component and local patches.")
+    if None in matches.values():
         details.append("Some advisory details or aliases could not be verified.")
     local = sorted(ids.intersection(s.cves))
     if local:
         details.append("Also mentioned in SPEC patches or changelog: " + ", ".join(local))
-    return Finding("security", "advisory", basis, tuple(details), tuple(sorted(ids)))
+    return Finding(
+        "security",
+        "advisory",
+        basis,
+        tuple(details),
+        tuple(sorted(ids)),
+        key,
+        advisories=tuple(advisories),
+    )
 
 
 class _Criterion(BaseModel):
@@ -163,10 +319,14 @@ class _Node(BaseModel):
         )
 
 
+_CveId = Annotated[str, Field(pattern=r"^CVE-[0-9]{4}-[0-9]{4,}$")]
+
+
 class _Cve(BaseModel):
-    id: str = Field(pattern=r"^CVE-[0-9]{4}-[0-9]{4,}$")
+    id: _CveId
     vulnStatus: str
     configurations: list[_Node] = Field(default_factory=lambda: list[_Node]())
+    references: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
 
 
 class _Entry(BaseModel):
@@ -179,8 +339,8 @@ class _NvdPage(BaseModel):
     vulnerabilities: list[_Entry]
 
 
-def _nvd_ids(prefix: str, version: str, fetch: Fetch) -> set[str]:
-    ids: set[str] = set()
+def _nvd_matches(prefix: str, version: str, fetch: Fetch) -> _Matches:
+    matches: _Matches = {}
     start, total = 0, None
     for _ in range(50):
         params = urlencode(
@@ -201,10 +361,10 @@ def _nvd_ids(prefix: str, version: str, fetch: Fetch) -> set[str]:
                 continue
             if not any(config.mentions(prefix) for config in entry.cve.configurations):
                 raise ValueError("NVD CPE mismatch")
-            ids.add(entry.cve.id)
+            matches[entry.cve.id] = entry.cve
         start += len(page.vulnerabilities)
         if start == total:
-            return ids
+            return matches
         if not page.vulnerabilities or start > total:
             break
     raise ValueError("Incomplete NVD page")
@@ -224,7 +384,8 @@ def _nvd(s: Subject, cfg: Mapping[str, Any], fetch: Fetch) -> Finding:
         return Finding("security", "unknown", "NVD needs an exact version and a reviewed CPE")
     prefix = f"cpe:2.3:{part}:{vendor}:{product}:"
     try:
-        return _finding(s, f"NVD · {prefix}{version}", _nvd_ids(prefix, version, fetch))
+        project = f"{vendor}:{product}" if part == "a" else f"{part}:{vendor}:{product}"
+        return _finding(s, ("NVD", project, version), _nvd_matches(prefix, version, fetch))
     except ValueError, FetchError:
         return _ERROR
 
@@ -245,12 +406,42 @@ def check(subjects: Sequence[Subject], fetch: Fetch) -> dict[str, Finding]:
     for keys in batched(sorted(grouped), 128, strict=False):
         complete = _osv(keys, fetch)
         for key in keys:
-            eco, project, version = key
-            basis = (
-                f"OSV · repository commit {version}"
-                if eco == "commit"
-                else f"OSV · {eco} {project}@{version}"
-            )
             for s in grouped[key]:
-                results[s.name] = _finding(s, basis, *complete[key]) if key in complete else _ERROR
+                results[s.name] = _finding(s, key, complete[key]) if key in complete else _ERROR
     return results
+
+
+class _KnownExploit(BaseModel):
+    cveID: _CveId
+
+
+class _Catalog(BaseModel):
+    count: int = Field(gt=0)
+    vulnerabilities: list[_KnownExploit]
+
+
+def prioritize(findings: dict[str, Finding], fetch: Fetch) -> dict[str, Finding]:
+    """One public feed for the batch. A missing priority signal cannot erase a match."""
+    candidates = {
+        name: {i for i in f.advisory_ids if i.startswith("CVE-")}
+        for name, f in findings.items()
+        if f.advisory_ids
+    }
+    if not any(candidates.values()):
+        return findings
+    try:
+        raw = fetch(
+            "https://raw.githubusercontent.com/cisagov/kev-data/main/"
+            "known_exploited_vulnerabilities.json"
+        )
+        catalog = _Catalog.model_validate_json(raw, strict=True)
+    except ValueError, FetchError, BudgetReached:
+        return findings
+    known = {item.cveID for item in catalog.vulnerabilities}
+    if len(known) != catalog.count:
+        return findings
+    return findings | {
+        name: replace(findings[name], kev_ids=tuple(sorted(ids & known)))
+        for name, ids in candidates.items()
+        if ids
+    }

@@ -21,7 +21,7 @@ from lookout.domains.upstream_version.models import (
     semver_sort_key,
 )
 
-from .models import Fetch, FetchError, Finding, Subject
+from .models import Fetch, FetchError, Finding, Subject, monitor_disabled
 
 _DOMAIN = "ecosystem_requires"
 _INVALID = (ValueError, TypeError, KeyError, IndexError, RecursionError)
@@ -342,9 +342,9 @@ def _check(s: Subject, packages: _Packages, explicit: bool) -> tuple[Finding, ..
     if not s.project:
         return ()
     withdrawal = s.ecosystem == "Go" and "yanked" not in s.disabled
-    requirements = (s.candidate or explicit or "upstream_requirements" in s.monitors) and not (
-        {_DOMAIN, "upstream_requirements"} & s.disabled
-    )
+    requirements = (
+        s.candidate or explicit or "upstream_requirements" in s.monitors
+    ) and not monitor_disabled(_DOMAIN, s.disabled)
     if s.ecosystem == "Go" and s.go_module and s.go_module != s.project:
         return tuple(
             Finding(domain, "unknown", "SPEC and upstream Go module disagree")

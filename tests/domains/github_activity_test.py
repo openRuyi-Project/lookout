@@ -7,7 +7,6 @@
 """Open repository activity is a hint with explicit provenance, not a per-branch verdict."""
 
 import json
-from typing import Any
 
 import pytest
 
@@ -21,8 +20,8 @@ _NAMES = frozenset({"foo", "bar", "make", "go"})
 
 
 class Api(dict[str, object]):
-    def __call__(self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600) -> bytes:
-        assert body is None and ttl == 600
+    def __call__(self, url: str, *, ttl: int, revision: str | None = None) -> bytes:
+        assert revision is None and ttl == 600
         if url not in self:
             raise FetchError("GitHub offline")
         return json.dumps(self[url]).encode()
@@ -51,7 +50,8 @@ def test_pr_changes_precede_titles_and_activity_links_are_local_to_the_repo() ->
         {"filename": "SPECS/foo/foo.spec", "previous_filename": "SPECS/bar/old.spec"},
         {"filename": "SPECS/go/../other"},
     ]
-    found = check(_REPO + ".git", _NAMES, api)
+    found, reason = check(_REPO + ".git", _NAMES, api)
+    assert reason is None
     assert set(found) == {"foo", "bar"}
     assert found["foo"].details == (
         _REPO + "/pull/24",
@@ -67,24 +67,26 @@ def test_pr_changes_precede_titles_and_activity_links_are_local_to_the_repo() ->
 def test_paginate_and_reject_drift_or_missing_pages() -> None:
     api = Api()
     api[_OPEN + "1"] = [_issue(i, "work") for i in range(1, 101)]
-    with pytest.raises(FetchError):
-        check(_REPO, _NAMES, api)
+    found, reason = check(_REPO, _NAMES, api)
+    assert not found and reason
     api[_OPEN + "2"] = [_issue(100, "[foo] update")]
     with pytest.raises(FetchError):
         check(_REPO, _NAMES, api)
     api[_OPEN + "2"] = [_issue(101, "[foo] update")]
-    assert set(check(_REPO, _NAMES, api)) == {"foo"}
+    found, reason = check(_REPO, _NAMES, api)
+    assert set(found) == {"foo"} and reason is None
 
 
 def test_incomplete_pr_paths_never_indicate_empty_activity() -> None:
     api = Api()
     api[_OPEN + "1"] = [_issue(3, "Update", pull_request={})]
-    with pytest.raises(FetchError):
-        check(_REPO, _NAMES, api)
+    found, reason = check(_REPO, _NAMES, api)
+    assert not found and reason
     api[_OPEN + "1"] = [_issue(4, "foo: update"), _issue(3, "Update", pull_request={})]
-    assert check(_REPO, _NAMES, api)["foo"].state == "partial"
+    found, reason = check(_REPO, _NAMES, api)
+    assert found["foo"].state == "active" and reason
     api[_OPEN + "1"] = []
-    assert check(_REPO, _NAMES, api) == {}
+    assert check(_REPO, _NAMES, api) == ({}, None)
 
 
 def test_untrusted_repo_or_malformed_listing_is_not_empty_success() -> None:
@@ -105,6 +107,21 @@ def test_lost_second_file_page_keeps_first_page_proof_without_claiming_completen
     api[_API + "/pulls/7/files?per_page=100&page=1"] = [
         {"filename": f"SPECS/foo/patch-{i}"} for i in range(100)
     ]
-    found = check(_REPO, _NAMES, api)
+    found, reason = check(_REPO, _NAMES, api)
     assert set(found) == {"foo"}
-    assert found["foo"].state == "partial"
+    assert found["foo"].state == "active" and reason
+
+
+def test_file_cap_is_not_absence_and_does_not_starve_the_next_pr() -> None:
+    api = Api()
+    api[_OPEN + "1"] = [_issue(i, "Update", pull_request={}) for i in range(1, 12)]
+    for page in range(1, 31):
+        api[f"{_API}/pulls/1/files?per_page=100&page={page}"] = [
+            {"filename": f"SPECS/foo/patch-{page}-{i}"} for i in range(100)
+        ]
+    for pr in range(2, 11):
+        api[f"{_API}/pulls/{pr}/files?per_page=100&page=1"] = []
+    api[f"{_API}/pulls/11/files?per_page=100&page=1"] = [{"filename": "SPECS/bar/bar.spec"}]
+    found, reason = check(_REPO, _NAMES, api)
+    assert reason and set(found) == {"foo", "bar"}
+    assert found["bar"].details == (_REPO + "/pull/11", "PR #11 · changed path")

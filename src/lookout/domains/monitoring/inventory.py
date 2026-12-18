@@ -11,11 +11,17 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from lookout.config import PackagePolicy, ResolvedCatalog, VersionTrack, canonical_digest
-from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact, is_usable_rpm_version
+from lookout.domains.rpm_spec.models import (
+    SpecFact,
+    TargetSpecSummary,
+    decode_spec_fact,
+    is_usable_rpm_version,
+)
 from lookout.domains.upstream_version.models import (
     decode_upstream_version_fact,
-    extract_pinned_commit,
     resolve_source_release,
+    source_snapshot,
+    source_tag,
     track_registry_identity,
     track_upstream_id,
 )
@@ -34,7 +40,7 @@ class Entry:
     track: str | None
     version_state: str
     dependents: int
-    tests: tuple[tuple[str, str, str | None], ...]
+    tests: tuple[TargetSpecSummary, ...]
     bundled: bool
 
 
@@ -68,9 +74,9 @@ def _source(row: sqlite3.Row) -> SpecFact | None:
         return None
     spec = decode_spec_fact(row["spec_json"])
     if (
-        spec.spec_commit == row["spec_commit"]
+        spec.name == row["name"]
+        and spec.spec_commit == row["spec_commit"]
         and spec.version == row["packaged_version"]
-        and is_usable_rpm_version(spec.version)
     ):
         return spec
     return None
@@ -89,15 +95,21 @@ def _identify(base: Subject, spec: SpecFact, track: VersionTrack | None) -> tupl
         ), ("source0_track_conflict" if conflict else "source0")
     if conflict or sum(item.number == 0 for item in spec.sources) > 1:
         return base, "conflict"
-    if track and (pinned := extract_pinned_commit(spec, track)):
-        return replace(base, source_commit=pinned[2]), "source_commit"
+    if snapshot := source_snapshot(spec):
+        return replace(
+            base, source_repository=snapshot[0], source_commit=snapshot[1]
+        ), "source_commit"
     if binding:
         return replace(base, ecosystem=binding[0], project=binding[1]), "track"
+    if tagged := source_tag(spec):
+        repo, tag = tagged
+        return replace(base, ecosystem="GIT", project=repo, version=tag), "source_tag"
     return base, "no_registry"
 
 
 def _entry(
-    row: sqlite3.Row, catalog: ResolvedCatalog, stream: str, versions: dict[str, str]
+    row: sqlite3.Row, catalog: ResolvedCatalog, stream: str, versions: dict[str, str],
+    *, include_targets: bool,
 ) -> Entry:
     name = str(row["name"])
     policy = catalog.policy_for(name, stream)
@@ -112,8 +124,9 @@ def _entry(
         mappings=catalog.dependencies.packages,
     )
     origin = "unavailable"
-    checks: tuple[tuple[str, str, str | None], ...] = ()
-    if spec and spec.version:
+    # Per-target declarations survive version disagreement. A registry lookup cannot.
+    checks = tuple(spec.targets.values()) if spec and include_targets else ()
+    if spec and spec.version and is_usable_rpm_version(spec.version):
         versions[name] = spec.version
         subject = replace(
             subject,
@@ -130,7 +143,6 @@ def _entry(
             and track_registry_identity(track.source, track.options)
         ):
             subject = replace(subject, candidate=_candidate(row, policy, track))
-        checks = tuple((t.target_id, t.status, t.check_state) for t in spec.targets.values())
     return Entry(
         subject,
         row["spec_commit"],
@@ -183,7 +195,12 @@ def load_inventory(
             {"now": now, "stream": stream, "name": explain, "gaps": gaps, "limit": limit or -1},
         )
         # The version map is populated exactly once and exposed only after the scan.
-        entries = {row["name"]: _entry(row, catalog, stream, versions) for row in rows}
+        # A full monitor run does not need to retain thousands of target/patch lists.
+        inspect = gaps or explain is not None
+        entries = {
+            row["name"]: _entry(row, catalog, stream, versions, include_targets=inspect)
+            for row in rows
+        }
         total = len(entries)
         if gaps and limit:
             total = conn.execute(

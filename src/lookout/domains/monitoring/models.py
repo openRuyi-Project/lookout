@@ -7,9 +7,14 @@
 
 """Verified current identity and evidence shared by independent release checks."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeGuard
+
+
+class BudgetReached(RuntimeError):
+    """Stop a pass without turning unattempted requests into negative results."""
 
 
 class FetchError(Exception):
@@ -39,6 +44,37 @@ class Subject:
     rpm_version: str | None = None
     sources: tuple[str, ...] = ()
     source_commit: str | None = None
+    source_repository: str | None = None
+
+
+_ADVISORY_URL = re.compile(
+    r"https://(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"([A-Za-z]{2,63})(?::443)?(?:/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*)?"
+)
+
+
+def is_advisory_url(value: object) -> TypeGuard[str]:
+    """Display only; never fetch links supplied by an advisory."""
+    if not isinstance(value, str) or len(value) > 2048:
+        return False
+    match = _ADVISORY_URL.fullmatch(value)
+    return bool(match and match[1].lower() not in {"local", "localhost", "internal", "invalid"})
+
+
+@dataclass(frozen=True, slots=True)
+class FixEvent:
+    kind: str
+    introduced: str
+    fixed: str
+    repository: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AdvisoryEvidence:
+    advisory_id: str
+    url: str
+    references: tuple[str, ...] = ()
+    fixed_events: tuple[FixEvent, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +84,15 @@ class Finding:
     summary: str
     details: tuple[str, ...] = ()
     advisory_ids: tuple[str, ...] = ()
+    query: tuple[str, str, str] | None = None
+    kev_ids: tuple[str, ...] | None = None
+    advisories: tuple[AdvisoryEvidence, ...] | None = None
+
+
+def monitor_disabled(domain: str, disabled: frozenset[str]) -> bool:
+    return domain in disabled or (
+        domain == "ecosystem_requires" and "upstream_requirements" in disabled
+    )
 
 
 SCOPES = {

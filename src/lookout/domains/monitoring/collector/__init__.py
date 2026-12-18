@@ -19,8 +19,8 @@ from lookout.kernel.projection import MonitorPoll
 
 from .. import advisory, ecosystems, github, lifecycle, registry
 from ..inventory import Entry, Inventory
-from ..models import REVIEW_STATES, SCOPES, FetchError, Finding, Subject
-from .http import BudgetReached, EvidenceClient
+from ..models import REVIEW_STATES, SCOPES, BudgetReached, FetchError, Finding, Subject
+from .http import EvidenceClient
 
 type Results = dict[tuple[str, str], Finding]
 
@@ -54,22 +54,18 @@ def evaluate(
     check: str,
     inventory: Inventory,
     selected: frozenset[str],
-    repo: str,
     fetch: EvidenceClient,
     now: int,
 ) -> Results:
     names = selected or frozenset(inventory.entries)
-    if check == "github":
-        enabled = frozenset(n for n in names if check not in inventory.entries[n].subject.disabled)
-        links = github.check(repo, enabled, fetch) if enabled else {}
-        return _by_domain(check, links)
     usable = [e.subject for e in inventory.entries.values() if e.subject.version]
     if check == "ecosystems":
         grouped = ecosystems.check_many(usable, fetch, selected=selected)
         return {(n, f.domain): f for n, facts in grouped.items() for f in facts}
     subjects = [s for s in usable if s.name in names]
     if check == "security":
-        return _by_domain(check, advisory.check(subjects, fetch))
+        findings = advisory.check(subjects, fetch)
+        return _by_domain(check, advisory.prioritize(findings, fetch))
     return _single_packages(check, subjects, fetch, now)
 
 
@@ -107,6 +103,26 @@ def _failure(
     )
 
 
+def _fingerprint(
+    s: Subject, domain: str, anchors: dict[str, str | None], inv: Inventory
+) -> str:
+    dep = inv.dependency_key if domain == "ecosystem_requires" else None
+    if domain == "toolchain":
+        rust = s.mappings.get("rust", "")
+        dep = canonical_digest((rust, s.versions.get(rust)))
+    return canonical_digest(
+        (
+            domain,
+            anchors,
+            s.source_url,
+            (s.source_repository, s.source_commit) if domain == "security" else s.source_commit,
+            s.monitors.get(domain),
+            dep,
+            s.monitors.get("upstream_requirements") if domain == "ecosystem_requires" else None,
+        )
+    )
+
+
 def _observation(
     entry: Entry,
     inv: Inventory,
@@ -119,24 +135,11 @@ def _observation(
     anchors = _anchors(entry, domain)
     stream = inv.stream_id
     s = entry.subject
-    dep = inv.dependency_key if domain == "ecosystem_requires" else None
-    if domain == "toolchain":
-        rust = s.mappings.get("rust", "")
-        dep = canonical_digest((rust, s.versions.get(rust)))
-    fp = canonical_digest(
-        (
-            domain,
-            anchors,
-            s.source_url,
-            s.source_commit,
-            s.monitors.get(domain),
-            dep,
-            s.monitors.get("upstream_requirements") if domain == "ecosystem_requires" else None,
-        )
-    )
+    fp = _fingerprint(s, domain, anchors, inv)
     if result.state == "error":
         return _failure(stream, s.name, domain, fp, now, result.summary, prior)
-    payload = json.dumps(asdict(result) | anchors, ensure_ascii=False, separators=(",", ":"))
+    fields = {k: v for k, v in asdict(result).items() if v is not None}
+    payload = json.dumps(fields | anchors, ensure_ascii=False, separators=(",", ":"))
     until = deadline if domain == "github" else min(entry.deadline, deadline)
     if anchors["candidate"]:
         until = min(until, entry.candidate_deadline)
@@ -171,6 +174,14 @@ def _owned(check: str, entry: Entry) -> tuple[str, ...]:
     return SCOPES[check]
 
 
+def _loses_links(prior: sqlite3.Row | None, result: Finding) -> bool:
+    # A partial GitHub scan cannot retire earlier links or renew unobserved ones.
+    if not prior or prior["check_state"] != "ok":
+        return False
+    links = json.loads(prior["fact_json"])["details"][::2]
+    return not set(links).issubset(result.details)
+
+
 def _writes(
     conn: sqlite3.Connection,
     inv: Inventory,
@@ -179,6 +190,7 @@ def _writes(
     results: Results,
     now: int,
     client: EvidenceClient,
+    partial: bool,
 ) -> list[ObservationWrite]:
     domains = SCOPES[check]
     previous = {
@@ -190,13 +202,14 @@ def _writes(
         )
     }
     writes: list[ObservationWrite] = []
-    partial = check == "github" and any(x.state == "partial" for x in results.values())
     for name in sorted(selected or inv.entries):
         entry = inv.entries[name]
         for domain in _owned(check, entry):
             prior = previous.get((name, domain))
             result = results.get((name, domain))
             if result:
+                if partial and _loses_links(prior, result):
+                    continue
                 write = _observation(
                     entry, inv, result, now, client.deadlines.get(name, client.deadline), prior
                 )
@@ -242,8 +255,17 @@ def run_checks(
     writes: list[ObservationWrite] = []
     reason = None
     try:
-        results = evaluate(check, inventory, selected, repo, client, now)
-        writes = _writes(conn, inventory, check, selected, results, now, client)
+        if check == "github":
+            enabled = frozenset(
+                n for n in selected or inventory.entries
+                if check not in inventory.entries[n].subject.disabled
+            )
+            if enabled:
+                links, reason = github.check(repo, enabled, client)
+                results = _by_domain(check, links)
+        else:
+            results = evaluate(check, inventory, selected, client, now)
+        writes = _writes(conn, inventory, check, selected, results, now, client, reason is not None)
     except (BudgetReached, FetchError) as exc:
         # Keep bounded warm-up work. An interrupted scan proves no negative findings.
         reason = str(exc)
@@ -264,11 +286,17 @@ def run_checks(
         "cache_hits": client.hits,
         "observations_written": len(writes),
         "interrupted": reason,
+        **({"github_complete": reason is None} if check == "github" else {}),
         "review": [
-            {"package": name, "domain": domain, "state": f.state}
+            {
+                "package": name, "domain": domain, "state": f.state,
+                **({"kev_ids": f.kev_ids} if domain == "security" else {}),
+            }
             for (name, domain), f in sorted(
                 results.items(),
-                key=lambda item: (-inventory.entries[item[0][0]].dependents, item[0]),
+                key=lambda item: (
+                    not item[1].kev_ids, -inventory.entries[item[0][0]].dependents, item[0]
+                ),
             )
             if f.state == REVIEW_STATES[domain]
         ],

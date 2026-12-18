@@ -12,6 +12,7 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import asdict
 from typing import Any
 
 from lookout.cli._common import add_catalog_arguments
@@ -38,10 +39,15 @@ def _row(entry: Entry) -> dict[str, Any]:
         "project": s.project,
         "exact_version": s.version if s.project else None,
         "source_commit": s.source_commit,
+        "source_repository": s.source_repository,
         "candidate": s.candidate,
         "targets": {
-            tid: {"evaluation": status, "check_section": check}
-            for tid, status, check in entry.tests
+            target.target_id: {
+                "evaluation": target.status,
+                "check_section": target.check_state,
+                **({"disabled_by": asdict(target.disabled_by)} if target.disabled_by else {}),
+            }
+            for target in entry.tests
         },
         "bundled": entry.bundled,
     }

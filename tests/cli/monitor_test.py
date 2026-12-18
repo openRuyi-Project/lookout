@@ -19,6 +19,7 @@ from lookout.cli import main
 from lookout.config import CatalogManager
 from lookout.domains.monitoring.collector.http import BudgetReached, EvidenceClient, FetchError
 from lookout.domains.rpm_spec.models import (
+    DisabledCheck,
     SpecFact,
     SpecFileRef,
     TargetSpecSummary,
@@ -66,7 +67,13 @@ def _spec(name: str, version: str, now: int) -> ObservationWrite:
         lockfiles=(),
         vendor_artifacts=(),
         bundled_provides=(),
-        targets={"rva23": TargetSpecSummary("rva23", "riscv64", "ok", version, "1")},
+        targets={
+            "rva23": TargetSpecSummary("rva23", "riscv64", "ok", version, "1"),
+            "rva20": TargetSpecSummary(
+                "rva20", "riscv64", "ok", version, "1",
+                check_state="comments", disabled_by=DisabledCheck(21, "tests"),
+            ),
+        },
     )
     return ObservationWrite.fresh(
         stream_id="creek",
@@ -117,6 +124,7 @@ def test_explain_no_track_and_gaps(
     assert main(["explain", *args, _NAMES[0]]) == 0
     info = json.loads(capsys.readouterr().out)
     assert info["targets"]["rva23"] == {"evaluation": "ok", "check_section": None}
+    assert info["targets"]["rva20"]["disabled_by"] == {"line": 21, "option": "tests"}
     assert info["origin"] == "source0" and not info["track"]
     assert info["project"] == "syn" and info["exact_version"] == "1.0.0" and not info["candidate"]
     assert main(["gaps", *args, "--limit", "1"]) == 0
@@ -295,3 +303,80 @@ def test_interrupted_scan_can_resume_with_cached_responses(tmp_path: Path) -> No
             read("https://index.crates.io/3/l/log")
         commit_package_batch(conn, upstream_evidence=tuple(read.writes.values()), now=100)
         assert EvidenceClient(conn, client, 101, 0, 10)(first) == raw
+
+
+def test_github_budget_resumes_and_only_complete_passes_retire_links(
+    published: tuple[Path, list[str]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, args = published
+    cmd = ["monitor", *args, "--check", "github", "--max-requests"]
+    now = int(time.time())
+    pulls = [1, 2]
+    stamp = "2026-01-01T00:00:00Z"
+    calls: list[str] = []
+
+    def fixed_now(_: object) -> int:
+        return now
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        path = req.url.path
+        calls.append(path)
+        rows: list[dict[str, object]]
+        if path.endswith("/issues"):
+            rows = [
+                {
+                    "number": i,
+                    "title": "Update",
+                    "state": "open",
+                    "pull_request": {},
+                    "updated_at": stamp if i == 1 else None,
+                }
+                for i in pulls
+            ]
+        else:
+            name = _NAMES[int("/pulls/2/" in path)]
+            rows = [{"filename": f"SPECS/{name}/{name}.spec"}]
+        return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps(rows).encode()))
+
+    real = httpx2.Client
+
+    def client(**kw: Any) -> httpx2.Client:
+        return real(transport=httpx2.MockTransport(reply), **kw)
+
+    monkeypatch.setattr(httpx2, "Client", client)
+    monkeypatch.setattr("lookout.domains.monitoring.collector.http._SPACING", {"api.github.com": 0})
+    monkeypatch.setattr("lookout.cli.monitor.now_sec", fixed_now)
+    assert main([*cmd, "2"]) == 1
+    first = json.loads(capsys.readouterr().out)
+    assert not first["github_complete"] and first["interrupted"]
+    assert first["review"] == [{"package": _NAMES[0], "domain": "github", "state": "active"}]
+    assert first["observations_written"] == 1
+    now += 601  # The issue listing expired, but PR #1 has not changed.
+    assert main([*cmd, "2"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["github_complete"] and resumed["outcomes"] == {"github:active": 2}
+    assert len(calls) == 4 and calls[-1].endswith("/pulls/2/files")
+
+    now += 601
+    stamp = "2026-01-02T00:00:00Z"
+    assert main([*cmd, "3"]) == 0
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["requests"] == {"api.github.com": 3}
+    assert calls[-2].endswith("/pulls/1/files")
+
+    # A different first page after expiry proves neither previous link has closed.
+    now += 601
+    pulls[:] = [3, 4]
+    assert main([*cmd, "2"]) == 1
+    assert json.loads(capsys.readouterr().out)["observations_written"] == 0
+    with closing(open_reader(db)) as reader:
+        links = reader.execute(
+            "SELECT fact_json FROM observations WHERE domain='github' AND check_state='ok'"
+        )
+        assert {json.loads(row[0])["details"][0].rsplit("/", 1)[1] for row in links} == {"1", "2"}
+    now += 601
+    pulls.clear()
+    assert main([*cmd, "1"]) == 0
+    assert json.loads(capsys.readouterr().out)["observations_written"] == 2
