@@ -533,7 +533,7 @@ def _crates_archive_release(host: str, path: str, clean_url: str) -> SourceRelea
     return SourceReleaseEvidence("crates.io", name, ver, clean_url) if parse_semver(ver) else None
 
 
-def _release_from_registry_url(raw_url: str) -> SourceReleaseEvidence | None:
+def release_from_registry_url(raw_url: str) -> SourceReleaseEvidence | None:
     parsed = _split_https_url(raw_url, allow_fragment=True)
     if parsed is None:
         return None
@@ -545,7 +545,7 @@ def _release_from_registry_url(raw_url: str) -> SourceReleaseEvidence | None:
     return None
 
 
-def _release_matches_rpm_version(release: SourceReleaseEvidence, rpm_version: str) -> bool:
+def release_matches_rpm_version(release: SourceReleaseEvidence, rpm_version: str) -> bool:
     if release.ecosystem == "PyPI":
         if _pep440_order(rpm_version, release.version) == 0:
             return True
@@ -598,14 +598,14 @@ def resolve_source_release(
     raw_url = extract_primary_source_url(spec)
     if raw_url is None or spec.version is None:
         return None, None
-    release = _release_from_registry_url(raw_url)
+    release = release_from_registry_url(raw_url)
     if release is None:
         return _go_release_from_source(raw_url, spec.version, expected_identity), None
     # A known conflict is not a missing archive. Never fall back to plain RPM comparison.
     if expected_identity and expected_identity != (release.ecosystem, release.name):
-        verified = release if _release_matches_rpm_version(release, spec.version) else None
+        verified = release if release_matches_rpm_version(release, spec.version) else None
         return verified, "Source0 release identity differs from configured upstream track"
-    if not _release_matches_rpm_version(release, spec.version):
+    if not release_matches_rpm_version(release, spec.version):
         return None, "Source0 release differs from packaged version"
     return release, None
 
@@ -684,17 +684,10 @@ def _same_track_repository(track: VersionTrack, repository: str) -> bool:
     return configured == repository
 
 
-def extract_pinned_commit(
-    spec: SpecFact,
-    track: VersionTrack,
-) -> tuple[str, str, str, str | None, str] | None:
-    """Bind SPEC Source0 commit archive + RPM snapshot suffix to a commit-tracking VersionTrack.
-
-    Never substitutes SpecFact.spec_commit (the packaging repo commit) for upstream source commits.
-    """
-    branch = _track_commit_branch(track)
+def source_snapshot(spec: SpecFact) -> tuple[str, str, str | None, str] | None:
+    """A packaged snapshot exists independently of any branch we choose to watch."""
     raw_url = extract_primary_source_url(spec)
-    if branch is None or raw_url is None or spec.version is None:
+    if raw_url is None or spec.version is None:
         return None
     parsed = _split_https_url(raw_url, allow_fragment=True)
     if parsed is None or not parsed.hostname or "." not in parsed.hostname or "%" in parsed.path:
@@ -705,11 +698,59 @@ def extract_pinned_commit(
         return None
     eff_host, forge, repo_part, commit = matched
     repository = _archive_repository(eff_host, repo_part)
-    if repository is None or not _same_track_repository(track, repository):
+    if repository is None:
         return None
 
     corroborated, packaged_date = _corroborate_snapshot_version(spec.version, commit)
     if not corroborated:
+        return None
+    return repository, commit, packaged_date, forge
+
+
+# Only send public forge coordinates to OSV, never arbitrary SPEC hosts or URL arguments.
+_PUBLIC_GITLAB = frozenset({"gitlab.com", "gitlab.freedesktop.org", "gitlab.matrix.org"})
+_TAG_PATH = re.compile(
+    r"(?P<repo>/[^/]+/[^/]+)/(?:archive/(?:refs/tags/)?|releases/download/(?=[^/]+/))"
+    r"(?P<tag>[a-zA-Z0-9_.+-]{1,200})(?:/[A-Za-z0-9_.+-]+)?" + _EXT_GROUP
+)
+_GITLAB_TAG_PATH = re.compile(
+    r"(?P<repo>/.+?)/-/archive/(?P<tag>[a-zA-Z0-9_.+-]{1,200})" + _FILE_GROUP
+)
+
+
+def source_tag(spec: SpecFact) -> tuple[str, str] | None:
+    """Preserve the actual upstream tag; the RPM version only corroborates it."""
+    url = extract_primary_source_url(spec)
+    parsed = _split_https_url(url, allow_fragment=True) if url else None
+    if not parsed or not spec.version or "%" in parsed.path:
+        return None
+    host = parsed.hostname or ""
+    if host != "github.com" and host not in _PUBLIC_GITLAB:
+        return None
+    pattern = _TAG_PATH if host == "github.com" else _GITLAB_TAG_PATH
+    match = pattern.fullmatch(parsed.path)
+    if not match or not (repo := _archive_repository(host, match["repo"])):
+        return None
+    tag = match["tag"]
+    prefix = tag.removesuffix(spec.version)
+    if (
+        prefix == tag or is_commit_hash(tag) or not spec.version[0].isdigit()
+        or not re.fullmatch(r"(?:[A-Za-z][A-Za-z_-]*-)?v?", prefix)
+    ):
+        return None
+    return repo, tag
+
+
+def extract_pinned_commit(
+    spec: SpecFact,
+    track: VersionTrack,
+) -> tuple[str, str, str, str | None, str] | None:
+    """Comparisons additionally require the configured repository and branch to agree."""
+    branch = _track_commit_branch(track)
+    if not branch or not (snapshot := source_snapshot(spec)):
+        return None
+    repository, commit, packaged_date, forge = snapshot
+    if not _same_track_repository(track, repository):
         return None
     eff_forge = "gitea" if track.source == "gitea" else forge
     return repository, branch, commit, packaged_date, eff_forge

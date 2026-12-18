@@ -35,6 +35,8 @@ from lookout.domains.upstream_version.models import (
     encode_upstream_version_fact,
     evaluate_package_version,
     rpm_vercmp,
+    source_snapshot,
+    source_tag,
     track_registry_identity,
     track_upstream_id,
 )
@@ -330,3 +332,44 @@ def test_custom_nvchecker_source_plugins_contracts(monkeypatch: pytest.MonkeyPat
     assert track_registry_identity(
         "go_proxy", {"url": "https://proxy.golang.com.cn/github.com/!team/!widget/v2/@latest"}
     ) == ("Go", "github.com/Team/Widget/v2")
+
+
+@pytest.mark.parametrize(
+    ("host", "path", "tag"),
+    [
+        ("github.com", "archive/refs/tags/v1.0.0.tar.gz", "v1.0.0"),
+        ("github.com", "archive/1.0.0/a.tar.gz", "1.0.0"),
+        ("github.com", "releases/download/cpp-1.0.0/a.tar.xz", "cpp-1.0.0"),
+        ("gitlab.com", "-/archive/a-1.0.0/a-1.0.0.tar.bz2", "a-1.0.0"),
+    ],
+)
+def test_source_tag_preserves_upstream_spelling(host: str, path: str, tag: str) -> None:
+    url = f"https://{host}/Org/a/{path}#/local.tar.gz"
+    spec = _make_spec(sources=(SpecFileRef(0, url),))
+    assert source_tag(spec) == (f"https://{host}/Org/a", tag)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/o/a/archive/v11.0.0.tar.gz",
+        "https://github.com/o/a/archive/main.tar.gz",
+        "https://github.com/o/a/archive/v1.0.0.tar.gz?token=hidden",
+        "https://hidden@github.com/o/a/archive/1.0.0.zip",
+        "https://github.com/o/../archive/1.0.0.zip",
+        "https://internal.example/o/a/-/archive/1.0.0/x.tar.gz",
+    ],
+)
+def test_source_tag_is_not_a_guess(url: str) -> None:
+    assert source_tag(_make_spec(sources=(SpecFileRef(0, url),))) is None
+
+
+def test_security_source_is_independent_of_comparison_and_rejects_conflicting_targets() -> None:
+    tag = SpecFileRef(0, "https://github.com/o/lib/archive/v1.0.0.tar.gz")
+    sha = SpecFileRef(0, f"https://github.com/o/lib/archive/{_CURRENT_SHA}.tar.gz")
+    assert not source_tag(_make_spec(sources=(tag, sha)))
+    assert not source_tag(_make_spec(sources=(SpecFileRef(1, tag.location),)))
+    spec = _make_spec(version="0+git20261201.123456a", sources=(sha,))
+    snapshot = source_snapshot(spec)
+    assert snapshot and snapshot[1] == _CURRENT_SHA != spec.spec_commit
+    assert not source_snapshot(_make_spec(version="0+git20261201.123456b", sources=(sha,)))
