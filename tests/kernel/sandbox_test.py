@@ -14,9 +14,11 @@ import json
 import os
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
+from lookout.kernel import _sandbox_worker
 from lookout.kernel._sandbox_linux import MIN_LANDLOCK_ABI
 from lookout.kernel.sandbox import (
     MAX_IPC_BLOB_BYTES,
@@ -41,6 +43,34 @@ from lookout.kernel.sandbox import (
 
 def _fixture_bytes(doc: dict[str, object]) -> bytes:
     return json.dumps(doc, separators=(",", ":")).encode("utf-8")
+
+
+def test_parser_identity_uses_rpm_content_not_application_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    macros = tmp_path / "rpm" / "macros.d" / "macros.python"
+    macros.parent.mkdir(parents=True)
+    macros.write_bytes(b"%python3_version 3.14")
+    library = tmp_path / "librpm.so.11"
+    library.write_bytes(b"build-1")
+    monkeypatch.setattr(_sandbox_worker, "dllist", lambda: [str(library)])
+    monkeypatch.setattr(_sandbox_worker, "_RPM_CONFIG_PATHS", (tmp_path / "rpm",))
+
+    identity = _sandbox_worker.parser_digest("6.1")
+    macros.touch()
+    (tmp_path / "rpm" / "brp-strip").write_bytes(b"build-only helper")
+    (tmp_path / "page.html").write_bytes(b"updated")
+    assert _sandbox_worker.parser_digest("6.1") == identity
+    assert _sandbox_worker.parser_digest("6.0") != identity
+    library.write_bytes(b"build-2")
+    rebuilt = _sandbox_worker.parser_digest("6.1")
+    assert rebuilt != identity
+    macros.write_bytes(b"%python3_version 3.15")
+    assert _sandbox_worker.parser_digest("6.1") != rebuilt
+    macros.unlink()
+    macros.symlink_to("missing")
+    with pytest.raises(FileNotFoundError):
+        _sandbox_worker.parser_digest("6.1")
 
 
 def _has_native_linux_librpm_sandbox() -> bool:

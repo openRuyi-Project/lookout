@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 SQL_CHUNK_SIZE: Final[int] = 500
 
 _REQUIRED_SCHEMA: Final[frozenset[tuple[str, str]]] = frozenset(
@@ -63,6 +63,7 @@ _SCHEMA_STATEMENTS: Final[tuple[str, ...]] = (
         git_repo_url        TEXT NOT NULL,
         git_branch          TEXT NOT NULL,
         git_head_commit     TEXT,
+        spec_catalog_digest TEXT,
         obs_api_url         TEXT NOT NULL,
         obs_project         TEXT NOT NULL,
         obs_web_url         TEXT,
@@ -376,6 +377,7 @@ def _inspect_database_state(conn: sqlite3.Connection, db_path: Path) -> bool:
 
 def _verify_required_columns(conn: sqlite3.Connection, db_path: Path) -> None:
     for table, column in (
+        ("streams", "spec_catalog_digest"),
         ("package_projection", "has_active_observation"),
         ("observation_checks", "attempt_fingerprint"),
         ("observation_facts", "fact_json"),

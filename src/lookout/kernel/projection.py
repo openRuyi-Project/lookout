@@ -108,6 +108,7 @@ class SpecInventory:
     previous_head: str | None
     head: str
     names: frozenset[str]
+    usable: bool = True
 
     def __post_init__(self) -> None:
         if self.head != require_token(self.head, "Git HEAD"):
@@ -809,6 +810,22 @@ def read_synced_head(
     return row[0]
 
 
+def read_published_head(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, stream_id: str
+) -> str | None:
+    """Return only a SPEC inventory published under the currently synced rules."""
+    stream = catalog.streams.get(stream_id)
+    if stream is None:
+        return None
+    row = conn.execute(
+        """SELECT git_head_commit FROM streams JOIN meta_state ON meta_state.id = 1
+           WHERE stream_id = ? AND stream_fingerprint = ? AND catalog_digest = ?
+             AND spec_catalog_digest = catalog_digest""",
+        (stream_id, stream.fingerprint, catalog.catalog_digest),
+    ).fetchone()
+    return row[0] if row else None
+
+
 def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: int) -> None:
     if isinstance(publication, (VersionPoll, RequiresEval, UpstreamRequirementsPoll)):
         if read_meta_state(conn).revision != publication.revision:
@@ -818,11 +835,13 @@ def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: 
     if isinstance(publication, SpecInventory):
         if head != publication.previous_head:
             raise StalePublicationError(f"Git HEAD changed for stream {publication.stream_id!r}")
-        if publication.head != publication.previous_head:
-            conn.execute(
-                "UPDATE streams SET git_head_commit = ?, updated_at = ? WHERE stream_id = ?",
-                (publication.head, ts, publication.stream_id),
-            )
+        # HEAD anchors the next incremental pass even when every evaluation failed.
+        digest = publication.catalog.catalog_digest if publication.usable else None
+        conn.execute(
+            "UPDATE streams SET git_head_commit = ?, spec_catalog_digest = ?, updated_at = ? "
+            "WHERE stream_id = ? AND (git_head_commit IS NOT ? OR spec_catalog_digest IS NOT ?)",
+            (publication.head, digest, ts, publication.stream_id, publication.head, digest),
+        )
 
 
 def commit_package_batch(

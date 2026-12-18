@@ -6,15 +6,19 @@
 
 """Isolated python -I persistent worker loop for multi-target RPM SPEC evaluation."""
 
+import hashlib
 import importlib
 import importlib.util
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from ctypes.util import dllist
 from pathlib import Path
 from typing import Any, Final, cast
 
@@ -484,17 +488,61 @@ def _handle_one_request(
         _wipe_directory_children(work_dir)
 
 
+_RPM_CONFIG_PATHS: Final = (Path("/usr/lib/rpm"), Path("/etc/rpm"), Path("/etc/rpmrc"))
+
+
+def _config_files(path: Path) -> Iterator[Path]:
+    # A glob can silently skip unreadable subtrees, giving a partial identity.
+    mode = path.stat().st_mode
+    if stat.S_ISDIR(mode):
+        if path.is_symlink():
+            raise ValueError("unsupported symlinked RPM config directory")
+        for child in path.iterdir():
+            yield from _config_files(child)
+    elif (
+        path.name in ("rpmrc", "platform", "macros")
+        or path.name.startswith("macros.")
+        or path.suffix in (".lua", ".attr")
+    ):
+        if not stat.S_ISREG(mode):
+            raise ValueError("expected a regular RPM configuration file")
+        yield path
+
+
+def parser_digest(rpm_version: str | None) -> str:
+    """Bind the actual loaded parser and system macros, not the whole application image."""
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    if rpm_version is None:
+        return digest.hexdigest()
+    digest.update(b"\0" + rpm_version.encode() + b"\0")
+    files = {p for p in map(Path, dllist()) if p.name.startswith(("librpm", "_rpm."))}
+    if not files:
+        raise RuntimeError("loaded RPM libraries unavailable")
+    for root in _RPM_CONFIG_PATHS:
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            continue
+        files.update(_config_files(root))
+    for path in sorted(files):
+        digest.update(os.fsencode(path) + b"\0")
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
+
+
 def _bootstrap_runtime(
     worker_dir: Path,
     strict_confinement: bool,
     backend: str,
-) -> tuple[Any, dict[str, object]]:
+) -> tuple[Any, dict[str, object], str]:
     rpm_mod: Any = None
     if backend == "librpm":
         rpm_mod = importlib.import_module("rpm")
     elif strict_confinement or backend != "fixture_test":
         raise RuntimeError("unsupported worker backend")
 
+    runtime_digest = parser_digest(None if rpm_mod is None else str(rpm_mod.__version__))
     if strict_confinement:
         linux_mod = _load_linux_confiner()
         attestation: dict[str, object] = linux_mod.confine_linux_worker(worker_dir)
@@ -507,7 +555,7 @@ def _bootstrap_runtime(
             "memory_bytes": 0,
             "process_limit": 0,
         }
-    return rpm_mod, attestation
+    return rpm_mod, attestation, runtime_digest
 
 
 def _read_request_frame(ipc_fd: int) -> tuple[dict[str, Any], bytes] | None:
@@ -544,13 +592,18 @@ def main() -> int:
     work_dir.mkdir(exist_ok=True)
 
     try:
-        rpm_mod, attestation = _bootstrap_runtime(worker_dir, strict_confinement, backend)
+        rpm_mod, attestation, runtime_digest = _bootstrap_runtime(
+            worker_dir, strict_confinement, backend
+        )
     except Exception:
         _send_json_frame(ipc_fd, {"ready": False, "error": "native SPEC sandbox unavailable"})
         os.close(ipc_fd)
         return 1
 
-    _send_json_frame(ipc_fd, {"ready": True, "error": None, "attestation": attestation})
+    _send_json_frame(
+        ipc_fd,
+        {"ready": True, "attestation": attestation, "runtime_digest": runtime_digest},
+    )
     try:
         for _ in range(max_requests):
             frame = _read_request_frame(ipc_fd)

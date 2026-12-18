@@ -46,6 +46,18 @@ def test_empty_packages_and_status_only_awaiting_metadata_issue_zero_requests(
     assert obs_env.obs.requests == []
 
 
+def test_status_tick_expires_separately_from_its_inventory(obs_env: ObsTestEnv) -> None:
+    obs_env.seed_successful_hub()
+    obs_env.collect(now=100)
+    assert obs_env.read_obs_row("hub")["stale_at"] == 400
+    obs_env.collect(now=300, status_only=True)
+    assert obs_env.read_obs_row("hub")["stale_at"] == 600
+    obs_env.obs.requests.clear()
+    expired = obs_env.collect(now=3700, status_only=True)
+    assert expired.awaiting_metadata and expired.commit_result is None
+    assert obs_env.obs.requests == []
+
+
 def _seed_builds(obs_env: ObsTestEnv) -> None:
     obs_env.seed_spec_packages(
         [

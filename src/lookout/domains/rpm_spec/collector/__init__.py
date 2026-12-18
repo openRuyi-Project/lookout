@@ -54,6 +54,7 @@ from lookout.kernel.projection import (
     SpecInventory,
     StalePublicationError,
     commit_package_batch,
+    read_published_head,
     read_synced_head,
 )
 from lookout.kernel.sandbox import (
@@ -304,6 +305,7 @@ def _compute_env_digest(
             "changelog_limit": changelog_limit,
             # Identical blobs do not establish the provenance of a Git changelog.
             "source": (stream.git_repo_url, stream.git_branch),
+            "runtime_digest": sandbox.runtime_digest,
             "backend": sandbox.config.backend,
             "strict_confinement": sandbox.config.strict_confinement,
             "targets": [
@@ -931,18 +933,21 @@ def collect_stream_specs(
     )
 
     pruned_count = len(stored.keys() - authoritative_names)
-    head_changed = head_commit != prior_head
+    usable = failed_count + retry_pending < len(authoritative_names)
     all_obs = (*eval_obs, *revalidated_obs)
 
     commit_res: ProjectionCommitResult | None = None
-    if sources_out or all_obs or pruned_count > 0 or head_changed:
+    if (
+        sources_out or all_obs or pruned_count or head_commit != prior_head
+        or (usable and read_published_head(conn, catalog, stream_id) is None)
+    ):
         try:
             commit_res = commit_package_batch(
                 conn,
                 sources=sources_out,
                 observations=all_obs,
                 publication=SpecInventory(
-                    stream_id, catalog, prior_head, head_commit, authoritative_names
+                    stream_id, catalog, prior_head, head_commit, authoritative_names, usable=usable
                 ),
                 now=run.ts,
             )

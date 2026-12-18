@@ -45,6 +45,7 @@ from lookout.kernel.projection import (
     UpstreamRequirementsPoll,
     VersionPoll,
     commit_package_batch,
+    read_published_head,
     read_synced_head,
 )
 from lookout.kernel.query import (
@@ -105,6 +106,7 @@ __all__ = [
     "query_due_dependency_checks",
     "query_packages",
     "read_meta_state",
+    "read_published_head",
     "read_synced_head",
     "read_tx",
     "reconcile_meta_watermarks",

@@ -434,7 +434,7 @@ def test_watch_renewal_outage_and_recovery(
         assert recovered and recovered.watches[0].stale_at == 7420
 
 
-def test_rebinding_during_probe_cannot_publish_old_results(
+def test_catalog_change_during_probe_cannot_publish_old_results(
     fixture_catalog_dir: Path, tmp_path: Path
 ) -> None:
     overlay = tmp_path / "lookout.toml"
@@ -450,7 +450,7 @@ def test_rebinding_during_probe_cannot_publish_old_results(
 
         def rebind(*args: object, **kwargs: object) -> dict[str, TrackProbeOutcome]:
             assert not db.in_transaction
-            overlay.write_text('[streams.creek]\ngit_branch="replacement"\n', encoding="utf-8")
+            overlay.write_text('[streams.creek]\ndisplay_name="replacement"\n', encoding="utf-8")
             manager.reload_if_changed()
             sync_catalog_streams(db, manager.current)
             return {"openssl": TrackProbeOutcome(evidence=ev)}
@@ -462,7 +462,6 @@ def test_rebinding_during_probe_cannot_publish_old_results(
             collect_upstream_versions(db, catalog, runner, now=20)
         assert not db.execute("SELECT 1 FROM upstream_evidence").fetchone()
         assert _read_version_fact(db, "creek", "openssl") is None
-        collect_upstream_versions(db, manager.current, runner, now=21)
         assert not runner.calls
 
 

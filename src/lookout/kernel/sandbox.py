@@ -648,11 +648,28 @@ class SandboxPool:
         self._lock = threading.Lock()
         self._next_generation = 0
         self._closed = False
+        self._runtime_digest: str | None = None
 
     @property
     def config(self) -> SandboxConfig:
         """Return the immutable SandboxConfig governing this pool."""
         return self._config
+
+    @property
+    def runtime_digest(self) -> str:
+        """Warm the pool before deciding whether cached SPEC facts are still usable."""
+        with self._slots:
+            self._release_worker(self._checkout_worker(), reusable=True)
+        assert self._runtime_digest is not None
+        return self._runtime_digest
+
+    def _pin_runtime(self, digest: object) -> None:
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+            raise SandboxUnavailableError("missing SPEC parser identity")
+        with self._lock:
+            if self._runtime_digest is not None and self._runtime_digest != digest:
+                raise SandboxUnavailableError("SPEC parser changed during collection")
+            self._runtime_digest = digest
 
     def close(self) -> None:
         """Terminate all idle workers and reject future evaluate() calls."""
@@ -732,6 +749,7 @@ class SandboxPool:
             att = _parse_attestation(
                 hello.get("attestation"), strict=self._config.strict_confinement
             )
+            self._pin_runtime(hello.get("runtime_digest"))
             return _WorkerHandle(
                 generation=generation,
                 process=proc,

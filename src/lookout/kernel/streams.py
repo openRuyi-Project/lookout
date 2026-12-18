@@ -49,11 +49,18 @@ def _stored_targets(
     conn: sqlite3.Connection, stream: StreamConfig
 ) -> tuple[bool, dict[str, dict[str, str]]]:
     row = conn.execute(
-        "SELECT obs_api_url, obs_project, targets_json FROM streams WHERE stream_id = ?",
+        "SELECT git_repo_url, git_branch, obs_api_url, obs_project, targets_json "
+        "FROM streams WHERE stream_id = ?",
         (stream.stream_id,),
     ).fetchone()
     if row is None:
         return False, {}
+    # A hot-reloaded reader can see a new source before the first writer does.
+    source = row["git_repo_url"], row["git_branch"]
+    if source != (stream.git_repo_url, stream.git_branch) and conn.execute(
+        "SELECT 1 FROM packages WHERE stream_id = ? LIMIT 1", (stream.stream_id,)
+    ).fetchone():
+        raise StorageError(f"{stream.stream_id!r}: cannot rebind Git source; use a new stream_id")
     same_service = (
         row["obs_api_url"].rstrip("/") == stream.obs_api_url.rstrip("/")
         and row["obs_project"] == stream.obs_project
@@ -180,6 +187,7 @@ def sync_catalog_streams(
                         THEN streams.git_head_commit
                         ELSE NULL
                     END,
+                    spec_catalog_digest = NULL,
                     obs_api_url = excluded.obs_api_url,
                     obs_project = excluded.obs_project,
                     obs_web_url = excluded.obs_web_url,

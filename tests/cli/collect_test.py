@@ -25,6 +25,7 @@ from lookout.kernel import (
     CapabilitySpec,
     ObservationWrite,
     PackageSourceWrite,
+    StorageError,
     commit_package_batch,
     open_reader,
     open_writer,
@@ -233,17 +234,83 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
         curl_page = query_packages(reader, stream_id="creek", q="curl", filters=EMPTY_FILTERS)
         assert curl_page.items[0].requires_state == "unmet"
 
-    # Same rows, different source: an offline branch has not authorized these names.
+    with closing(open_writer(db_path)) as writer:
+        enqueue_dirty_capabilities(writer, {("creek", "libssl.so.3", "rva23")}, 201)
+    tick = run(manager, obs_status_only=True)
+    evaluated = tick.streams[0].requires
+    assert not tick.has_stage_error and tick.drained_dirty_packages == 1
+    assert evaluated and evaluated.revalidated_packages == 1
+
+    # Matching Git HEAD is not a successful SPEC publication under new macros.
     obs.requests.clear()
     ver_runner.calls.clear()
     overlay.write_text(
-        overlay.read_text(encoding="utf-8").replace('"main"', '"next"'), encoding="utf-8"
+        overlay.read_text(encoding="utf-8").replace(
+            "spec_macro_packages = []", 'spec_macro_packages = ["macros"]'
+        ),
+        encoding="utf-8",
     )
-    stage = run(CatalogManager(fixture_catalog_dir, overlay)).streams[0]
+    changed = CatalogManager(fixture_catalog_dir, overlay)
+    stage = run(changed).streams[0]
     assert stage.rpm_spec_error and stage.obs_build is None and stage.obs_build_error
     assert stage.upstream_version is None and stage.upstream_version_error
     assert stage.requires is None and stage.requires_error
+    with pytest.raises(StorageError, match="no published SPEC inventory"):
+        run(changed, obs_status_only=True)
     assert obs.requests == [] and ver_runner.calls == []
+
+
+def test_obs_tick_uses_published_inventory_and_skips_a_busy_writer(
+    fixture_catalog_dir: Path,
+    tmp_path: Path,
+    obs: FakeObsServer,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    origin = tmp_path / "origin"
+    _seed_origin(origin)
+    db = tmp_path / "creek.db"
+    overlay = tmp_path / "cli.toml"
+    _write_test_overlay(overlay, db_path=db, data_dir=tmp_path / "data", git_origin=origin)
+    manager = CatalogManager(fixture_catalog_dir, overlay)
+    tick = partial(collect_once, obs_status_only=True, obs_client_factory=lambda _: obs)
+    with pytest.raises(StorageError, match="full collection first"):
+        tick(manager)
+    assert not db.exists() and not list(tmp_path.glob("*.collect.lock"))
+
+    args = ["collect", "--catalog-dir", str(fixture_catalog_dir), "--overlay", str(overlay)]
+
+    def during_full_pass(_path: str) -> None:
+        obs.on_get = None
+        assert main([*args, "--obs-status-only"]) == 75
+        assert "collection in progress" in capsys.readouterr().err
+
+    obs.on_get = during_full_pass
+    first = collect_once(
+        manager,
+        sandbox_factory=_fixture_sandbox,
+        obs_client_factory=lambda _: obs,
+        version_runner_factory=_StubVersionRunner,
+    )
+    assert not first.has_stage_error and obs.on_get is None
+    origin.rename(tmp_path / "offline")
+    obs.requests.clear()
+    obs.set_status("rva23", "openssl", "succeeded")
+    stage = tick(manager).streams[0]
+    assert not stage.has_stage_error
+    assert stage.obs_build and stage.obs_build.updated_packages == 1
+    assert stage.requires is not None
+    assert stage.rpm_spec is stage.upstream_version is stage.upstream_requirements is None
+    assert obs.requests == ["/build/openruyi/_result"]
+
+    with closing(open_reader(db)) as reader:
+        before = read_meta_state(reader)
+        overlay.write_text(
+            overlay.read_text(encoding="utf-8").replace('"main"', '"other"'), encoding="utf-8"
+        )
+        with pytest.raises(StorageError):
+            tick(CatalogManager(fixture_catalog_dir, overlay))
+        assert read_meta_state(reader) == before
+        assert len(obs.requests) == 1
 
 
 def test_cli_distinguishes_build_failure_from_collection_failure(
@@ -303,7 +370,13 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
     obs.fail_substrings.clear()
     write_repo_files(origin, {"SPECS/openssl/openssl.spec": b"broken"})
     run_git(origin, "commit", "-qam", "Break SPEC")
-    assert invoke(1)["rpm_spec"]["failed_packages"] == 1
+    obs.requests.clear()
+    broken = invoke(1)
+    assert broken["rpm_spec"]["failed_packages"] == 1
+    assert broken["obs_build"] is broken["upstream_version"] is broken["requires"] is None
+    with pytest.raises(StorageError):
+        collect_once(CatalogManager(fixture_catalog_dir, overlay), obs_status_only=True)
+    assert not obs.requests
     pending = invoke(1)["rpm_spec"]
     assert pending["evaluated_packages"] == pending["skipped_fresh_packages"] == 0
     assert pending["retry_pending_packages"] == 1

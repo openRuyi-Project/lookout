@@ -15,7 +15,7 @@ See [architecture.md](architecture.md) for package import boundaries and [config
 
 ### WAL Files and Directory Permissions
 
-`open_writer()` configures SQLite in Write-Ahead Logging (`WAL`) mode (`SCHEMA_VERSION = 1`).
+`open_writer()` configures SQLite in Write-Ahead Logging (`WAL`) mode (`SCHEMA_VERSION = 3`).
 A live database uses three sibling files in the same parent directory:
 
 * `<db_path>`: Primary SQLite database file.
@@ -34,10 +34,10 @@ Rejected files leave the primary `<db_path>` bytes untouched (and keep `journal_
 
 | Database State on Disk | `open_writer(db_path)` | `open_reader(db_path)` |
 | :--- | :--- | :--- |
-| Missing file or `0`-byte empty file (`user_version = 0`, no tables) | Creates parent directories, switches to `WAL`, initializes Schema v1, sets `revision = 0`. | Raises `StorageError`. |
+| Missing file or `0`-byte empty file (`user_version = 0`, no tables) | Creates parent directories, switches to `WAL`, initializes Schema v3, sets `revision = 0`. | Raises `StorageError`. |
 | Non-empty file with `user_version = 0` and foreign tables | Raises `StorageError` without modifying `<db_path>` bytes or `journal_mode`. | Raises `StorageError`. |
-| `PRAGMA user_version != 1`, missing required tables or the `observations` view, missing `package_projection.has_active_observation`, `observation_checks.attempt_fingerprint` or `observation_facts.fact_json`, or missing required capability index names (`idx_capabilities_providers` and `idx_capabilities_consumers` partial indexes, plus `idx_capabilities_pkg`) | Raises `StorageError` without modifying `<db_path>` bytes. | Raises `StorageError`. |
-| Initialized Schema v1 database | Opens `WAL` writer (`synchronous = NORMAL`, `foreign_keys = ON`, `trusted_schema = OFF`). | Opens read-only connection (`mode=ro`, `query_only = ON`, `trusted_schema = OFF`). |
+| `PRAGMA user_version != 3`, missing required tables or the `observations` view, missing `streams.spec_catalog_digest`, `package_projection.has_active_observation`, `observation_checks.attempt_fingerprint` or `observation_facts.fact_json`, or missing required capability index names (`idx_capabilities_providers` and `idx_capabilities_consumers` partial indexes, plus `idx_capabilities_pkg`) | Raises `StorageError` without modifying `<db_path>` bytes. | Raises `StorageError`. |
+| Initialized Schema v3 database | Opens `WAL` writer (`synchronous = NORMAL`, `foreign_keys = ON`, `trusted_schema = OFF`). | Opens read-only connection (`mode=ro`, `query_only = ON`, `trusted_schema = OFF`). |
 
 Reopening an initialized writer runs [SQLite planner maintenance](https://www.sqlite.org/pragma.html#pragma_optimize).
 It skips lock contention and does not advance the business revision.
@@ -47,9 +47,9 @@ import and during idle maintenance. Never run this in the page reader.
 ### Upgrading a development database
 
 The writer requires SQLite JSON functions and FTS5 with the trigram tokenizer.
-An earlier pre-release v1 file with an **observations table** is incompatible,
-even though its version number matches. Readers, writers and the backup helper
-reject it. There is no automatic migration or destructive rebuild.
+Schema v3 adds nullable `streams.spec_catalog_digest`. A v2 HEAD cannot attest
+which rules produced the inventory. Readers, writers and the backup helper
+reject older files. There is no automatic migration or destructive rebuild.
 
 Before switching, use the **old** release to take and verify a backup. Stop both
 processes and retain the old database and its sidecars. Start the new writer on a
@@ -62,6 +62,13 @@ To roll back, restore the old binaries and their matching database together.
 
 ### Creating an Online Snapshot
 
+Use `lookout backup --catalog-dir catalog/openruyi --overlay web.toml --directory /backups`
+for a timestamped file, or `--output /backups/before-upgrade.sqlite3`. Use the
+token-free overlay and a separate existing directory. Verify by opening a
+**disposable copy** with `open_reader`, comparing revision and inventory counts
+against the snapshot, and exercising a known filtered query before promotion.
+Never restore over a live database or reuse WAL sidecars from another snapshot.
+
 Never copy `<db_path>` alone with `cp` or `rsync` while a writer runs.
 Copying the main file without a matching `<db_path>-wal` state produces a corrupt or truncated database.
 
@@ -69,7 +76,7 @@ Use `backup_database(source_path, output_path, timeout_sec=30.0)` to capture a v
 
 1. Refuses to overwrite `output_path` if any file or dangling symlink exists at that path.
 2. Copies pages from `source_path` (`?mode=ro`) into a sibling `.snapshot-*.tmp` file in `output_path.parent`.
-3. Runs `PRAGMA integrity_check` and Schema v1 verification under the `timeout_sec` deadline.
+3. Runs `PRAGMA integrity_check` and Schema v3 verification under the `timeout_sec` deadline.
 4. Calls `fsync` on the temporary file, publishes `output_path` atomically via `os.link()`, removes the temporary link, and `fsync`s `output_path.parent`.
 
 Run this command from the repository root to verify live write, online snapshot isolation, and dynamic staleness:
@@ -188,7 +195,7 @@ authority over the database. It is not an ordered script of edits.
 
 ### Stream Sync and Inventory Isolation
 
-* **Stream preservation and target lifecycle**: `sync_catalog_streams(conn, catalog, prune_missing=False)` updates active streams idempotently, preserves `streams.git_head_commit` unless `git_repo_url` or `git_branch` changes, and retains rows for temporarily disabled streams. On an existing stream, `sync_catalog_streams()` raises `StorageError` (rolling back `revision`) if a `target_id` changes its `architecture` (allocate a new `target_id` instead) or if a previously removed `target_id` is re-enabled while uncleaned `(stream_id, target_id)` rows still exist in `package_capabilities` or `package_builds`. Passing `prune_missing=True` deletes absent streams (`ON DELETE CASCADE` plus `trg_packages_fts_delete` cleans child rows and `package_fts`) and reconciles `meta_state.dirty_count` and `meta_state.next_stale_at`.
+* **Stream preservation and target lifecycle**: `sync_catalog_streams(conn, catalog, prune_missing=False)` updates active streams idempotently, rejects changes to `git_repo_url` or `git_branch` on a populated stream (allocate a new ID), and retains rows for temporarily disabled streams. On an existing stream, `sync_catalog_streams()` raises `StorageError` (rolling back `revision`) if a `target_id` changes its `architecture` (allocate a new `target_id` instead) or if a previously removed `target_id` is re-enabled while uncleaned `(stream_id, target_id)` rows still exist in `package_capabilities` or `package_builds`. Passing `prune_missing=True` deletes absent streams (`ON DELETE CASCADE` plus `trg_packages_fts_delete` cleans child rows and `package_fts`) and reconciles `meta_state.dirty_count` and `meta_state.next_stale_at`.
 * **Target ownership**: Source writes never delete builds. Build writes never replace SPEC metadata or capabilities. Local `PackageBuildWrite` defaults to a patch. A full snapshot uses `replace_all_targets=True`. Identical target states alone cause no build writes, projection rebuilds or dependency invalidations.
 * **`PackageSourceWrite` capability completeness** (`CapabilitySpec.target_id` always binds an explicit concrete build target; identical target profiles share evaluation in `SandboxPool` without collapsing persisted target identities):
 
@@ -318,7 +325,25 @@ checks the revision under the lock. An intervening writer aborts the pass. Earli
 batches remain committed. Retry from a new scan, not the old provider cache.
 The detail view labels a due verdict as pending. A changed consumer SPEC commit
 or a failed attempt on different input also removes the old verdict from the
-satisfied/unmet filters without erasing the last dependency fact.
+satisfied/unmet/conflict filters without erasing the last dependency fact.
+
+### Publication and collection clocks
+
+`sync_catalog_streams` records the requested configuration, not a collection.
+`git_head_commit` anchors incremental work; it can survive a rules change.
+Only the SPEC inventory transaction records `spec_catalog_digest` alongside HEAD;
+an all-failed or all-deferred pass clears the digest. A new catalog can therefore
+require a pass on every active stream, even if no SPEC needs parsing.
+`read_published_head` also verifies the current catalog and stream bindings.
+This proves neither that the most recent fetch succeeded nor that other domains
+have caught up. Check the matching run report and deadlines separately.
+
+The CLI holds a per-database advisory lock across planning, network calls and
+publication. Use one canonical path and a local filesystem. The full pass waits;
+`collect --obs-status-only` skips a busy writer (exit 75), never syncs rules,
+requires a published inventory and usable OBS project metadata, and reevaluates
+local dependencies after draining invalidations. Status expires in 300 seconds;
+project and history evidence have independent 3,600-second lifetimes.
 
 ## 5. Read Queries, Facets, and Staleness Clock
 
@@ -361,9 +386,18 @@ Because a package can be both `error` (`degraded`) and `stale`, and unprobed pac
 * At fixed revision, the greatest expired listing deadline identifies the entire
   expired prefix. Detail validators also depend on the stale domains and current
   OBS source match. Both include tab order because the catalog digest ignores it.
-* Normal links and forms need no JavaScript. A client sending `HX-Request: true`
-  receives the results fragment, except on history restore. The distribution does
-  not bundle an htmx client.
+* Links and forms return full pages without JavaScript. The matrix and detail
+  JSON include `inventory_published`. Status withholds the public stream
+  fingerprint and HEAD until publication. Its shared probe failures count
+  cache keys, not packages; diagnostics are classified rather than echoed.
+* `GET /api/v1/worklist` applies matrix filters and sorting without pagination
+  in one read transaction. The JSON includes stream, targets, HEAD, catalog
+  digest, revision, sampling time and public rows. A stale requested `revision`
+  returns 409, unpublished inventory 503, more than 10,000 matches 422. A
+  revision pins writes, not time: expiration is evaluated at download time.
+* RPM `unmet` means a gap in declared SPEC providers, not a failed build.
+  `conflict` means confirmed declarations have incompatible constraints.
+  Both count toward the collector's aggregate `unmet_packages`.
 
 ## PyPI release comparison
 

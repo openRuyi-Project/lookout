@@ -7,12 +7,14 @@
 """Publish SPEC inventories, OBS results, upstream probes, and direct dependency checks."""
 
 import argparse
+import fcntl
 import hashlib
 import json
+import os
 import sqlite3
 import sys
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, closing
+from collections.abc import Callable, Generator, Sequence
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
@@ -51,9 +53,10 @@ from lookout.domains.upstream_version.collector import (
 )
 from lookout.kernel import (
     StorageError,
+    open_reader,
     open_writer,
     read_meta_state,
-    read_synced_head,
+    read_published_head,
     sync_catalog_streams,
 )
 from lookout.kernel.sandbox import SandboxError, SandboxPool
@@ -66,10 +69,10 @@ class StreamCollectReport:
     """Per-stream SPEC, OBS, upstream version, and dependency stage outcomes."""
 
     stream_id: str
-    rpm_spec: SpecCollectionSummary | None
-    rpm_spec_error: str | None
-    obs_build: ObsCollectionSummary | None
-    obs_build_error: str | None
+    rpm_spec: SpecCollectionSummary | None = None
+    rpm_spec_error: str | None = None
+    obs_build: ObsCollectionSummary | None = None
+    obs_build_error: str | None = None
     upstream_version: VersionCollectionSummary | None = None
     upstream_version_error: str | None = None
     requires: RequiresCollectionSummary | None = None
@@ -140,45 +143,57 @@ def select_target_streams(
     return tuple(catalog.streams[sid] for sid in ids)
 
 
-def _collect_one_stream(
+def _collect_spec(
     writer: sqlite3.Connection,
     catalog: ResolvedCatalog,
     stream: StreamConfig,
     data_dir: Path,
     sandbox: SandboxPool,
-    obs_client_factory: Callable[[str], ObsTransport],
 ) -> StreamCollectReport:
     sid = stream.stream_id
     # Branches share Git objects, never their publication checkpoints.
     repo = data_dir / "git" / (hashlib.sha256(stream.git_repo_url.encode()).hexdigest() + ".git")
     spec = None
-    spec_error = None
+    error = None
     try:
         spec = collect_stream_specs(writer, catalog, sid, repo, sandbox, fetch_remote=True)
-        if spec.failed_packages + spec.retry_pending_packages == spec.authoritative_packages:
-            spec_error = "all SPEC evaluations failed or are waiting for retry"
     except (SpecCollectError, SandboxError) as err:
-        spec_error = str(err)
-        # Only a previously published source permits OBS or version checks on old names.
-        if read_synced_head(writer, catalog, sid) is None:
-            skipped = "skipped: no published inventory for this Git source"
-            return StreamCollectReport(
-                sid,
-                None,
-                spec_error,
-                None,
-                skipped,
-                upstream_version_error=skipped,
-                requires_error=skipped,
-                upstream_requirements_error=skipped,
-            )
+        error = str(err)
 
+    # A Git outage can reuse a published inventory, but not under changed rules.
+    if read_published_head(writer, catalog, sid) is not None:
+        return StreamCollectReport(sid, spec, error)
+    skipped = "skipped: no published inventory for this catalog"
+    return StreamCollectReport(
+        sid,
+        spec,
+        error or "no usable SPEC inventory published",
+        obs_build_error=skipped,
+        upstream_version_error=skipped,
+        requires_error=skipped,
+        upstream_requirements_error=skipped,
+    )
+
+
+def _collect_obs(
+    writer: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    report: StreamCollectReport,
+    obs_client_factory: Callable[[str], ObsTransport],
+    *,
+    status_only: bool,
+) -> StreamCollectReport:
+    if report.obs_build_error is not None:
+        return report
+    sid = report.stream_id
     obs = None
     obs_error = None
     try:
-        client = obs_client_factory(stream.obs_api_url)
-        obs = collect_stream_obs(writer, catalog, sid, client)
-        if (
+        client = obs_client_factory(catalog.streams[sid].obs_api_url)
+        obs = collect_stream_obs(writer, catalog, sid, client, status_only=status_only)
+        if obs.awaiting_metadata:
+            obs_error = "no usable OBS metadata; run a full collection first"
+        elif (
             obs.total_packages
             and obs.failed_packages + obs.retry_pending_packages == obs.total_packages
         ):
@@ -187,7 +202,7 @@ def _collect_one_stream(
         obs_error = str(err)
     except ValueError:
         obs_error = "invalid OBS client configuration or stored evidence"
-    return StreamCollectReport(sid, spec, spec_error, obs, obs_error)
+    return replace(report, obs_build=obs, obs_build_error=obs_error)
 
 
 def _attach_upstream_versions(
@@ -275,38 +290,83 @@ def _attach_upstream_requirements(
     )
 
 
+class _CollectorBusy(RuntimeError):
+    """A minute tick must not queue behind a long inventory refresh."""
+
+
+@contextmanager
+def _collection_writer(
+    db: Path,
+    catalog: ResolvedCatalog,
+    targets: Sequence[StreamConfig],
+    *,
+    status_only: bool,
+) -> Generator[sqlite3.Connection]:
+    # SQLite only serializes individual transactions, not the requests between them.
+    # Never unlink the shared lock inode: another process may already be waiting on it.
+    db = db.resolve()
+    if status_only:
+        try:
+            db.stat()
+        except FileNotFoundError as err:
+            raise StorageError(f"{db}: no inventory database; run a full collection first") from err
+    else:
+        db.parent.mkdir(parents=True, exist_ok=True)
+    with Path(f"{db}.collect.lock").open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if status_only else 0))
+        except BlockingIOError as err:
+            raise _CollectorBusy("skipped OBS status poll: collection in progress") from err
+        if status_only:
+            # The fast path must not bootstrap a database or advance catalog watermarks.
+            with closing(open_reader(db)) as reader:
+                for stream in targets:
+                    if read_published_head(reader, catalog, stream.stream_id) is None:
+                        raise StorageError(f"{stream.stream_id}: no published SPEC inventory")
+        with closing(open_writer(db)) as writer:
+            yield writer
+
+
 def collect_once(
     manager: CatalogManager,
     *,
     streams: Sequence[str] | None = None,
+    obs_status_only: bool = False,
     sandbox_factory: Callable[[], AbstractContextManager[SandboxPool]] = SandboxPool,
     obs_client_factory: Callable[[str], ObsTransport] = UrllibObsClient,
     version_runner_factory: Callable[[], TrackRunner] = NvcheckerRunner,
 ) -> CollectRunReport:
-    """Synchronize catalog streams, run SPEC, OBS, and version passes, and drain dirty edges."""
+    """Run the complete pipeline or poll OBS statuses and refresh local dependents."""
     catalog = manager.current
     settings = manager.settings
     targets = select_target_streams(catalog, streams)
 
-    with closing(open_writer(settings.db_path)) as writer:
-        sync_catalog_streams(writer, catalog)
-        with sandbox_factory() as sandbox:
-            initial_reports = tuple(
-                _collect_one_stream(
-                    writer, catalog, stream, settings.data_dir, sandbox, obs_client_factory
+    with _collection_writer(
+        settings.db_path, catalog, targets, status_only=obs_status_only
+    ) as writer:
+        if obs_status_only:
+            reports = tuple(StreamCollectReport(t.stream_id) for t in targets)
+        else:
+            sync_catalog_streams(writer, catalog)
+            with sandbox_factory() as sandbox:
+                reports = tuple(
+                    _collect_spec(writer, catalog, stream, settings.data_dir, sandbox)
+                    for stream in targets
                 )
-                for stream in targets
-            )
-        reports = _attach_upstream_versions(
-            writer,
-            catalog,
-            initial_reports,
-            version_runner_factory,
-            settings.github_token,
+        reports = tuple(
+            _collect_obs(writer, catalog, r, obs_client_factory, status_only=obs_status_only)
+            for r in reports
         )
-        drained = drain_pending_requires(writer)
-        reports = _attach_requires(writer, catalog, reports)
-        reports = _attach_upstream_requirements(writer, catalog, reports)
+        if not obs_status_only:
+            reports = _attach_upstream_versions(
+                writer, catalog, reports, version_runner_factory, settings.github_token
+            )
+        drained = 0
+        if any(r.requires_error is None for r in reports):
+            drained = drain_pending_requires(writer)
+            reports = _attach_requires(writer, catalog, reports)
+        if not obs_status_only:
+            reports = _attach_upstream_requirements(writer, catalog, reports)
         meta = read_meta_state(writer)
 
     return CollectRunReport(
@@ -320,7 +380,10 @@ def collect_once(
 def run(manager: CatalogManager, args: argparse.Namespace) -> int:
     """Execute one CLI collection pass and print a JSON summary to stdout."""
     try:
-        report = collect_once(manager, streams=args.streams)
+        report = collect_once(manager, streams=args.streams, obs_status_only=args.obs_status_only)
+    except _CollectorBusy as err:
+        print(err, file=sys.stderr)
+        return os.EX_TEMPFAIL
     except (StorageError, sqlite3.Error, OSError) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
@@ -350,5 +413,10 @@ def configure_parser(parser: argparse.ArgumentParser) -> None:
         default=None,
         metavar="STREAM",
         help="Collect only the named stream (repeatable; defaults to all active streams)",
+    )
+    parser.add_argument(
+        "--obs-status-only",
+        action="store_true",
+        help="Refresh OBS build statuses and local dependencies on a published inventory",
     )
     parser.set_defaults(handler=run)

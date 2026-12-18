@@ -407,7 +407,7 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
             == 1
         )
 
-        # Updating non-Git metadata preserves git_head_commit; changing git_branch invalidates it.
+        # Updating non-Git metadata preserves git_head_commit; populated streams cannot be rebound.
         renamed_creek = replace(shipped_catalog.streams["creek"], display_name="openRuyi Dev")
         renamed_catalog = assemble_resolved_catalog(
             MappingProxyType({"creek": renamed_creek}),
@@ -431,16 +431,17 @@ def test_sync_streams_preserves_target_order_git_head_and_cascades_fts_on_prune(
             shipped_catalog.tracks,
             shipped_catalog.track_options,
         )
-        sync_catalog_streams(writer, rebranched_catalog, now=238, prune_missing=False)
-        rebranched_row = writer.execute(
-            "SELECT git_branch, git_head_commit FROM streams WHERE stream_id = 'creek'"
-        ).fetchone()
-        assert rebranched_row["git_branch"] == "next-test"
-        assert rebranched_row["git_head_commit"] is None
+        before = read_meta_state(writer)
+        with pytest.raises(StorageError, match="cannot rebind Git source"):
+            sync_catalog_streams(writer, rebranched_catalog, now=238, prune_missing=True)
+        assert read_meta_state(writer) == before
+        assert writer.execute(
+            "SELECT git_head_commit FROM streams WHERE stream_id = 'creek'"
+        ).fetchone()[0] == "abc1234"
 
         # Explicit prune_missing=True cascades deletion across relational tables and package_fts,
         # and reconciles derived meta_state(dirty_count, next_stale_at) with surviving creek rows.
-        sync_catalog_streams(writer, rebranched_catalog, now=240, prune_missing=True)
+        sync_catalog_streams(writer, renamed_catalog, now=240, prune_missing=True)
         for table in ("observation_checks", "observation_facts", "package_builds", "package_fts"):
             remaining = writer.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             assert remaining == 0, f"expected {table} to be empty after cascade"

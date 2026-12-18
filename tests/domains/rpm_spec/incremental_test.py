@@ -7,7 +7,10 @@
 """Incremental Git bare-clone sync, macro invalidation, pruning, and consensus tests."""
 
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
+
+import pytest
 
 from lookout.kernel import (
     EMPTY_FILTERS,
@@ -15,6 +18,8 @@ from lookout.kernel import (
     commit_package_batch,
     query_packages,
     read_meta_state,
+    read_published_head,
+    sandbox,
 )
 from tests.domains.rpm_spec.conftest import SpecTestEnv, fixture_spec_bytes
 
@@ -220,6 +225,29 @@ def test_incremental_package_update_macro_invalidation_and_authoritative_pruning
     assert after_prune.items[0].reverse_dep_count == 0
 
 
+def test_parser_update_invalidates_fresh_facts_but_cannot_split_one_run(
+    spec_env: SpecTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
+    spec_env.commit("Unchanged SPEC")
+    cfg = replace(spec_env.pool.config, max_requests_per_worker=1)
+    worker = spec_env.tmp_path / "_sandbox_worker.py"
+    script = Path(sandbox.__file__).with_name(worker.name).read_bytes()
+    worker.write_bytes(script)
+    monkeypatch.setattr(sandbox, "__file__", str(spec_env.tmp_path / "sandbox.py"))
+    with sandbox.SandboxPool(cfg) as pool:
+        spec_env.pool = pool
+        assert spec_env.collect(now=100).evaluated_packages == 1
+        worker.write_bytes(script + b"\n# parser revision\n")
+        with pytest.raises(sandbox.SandboxUnavailableError, match="parser changed"):
+            spec_env.collect(now=101)
+
+    with sandbox.SandboxPool(cfg) as pool:
+        spec_env.pool = pool
+        assert spec_env.collect(now=102).evaluated_packages == 1
+        assert spec_env.collect(now=103).skipped_fresh_packages == 1
+
+
 def test_changelog_depth_changes_the_fact_but_poll_intervals_do_not(spec_env: SpecTestEnv) -> None:
     spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
     commit = spec_env.commit("Add ripgrep")
@@ -305,39 +333,29 @@ def test_patch_evidence_follows_declared_paths_not_shared_git_blobs(spec_env: Sp
     assert spec_env.fact("b").patch_cves == ("CVE-2026-1234",)
 
 
-def test_new_git_source_with_identical_blobs_gets_its_own_commit(spec_env: SpecTestEnv) -> None:
+def test_same_head_requires_publication_not_reparsing(spec_env: SpecTestEnv) -> None:
     spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
-    original = spec_env.commit("Main history")
+    head = spec_env.commit("Main history")
     spec_env.collect(now=101)
-    spec_env.git("checkout", "--orphan", "other")
-    new = spec_env.commit("Independent history")
-    assert new != original
     creek = spec_env.catalog.streams["creek"]
-    spec_env.configure(
-        streams={**spec_env.catalog.streams, "creek": replace(creek, git_branch="other")}, now=102
-    )
+    spec_env.configure(streams={"creek": replace(creek, display_name="Renamed")}, now=102)
+    assert read_published_head(spec_env.writer, spec_env.catalog, "creek") is None
     result = spec_env.collect(now=103)
-    assert result.previous_head_commit is None
-    assert result.evaluated_packages == 1
-    assert spec_env.pkg_row("ripgrep")["spec_commit"] == new
-    assert spec_env.fact("ripgrep").spec_commit == new
-    assert spec_env.collect(now=104).skipped_fresh_packages == 1
+    assert result.previous_head_commit == head
+    assert result.evaluated_packages == 0
+    assert result.skipped_fresh_packages == 1
+    assert read_published_head(spec_env.writer, spec_env.catalog, "creek") == head
+    assert spec_env.collect(now=104).commit_result is None
 
 
-def test_failed_spec_in_new_source_does_not_retain_original_provides(spec_env: SpecTestEnv) -> None:
+def test_all_failed_inventory_is_not_a_publication(spec_env: SpecTestEnv) -> None:
     spec_env.write_spec("ripgrep", {"default": _RIPGREP_DEFAULT})
     spec_env.commit("Main")
     spec_env.collect(now=101)
     assert spec_env.capability_targets("ripgrep")
-    spec_env.git("checkout", "-b", "replacement")
     spec_env.write_files({"SPECS/ripgrep/ripgrep.spec": b"broken"})
     spec_env.commit("Unparseable replacement")
-    creek = spec_env.catalog.streams["creek"]
-    spec_env.configure(
-        streams={**spec_env.catalog.streams, "creek": replace(creek, git_branch="replacement")},
-        now=102,
-    )
     assert spec_env.collect(now=103).failed_packages == 1
-    assert spec_env.pkg_row("ripgrep")["packaged_version"] is None
-    assert spec_env.obs_row("ripgrep")["fact_json"] is None
-    assert not spec_env.capability_targets("ripgrep")
+    assert read_published_head(spec_env.writer, spec_env.catalog, "creek") is None
+    assert spec_env.collect(now=104).retry_pending_packages == 1
+    assert read_published_head(spec_env.writer, spec_env.catalog, "creek") is None

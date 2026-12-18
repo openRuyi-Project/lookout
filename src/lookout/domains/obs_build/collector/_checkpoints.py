@@ -39,6 +39,7 @@ class ObsScheduleConfig:
     """Cadence, freshness, backoff, and header-fallback budget for OBS build collection."""
 
     stale_after_sec: int = 3600
+    status_stale_after_sec: int = 300
     status_interval_sec: int = 60
     metadata_interval_sec: int = 300
     history_interval_sec: int = 300
@@ -49,6 +50,7 @@ class ObsScheduleConfig:
     def __post_init__(self) -> None:
         for name, val in (
             ("stale_after_sec", self.stale_after_sec),
+            ("status_stale_after_sec", self.status_stale_after_sec),
             ("status_interval_sec", self.status_interval_sec),
             ("metadata_interval_sec", self.metadata_interval_sec),
             ("history_interval_sec", self.history_interval_sec),
@@ -119,6 +121,9 @@ def resolve_project_metadata(
     """A status poll without verified inventory must wait for a full poll."""
     cached = _usable_cached_metadata(checkpoint)
     if status_only:
+        # A live _result cannot renew the project inventory or its target bindings.
+        if checkpoint is None or checkpoint.stale_at is None or ts >= checkpoint.stale_at:
+            return None
         return cached
     if checkpoint is not None and ts < checkpoint.next_due_at:
         if cached is not None:

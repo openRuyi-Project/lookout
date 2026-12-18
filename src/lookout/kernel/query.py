@@ -25,6 +25,7 @@ MAX_FACET_NAME_LEN: Final[int] = 100
 MAX_FACET_VALUE_LEN: Final[int] = 100
 MAX_SEARCH_LEN: Final[int] = 100
 MAX_PER_PAGE: Final[int] = 200
+MAX_WORKLIST: Final[int] = 10_000
 
 PROJECTION_FACET_COLUMNS: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -684,6 +685,18 @@ class PackageQuery:
             raise QueryError("page must be an integer >= 1")
         if isinstance(self.per_page, bool) or not 1 <= self.per_page <= MAX_PER_PAGE:
             raise QueryError(f"per_page must be an integer in 1..{MAX_PER_PAGE}")
+
+    def worklist(self, conn: sqlite3.Connection, now: int) -> tuple[ProjectedPackageRow, ...]:
+        """Use the listing predicate once; never hold WAL pages while streaming to a client."""
+        if not conn.in_transaction:
+            raise StorageError("a worklist requires an active read transaction")
+        rows = _execute_page_items(
+            conn, stream_id=self.stream_id, query_text=self.q, filters=self.filters,
+            sort=self.sort, limit=MAX_WORKLIST + 1, offset=0, ts=now,
+        )
+        if len(rows) > MAX_WORKLIST:
+            raise QueryError(f"over {MAX_WORKLIST} work items; narrow the selection")
+        return rows
 
     def in_snapshot(
         self,
