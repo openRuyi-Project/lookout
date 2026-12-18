@@ -34,7 +34,7 @@ from lookout.domains.upstream_requirements.collector._pypi import (
     open_pypi_client,
 )
 from lookout.domains.upstream_version.collector import NvcheckerRunner, VersionCollectError
-from lookout.kernel import StorageError, open_writer
+from lookout.kernel import SCHEMA_VERSION, StorageError, open_reader, open_writer
 from lookout.kernel.sandbox import (
     SandboxError,
     SandboxPool,
@@ -111,6 +111,14 @@ def probe_host_and_paths(db_path: Path, data_dir: Path, *, expect_empty_db: bool
                 continue
             raise _Failure("non-empty database location: main file or sidecar already exists")
 
+    else:
+        try:
+            db_path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            with closing(open_reader(db_path)):
+                pass
     for directory in {data_dir, db_path.parent}:
         with TemporaryDirectory(dir=directory) as scratch:
             if directory == db_path.parent:
@@ -119,6 +127,7 @@ def probe_host_and_paths(db_path: Path, data_dir: Path, *, expect_empty_db: bool
     return (
         f"python={platform.python_version()} sqlite={sqlite3.sqlite_version} "
         f"os={platform.system()}/{platform.machine()} "
+        f"schema={SCHEMA_VERSION} "
         f"db_free_gib={shutil.disk_usage(db_path.parent).free / 1024**3:.2f}"
     )
 
@@ -128,6 +137,7 @@ def probe_rpm_sandbox(stream: StreamConfig) -> str:
     targets = tuple(SandboxTarget(t.target_id, t.architecture) for t in stream.targets.values())
     with SandboxPool() as pool:
         result = pool.evaluate(SpecEvalRequest(_PROBE_SPEC, targets))
+        runtime = pool.runtime_digest
     for t in targets:
         outcome = result.targets.get(t.target_id)
         if not isinstance(outcome, TargetSpecEvaluation) or (
@@ -136,7 +146,7 @@ def probe_rpm_sandbox(stream: StreamConfig) -> str:
             outcome.version,
         ) != (t.architecture, "lookout-preflight", "1.0"):
             raise _Failure(f"SPEC evaluation failed for {t.target_id}")
-    return f"evaluated_targets={len(targets)}"
+    return f"evaluated_targets={len(targets)} parser_digest={runtime}"
 
 
 @_probe

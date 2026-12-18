@@ -30,6 +30,13 @@ def test_fresh_location_rejects_even_empty_files(tmp_path: Path, suffix: str) ->
     assert pre.probe_host_and_paths(db, tmp_path, expect_empty_db=True).status == "fail"
 
 
+def test_existing_database_must_pass_schema_check(tmp_path: Path) -> None:
+    path = tmp_path / "unknown.sqlite3"
+    path.write_bytes(b"not a Lookout database")
+    assert pre.probe_host_and_paths(path, tmp_path, expect_empty_db=False).status == "fail"
+    assert path.read_bytes() == b"not a Lookout database"
+
+
 def test_preflight_git_requires_exact_branch(
     tmp_path: Path, fixture_catalog: ResolvedCatalog
 ) -> None:
@@ -119,7 +126,7 @@ def test_failed_local_check_does_not_contact_network(
     assert not (tmp_path / "db").exists()
 
 
-def test_status_retried_with_pages_and_no_duplicate_or_incomplete_inventory(
+def test_reconcile_requires_same_published_complete_inventory(
     fixture_catalog: ResolvedCatalog,
 ) -> None:
     stream = fixture_catalog.streams["creek"]
@@ -138,23 +145,30 @@ def test_status_retried_with_pages_and_no_duplicate_or_incomplete_inventory(
         upstream_version="2",
         version_state="outdated",
     )
-    page: rec.Row = dict(
-        revision=10,
+    status: rec.Row = dict(
         stream_id="creek",
         total=2,
-        pages=2,
-        per_page=1,
-        page=1,
-        sort="name",
-        targets=targets,
-        items=[item],
+        domains=[],
+        now=1,
+        revision=10,
+        catalog_digest="digest",
+        inventory_published=True,
+        git_head_commit="a" * 40,
+        stream_fingerprint=stream.fingerprint,
     )
-    status: rec.Row = dict(stream_id="creek", total=2, domains=[], now=1, revision=10)
+    listing = dict(
+        status,
+        targets=targets,
+        q="",
+        select=[],
+        sort="name",
+        sampled_at=2,
+        items=[item, dict(item, name="b")],
+    )
     coords = {k: (v.repository, v.architecture) for k, v in stream.targets.items()}
     old = rec.Snapshot({"total": 1}, coords, {"a": {"monitors": {}}})
-    second = dict(page, page=2, items=[dict(item, name="b")])
     calls: list[str] = []
-    answers = iter([status, page, dict(second, revision=11), dict(status, now=2), page, second])
+    answers = iter([status, dict(listing, revision=11), status, listing])
 
     def fetch(url: str) -> rec.Row:
         calls.append(url)
@@ -162,21 +176,23 @@ def test_status_retried_with_pages_and_no_duplicate_or_incomplete_inventory(
 
     report = rec.compare_live(old, "http://localhost", stream, fetch)
     assert report["ng_sampled_at"] == 2 and report["only_in_ng"] == ["b"]
-    assert len(calls) == 6 and calls[0] == calls[3]
-    answers = iter([dict(status, stream_fingerprint="other"), page])
-    with pytest.raises(ValueError, match="configuration"):
-        rec.load_ng_snapshot("http://localhost", stream, fetch)
-    for invalid in (
-        dict(second, items=[item]),
-        dict(second, items=[]),
-        dict(second, page=1),
-        dict(second, targets=[]),
-        dict(second, revision=11),
-    ):
-        answers = iter([status, page, invalid])
+    assert len(calls) == 4 and calls[0] == calls[2] and "/worklist?" in calls[1]
+    for invalid in (dict(status, inventory_published=False), dict(status, stream_fingerprint="x")):
+        answers = iter([invalid])
         with pytest.raises(ValueError):
             rec.load_ng_snapshot("http://localhost", stream, fetch)
-    answers = iter([dict(status, revision=9), page] * 3)
+    for invalid in (
+        dict(listing, items=[item, item]),
+        dict(listing, items=[item]),
+        dict(listing, targets=[]),
+        dict(listing, select=["check=error"]),
+        dict(listing, catalog_digest="other"),
+        dict(listing, git_head_commit="f" * 40),
+    ):
+        answers = iter([status, invalid])
+        with pytest.raises(ValueError):
+            rec.load_ng_snapshot("http://localhost", stream, fetch)
+    answers = iter([dict(status, revision=9), listing] * 3)
     with pytest.raises(rec.SnapshotDriftError):
         rec.compare_live(old, "http://localhost", stream, fetch)
 
@@ -263,6 +279,7 @@ def evidence() -> tuple[rec.Snapshot, rec.Snapshot, rec.Row]:
         dict(total=1, stream_id="creek", revision=3, now=0, domains=[]), coord, {"demo": item}
     )
     detail: rec.Row = dict(
+        inventory_published=True,
         item=item,
         stream_id="creek",
         revision=3,
@@ -362,6 +379,8 @@ def test_inventory_head_unlocks_version_not_evaluation_or_upgrade(evidence: Evid
     ng.meta["git_head_commit"] = legacy.meta["head"]
     assert _dimensions(evidence)["upstream_release"]["compared"] == 0  # no stream binding
     ng.meta["stream_fingerprint"] = "verified"
+    assert _dimensions(evidence)["upstream_release"]["compared"] == 0  # sync alone
+    ng.meta["inventory_published"] = True
     dims = _dimensions(evidence)
     assert dims["spec_commit"]["different"] == 1
     assert dims["upstream_version"]["matched"] == 1
@@ -383,7 +402,8 @@ def test_git_relation_requires_the_same_branch_and_tip(evidence: Evidence) -> No
     monitors.pop("requires")  # Only the Git track should trigger the detail request.
     identity = dict(repository="https://example.org/demo", branch="main")
     monitors["version"]["data"].update(
-        relation="changed", latest="b" * 40,
+        relation="changed",
+        latest="b" * 40,
         revision=dict(identity, current="a" * 40, latest="b" * 40),
     )
     ng.packages["demo"].update(upstream_version=None, version_state="changed")

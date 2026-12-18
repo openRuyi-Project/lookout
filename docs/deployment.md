@@ -20,7 +20,7 @@ umask 077
 podman info --format 'rootless={{.Host.Security.Rootless}}'
 loginctl show-user "$USER" -p Linger
 ROOT="$HOME/.local/share/lookout-ng"
-mkdir -p "$ROOT/config" "$ROOT/data" \
+mkdir -p "$ROOT/config" "$ROOT/data" "$ROOT/backups" \
   "$HOME/.config/containers/systemd" "$HOME/.config/systemd/user"
 ```
 
@@ -49,11 +49,15 @@ enabled_streams = ["creek"]
 github_token_file = "/config/github.token"
 ```
 
-Both containers run with `ReadOnly=true`, `NoNewPrivileges=true`, `DropCapability=all`, and `UserNS=keep-id:uid=10001,gid=10001`. Both containers mount `$ROOT/data:/data:rw,z` using shared SELinux container labeling (`:z`, never private `:Z`) because SQLite WAL readers coordinate snapshot locks through `/data/lookout.sqlite3-shm` while `open_reader()` enforces `?mode=ro` and `PRAGMA query_only = ON`.
+The containers run with `ReadOnly=true`, `NoNewPrivileges=true`, `DropCapability=all`, and `UserNS=keep-id:uid=10001,gid=10001`. All containers mount `$ROOT/data:/data:rw,z` using shared SELinux container labeling (`:z`, never private `:Z`) because SQLite WAL readers coordinate snapshot locks through `/data/lookout.sqlite3-shm` while `open_reader()` enforces `?mode=ro` and `PRAGMA query_only = ON`.
 
 ## 2. Build the Container Image and Run Containerized Preflight
 
-Use one Bash session. Build a **committed** tree including the Containerfile and both Quadlets. A source SHA alone does not pin the base image or dependencies; record the resulting image ID and use that ID throughout the run.
+Use Bash on the target Linux architecture with uv and Python 3.15. Archive two
+reviewed build inputs next to the committed source: the Fedora 45 digest and a
+hashed runtime dependency lock. Generate once per release, never silently
+re-resolve on rebuild. The RPM manifest documents packages installed by DNF;
+it is not a frozen repository. Preserve the image for exact rollback.
 
 ```sh
 cd "$HOME/lookout-ng"
@@ -62,10 +66,25 @@ REV=$(git rev-parse --verify HEAD)
 BUILD=$(mktemp -d)
 trap 'rm -rf -- "$BUILD"' EXIT
 git archive "$REV" | tar -x -C "$BUILD"
-podman build --build-arg "SOURCE_REVISION=$REV" -t "localhost/openruyi-lookout-ng:$REV" "$BUILD"
+INPUTS="$ROOT/build-$REV"
+if [[ ! -d "$INPUTS" ]]; then
+  mkdir "$INPUTS"
+  podman pull registry.fedoraproject.org/fedora:45
+  podman image inspect --format '{{.Digest}}' registry.fedoraproject.org/fedora:45 > "$INPUTS/fedora.digest"
+  uv pip compile --extra upstream --python-version 3.15 --generate-hashes \
+    "$BUILD/pyproject.toml" -o "$INPUTS/runtime.lock"
+fi
+BASE=$(cat "$INPUTS/fedora.digest")
+[[ $BASE =~ ^sha256:[0-9a-f]{64}$ ]]
+test -s "$INPUTS/runtime.lock"
+install -m 644 "$INPUTS/runtime.lock" "$BUILD/runtime.lock"
+podman build --build-arg "FEDORA_IMAGE=registry.fedoraproject.org/fedora@$BASE" \
+  --build-arg "SOURCE_REVISION=$REV" -t "localhost/openruyi-lookout-ng:$REV" "$BUILD"
 IMAGE=$(podman image inspect --format '{{.Id}}' "localhost/openruyi-lookout-ng:$REV")
 [[ $IMAGE =~ ^[0-9a-f]{64}$ ]]
 printf '%s %s\n' "$REV" "$IMAGE" > "$ROOT/build-$REV.txt"
+podman run --pull=never --rm --network=none "$IMAGE" cat /app/rpm-manifest.txt > "$INPUTS/$IMAGE.rpms"
+sha256sum "$INPUTS/runtime.lock" "$INPUTS/$IMAGE.rpms"
 ```
 
 Run P1.1 preflight inside an ephemeral container with the exact confinement flags of the collector service before starting the first writer:
@@ -91,22 +110,22 @@ podman run --rm --pull=never --http-proxy=false \
   --json > "$ROOT/preflight-container-full.json"
 ```
 
-For an existing shadow DB, omit `--expect-empty-db`; never delete the DB to pass this check. Record the JSON `catalog_digest` and `stream_fingerprint`. Require exit `0`, `scope="full"`, and all six checks (`host_and_paths`, `rpm_sandbox`, `git_remote`, `obs_api`, `nvchecker`, `pypi_pool`) reporting `"ok"`.
+For an existing **schema v3** shadow DB, omit `--expect-empty-db`; never delete the DB to pass this check. Older files must not be opened by the new writer. Use another data path and retain the prior image, configuration and database as a unit; see [storage](storage.md). Record the JSON `catalog_digest` and `stream_fingerprint`. Require exit `0`, `scope="full"`, and all six checks (`host_and_paths`, `rpm_sandbox`, `git_remote`, `obs_api`, `nvchecker`, `pypi_pool`) reporting `"ok"`.
 
-## 3. Install Quadlet Units and Keep the Timer Off
+## 3. Install Quadlet Units and Keep Timers Off
 
-Render both Quadlets with the **same local image ID**, not a moving tag. The template tag deliberately cannot run as shipped. Use a new account or verify the old timer and collector are inactive before replacing any units.
+Render all Quadlets with the **same local image ID**, not a moving tag. The template tag deliberately cannot run as shipped. Use a new account or verify all timers and writers are inactive before replacing any units.
 
 ```sh
 Q="$HOME/.config/containers/systemd"
-for role in web collect; do
+for role in web collect obs backup; do
   unit="lookout-ng-$role.container"
   sed "s/^Image=localhost\/openruyi-lookout-ng:UNCONFIGURED$/Image=$IMAGE/" \
     "$BUILD/deploy/quadlet/$unit" > "$BUILD/$unit"
   grep -Fx "Image=$IMAGE" "$BUILD/$unit"
   install -m 600 "$BUILD/$unit" "$Q/$unit"
 done
-install -m 600 "$BUILD/deploy/quadlet/lookout-ng-collect.timer" "$HOME/.config/systemd/user/"
+install -m 600 "$BUILD"/deploy/quadlet/*.timer "$HOME/.config/systemd/user/"
 /usr/libexec/podman/quadlet -dryrun -user
 systemctl --user daemon-reload
 ```
@@ -114,6 +133,13 @@ systemctl --user daemon-reload
 * `lookout-ng-web.container` publishes `127.0.0.1:18732:8080` and mounts only `web.toml` (`ro,z`) and `/data` (`rw,z`). Read-only refers to application SQL, not filesystem permissions. Restart Web after an atomic replacement of the single-file `web.toml` bind mount.
 * `lookout-ng-collect.container` generates a `Type=oneshot` `lookout-ng-collect.service` (`TimeoutStartSec=3600`) that runs one collection pass and removes the ephemeral container on exit.
 * `lookout-ng-collect.timer` activates `lookout-ng-collect.service` via `OnActiveSec` and `OnUnitInactiveSec`. Keep this timer disabled until cold-start, incremental, and shadow reconciliation reports have been reviewed.
+
+* `lookout-ng-obs.timer` requests a status pass once a minute. It uses web.toml
+  without secrets; both overlays must resolve identical business rules. A lock
+  collision skips the tick (75). This is not a latency guarantee during a full pass.
+* `lookout-ng-backup.timer` schedules a daily, offline-network online SQLite
+  backup. Monitor free space; move verified backups off-host and set retention
+  before enabling. Never mount the backups directory in Web.
 
 ## 4. Cold Start, Read-Only Web, and Manual Incremental Pass
 
@@ -126,9 +152,22 @@ systemctl --user restart lookout-ng-web.service
 curl -fsS 'http://127.0.0.1:18732/api/v1/status?stream=creek'
 ```
 
-Record the complete JSON report, wall time, peak memory, SQLite size, SPEC HEAD, `catalog_digest`, and `revision`. Do not treat `/readyz == 200` as collection completion: verify `status.total > 0` and inspect `domains[].active`, `errors`, `stale`, `unknown`, `untracked`, and `not_applicable` separately (degraded checks count in both `active` and `errors`).
+Record the complete JSON report, wall time, peak memory, SQLite size, SPEC HEAD, `catalog_digest`, and `revision`. Require a successful same-image SPEC report for the stream, matching HEAD and catalog digest. Record the preflight parser digest. Do not treat `/readyz == 200` as collection completion: verify `inventory_published == true`, `status.total > 0` and inspect `domains[].active`, `errors`, `stale`, `unknown`, `untracked`, and `not_applicable` separately (degraded checks count in both `active` and `errors`).
 
 Next, run a second manual pass using the same service unit (`systemctl --user start lookout-ng-collect.service`) without enabling the timer. Verify incremental work across `rpm_spec`, `obs_build`, `upstream_version`, `requires`, and `upstream_requirements`.
+
+Before reconciliation, manually exercise both new services. A cold collection
+can outlast the 300-second OBS status lifetime. Run the poll last, **outside**
+the full pass. Verify a real run (not a skipped tick), review OBS stale and
+error counts, and use a quiet window. Repeat the poll if the window expires.
+
+```sh
+systemctl --user start lookout-ng-backup.service
+journalctl --user -u lookout-ng-backup.service --no-pager -n 15
+# Open a copy from /backups on an isolated path; verify counts and a known query.
+systemctl --user start lookout-ng-obs.service
+curl -fsS 'http://127.0.0.1:18732/api/v1/status?stream=creek'
+```
 
 ## 5. Freeze Legacy Export and Reconcile During a Quiet Window
 
@@ -166,21 +205,21 @@ podman run --rm --pull=never --http-proxy=false \
 
 Review `only_in_legacy`, `only_in_ng`, `target_coord_mismatches`, `not_comparable` / `exclusions`, and `different` / `differences` in order, classifying differences into NextGen defect, legacy defect, sampling drift, intentional design, or insufficient evidence.
 
-The status API reads `git_head_commit` and `stream_fingerprint` from the same database snapshot as `revision`. A matching stream, inventory HEAD and packaged version allow a release comparison (`source_basis.same_inventory`); they do not prove identical package evaluations. Keep `spec_commit` differences. Git tracks compare repository, branch and packaged commit first, then `git_commit` and finally `git_relation` for equal tips. Zero comparable rows are **no evidence**, not agreement. Never advance the timer while reviewing a moving snapshot.
+Reconciliation checks status against a single unfiltered `/api/v1/worklist`, then checks detail revisions and publication. A mismatch discards the attempt; repeated drift aborts. A matching stream, inventory HEAD and packaged version allow a release comparison (`source_basis.same_inventory`); they do not prove identical package evaluations. Keep `spec_commit` differences. Git tracks compare repository, branch and packaged commit first, then `git_commit` and finally `git_relation` for equal tips. Zero comparable rows are **no evidence**, not agreement. Never advance the timer while reviewing a moving snapshot.
 
-Only after both passes, reconciliation and explicit approval, install the Web auto-start drop-in and enable the **timer only**. [Quadlet generates transient services](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html); do not enable a generated service with systemctl.
+Only after both passes, reconciliation, restore drill and explicit approval, install the Web auto-start drop-in and enable the **timers only**. [Quadlet generates transient services](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html); do not enable a generated service with systemctl.
 
 ```sh
 mkdir -p "$Q/lookout-ng-web.container.d"
 printf '[Install]\nWantedBy=default.target\n' > "$Q/lookout-ng-web.container.d/start.conf"
 systemctl --user daemon-reload
-systemctl --user enable --now lookout-ng-collect.timer
-systemctl --user list-timers lookout-ng-collect.timer
+systemctl --user enable --now lookout-ng-{collect,obs,backup}.timer
+systemctl --user list-timers 'lookout-ng-*.timer'
 ```
 
-To pause or stop collection safely, disable the timer before stopping any active writer:
+To pause or stop collection safely, disable the timers before stopping any active writer:
 
 ```sh
-systemctl --user disable --now lookout-ng-collect.timer
-systemctl --user stop lookout-ng-collect.service
+systemctl --user disable --now lookout-ng-{collect,obs,backup}.timer
+systemctl --user stop lookout-ng-{obs,collect,backup}.service
 ```

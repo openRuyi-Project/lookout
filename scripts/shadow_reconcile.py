@@ -59,17 +59,16 @@ class Snapshot:
             raise ValueError("package count does not match snapshot total")
 
 
-def _pages(first: Row, get_page: Callable[[int], Row], *, legacy: bool) -> Iterable[Row]:
+def _legacy_pages(first: Row, get_page: Callable[[int], Row]) -> Iterable[Row]:
     size, total = first["per_page"], first["total"]
     if size <= 0 or total <= 0 or first["pages"] != (total + size - 1) // size:
         raise ValueError("invalid pagination bounds")
-    keys = ("total", "per_page", "pages", "targets")
-    keys += ("pagination_version",) if legacy else ("stream_id", "revision", "sort")
+    keys = ("total", "per_page", "pages", "targets", "pagination_version")
     for number in range(1, first["pages"] + 1):
         page = first if number == 1 else get_page(number)
         if any(page[k] != first[k] for k in keys):
             raise SnapshotDriftError("snapshot changed between pages")
-        if legacy and page["collection"]["generation"] != first["collection"]["generation"]:
+        if page["collection"]["generation"] != first["collection"]["generation"]:
             raise SnapshotDriftError("mixed legacy generations")
         if page["page"] != number or len(page["items"]) != min(size, total - (number - 1) * size):
             raise ValueError("missing, repeated or truncated page")
@@ -85,7 +84,7 @@ def load_legacy_export(source: Path | str, fetch: Fetch, stream: StreamConfig) -
                 return json.loads(archive.read(f"{n:03d}.json"))
 
             data = read_page(1)
-            rows = _index(_pages(data, read_page, legacy=True), "name")
+            rows = _index(_legacy_pages(data, read_page), "name")
     else:
         data = (
             json.loads(source.read_bytes())
@@ -115,25 +114,29 @@ def load_ng_snapshot(base: str, stream: StreamConfig, fetch: Fetch) -> Snapshot:
     query = urlencode({"stream": stream.stream_id})
     status = fetch(f"{base}/api/v1/status?{query}")
 
-    def page(n: int) -> Row:
-        return fetch(f"{base}/api/v1/packages?{query}&sort=name&per_page=200&page={n}")
-
-    first = page(1)
-    if status["stream_id"] != stream.stream_id or first["stream_id"] != stream.stream_id:
+    if status["stream_id"] != stream.stream_id:
         raise ValueError("unexpected stream")
-    if status["revision"] != first["revision"] or status["total"] != first["total"]:
-        raise SnapshotDriftError("status and inventory differ")
-    if status.get("stream_fingerprint") not in (None, stream.fingerprint):
+    if status.get("inventory_published") is not True or not is_commit_hash(
+        status.get("git_head_commit")
+    ):
+        raise ValueError("no published SPEC inventory for the active catalog")
+    if status.get("stream_fingerprint") != stream.fingerprint:
         raise ValueError("NextGen inventory does not match the selected stream configuration")
-    if first["sort"] != "name":
-        raise ValueError("unexpected inventory order")
-    targets = _coordinates(first["targets"], "target_id")
+
+    # Read all matches at one clock tick; 36 HTTP pages can cross expiry without a write.
+    listing = fetch(f"{base}/api/v1/worklist?{query}")
+    keys = ("stream_id", "revision", "total", "git_head_commit", "catalog_digest")
+    if any(status[k] != listing[k] for k in keys):
+        raise SnapshotDriftError("status and inventory differ")
+    if listing["q"] or listing["select"] or listing["sort"] != "name":
+        raise ValueError("expected an unfiltered worklist in name order")
+    targets = _coordinates(listing["targets"], "target_id")
     if targets != {k: (v.repository, v.architecture) for k, v in stream.targets.items()}:
         raise ValueError("NextGen targets do not match the selected catalog")
-    rows = _index(_pages(first, page, legacy=False), "name")
+    rows = _index(listing["items"], "name")
     if any(r["stream_id"] != stream.stream_id for r in rows.values()):
         raise ValueError("package belongs to another stream")
-    return Snapshot(status, targets, rows)
+    return Snapshot({**status, "now": listing["sampled_at"]}, targets, rows)
 
 
 @dataclass(slots=True)
@@ -374,7 +377,8 @@ def _current_detail(
         return {}
     detail = fetch_detail(row["name"])
     if (
-        detail["revision"] != ng.meta["revision"]
+        detail.get("inventory_published") is not True
+        or detail["revision"] != ng.meta["revision"]
         or detail["stream_id"] != ng.meta["stream_id"]
         or detail["item"]["name"] != row["name"]
     ):
@@ -402,7 +406,10 @@ def reconcile_snapshots(old: Snapshot, ng: Snapshot, fetch_detail: Callable[[str
     }
     head = ng.meta.get("git_head_commit")
     aligned = bool(
-        ng.meta.get("stream_fingerprint") and is_commit_hash(head) and head == old.meta.get("head")
+        ng.meta.get("inventory_published") is True
+        and ng.meta.get("stream_fingerprint")
+        and is_commit_hash(head)
+        and head == old.meta.get("head")
     )
     basis: Counter[str] = Counter()
     for name in sorted(shared):
@@ -412,6 +419,7 @@ def reconcile_snapshots(old: Snapshot, ng: Snapshot, fetch_detail: Callable[[str
         "stream_id": ng.meta["stream_id"],
         "ng_revision": ng.meta["revision"],
         "ng_head": head,
+        "ng_catalog_digest": ng.meta.get("catalog_digest"),
         "source_basis": dict(basis),
         "legacy_total": len(old.packages),
         "ng_total": len(ng.packages),
@@ -467,6 +475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             old = load_legacy_export(args.legacy_file or args.legacy_url, fetch, stream)
             report = compare_live(old, args.ng_url, stream, fetch)
+            if report["ng_catalog_digest"] != manager.current.catalog_digest:
+                raise ValueError("NextGen inventory does not match the selected catalog")
     except (ConfigError, ValueError, OSError, zipfile.BadZipFile, httpx2.HTTPError) as exc:
         msg = str(exc) if type(exc) in (ValueError, SnapshotDriftError) else type(exc).__name__
         print(f"invalid snapshot: {msg}", file=sys.stderr)

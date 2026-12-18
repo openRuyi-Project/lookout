@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-ARG FEDORA_IMAGE=registry.fedoraproject.org/fedora:45
+ARG FEDORA_IMAGE
 
 FROM ${FEDORA_IMAGE} AS python-builder
 ARG UV_HTTP_TIMEOUT=120
@@ -13,10 +13,13 @@ RUN dnf install -y python3 python3-rpm uv && dnf clean all
 RUN uv venv --python /usr/bin/python3 --system-site-packages /opt/venv
 
 WORKDIR /build
+COPY --chmod=a+r runtime.lock ./
+RUN uv pip install --no-cache --python /opt/venv/bin/python --only-binary jq \
+        --require-hashes -r runtime.lock
 COPY --chmod=a+rX pyproject.toml ./
 COPY --chmod=a+rX LICENSES/ ./LICENSES/
 COPY --chmod=a+rX src/ ./src/
-RUN uv pip install --no-cache --python /opt/venv/bin/python --only-binary jq '.[upstream]' \
+RUN uv pip install --no-cache --python /opt/venv/bin/python --no-deps . \
     && chmod -R a+rX /opt/venv
 
 FROM ${FEDORA_IMAGE} AS runtime
@@ -30,6 +33,8 @@ RUN dnf install -y \
 COPY --from=python-builder /opt/venv/ /opt/venv/
 
 WORKDIR /app
+COPY --chmod=a+r runtime.lock /app/runtime.lock
+RUN rpm -qa | LC_ALL=C sort > /app/rpm-manifest.txt && test -s /app/rpm-manifest.txt
 COPY --chmod=a+rX catalog/ /app/catalog/
 COPY --chmod=a+rX scripts/p1_preflight.py scripts/shadow_reconcile.py /app/scripts/
 COPY --chmod=a+rX LICENSES/ /app/LICENSES/

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+[Unit]
+Description=openRuyi Lookout verified online snapshot
+
+[Container]
+Image=localhost/openruyi-lookout-ng:UNCONFIGURED
+Pull=never
+ContainerName=lookout-ng-backup
+UserNS=keep-id:uid=10001,gid=10001
+User=10001
+Group=10001
+Network=none
+HttpProxy=false
+Volume=%h/.local/share/lookout-ng/config/web.toml:/config/web.toml:ro,z
+Volume=%h/.local/share/lookout-ng/data:/data:rw,z
+Volume=%h/.local/share/lookout-ng/backups:/backups:rw,Z
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+Tmpfs=/tmp:rw,nosuid,nodev,size=64m,mode=1777
+Memory=1g
+PidsLimit=64
+LogDriver=journald
+Exec=/opt/venv/bin/lookout backup --catalog-dir /app/catalog/openruyi --overlay /config/web.toml --directory /backups
+
+[Service]
+Type=oneshot
+TimeoutStartSec=120
