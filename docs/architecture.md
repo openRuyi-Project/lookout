@@ -20,6 +20,11 @@ The checker verifies direct imports against rules R1–R3.
 | `lookout.domains.<domain>` | One monitoring dimension (models, collector, view). | Allowed in the collector package only. |
 | `lookout.web` | Read-only HTTP API, SSR pages, caching, health probes. | Forbidden. |
 
+[Release monitoring](monitoring.md) reuses the published inventory, publication
+lock and observation store. Rule evaluation takes an injected evidence reader;
+only its collector owns HTTP. Static SPEC dependency evaluation never consumes
+OBS build state. A future binary availability check would be a different domain.
+
 ## Pre-release compatibility
 
 Before launch, change internal APIs and stored formats together with their actual

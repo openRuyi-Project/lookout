@@ -1,0 +1,182 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+"""Offline rule inspection and opt-in, budgeted release checks."""
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from typing import Any
+
+from lookout.cli._common import add_catalog_arguments
+from lookout.cli.collect import CollectorBusy, collection_writer
+from lookout.config import CatalogManager, ResolvedCatalog
+from lookout.domains.monitoring.inventory import Entry, load_inventory
+from lookout.domains.monitoring.models import SCOPES
+from lookout.kernel import StorageError, open_reader, read_meta_state, read_tx
+from lookout.kernel.db import now_sec
+
+
+def _row(entry: Entry) -> dict[str, Any]:
+    s = entry.subject
+    return {
+        "package": s.name,
+        "reverse_dep_count": entry.dependents,
+        "packaged_version": s.rpm_version,
+        "version_state": entry.version_state,
+        "track": entry.track,
+        "origin": entry.origin,
+        "source_deadline": entry.deadline or None,
+        "candidate_deadline": entry.candidate_deadline if s.candidate else None,
+        "ecosystem": s.ecosystem,
+        "project": s.project,
+        "exact_version": s.version if s.project else None,
+        "source_commit": s.source_commit,
+        "candidate": s.candidate,
+        "targets": {
+            tid: {"evaluation": status, "check_section": check}
+            for tid, status, check in entry.tests
+        },
+        "bundled": entry.bundled,
+    }
+
+
+def _inspect(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, args: argparse.Namespace, now: int
+) -> dict[str, Any]:
+    stream = str(args.stream)
+    gaps = args.command == "gaps"
+    inv = load_inventory(
+        conn,
+        catalog,
+        stream,
+        now,
+        gaps=gaps,
+        limit=args.limit if gaps else 0,
+        explain=None if gaps else args.package,
+    )
+    data: dict[str, Any] = {
+        "stream": stream,
+        "revision": inv.revision,
+        "git_head_commit": inv.head,
+        "catalog_digest": catalog.catalog_digest,
+    }
+    if gaps:
+        return data | {"total": inv.total, "items": [_row(e) for e in inv.entries.values()]}
+    name = str(args.package)
+    entry = inv.entries.get(name)
+    if entry is None:
+        raise ValueError("Package not in inventory")
+    policy = catalog.policy_for(name, stream)
+    with read_tx(conn):
+        if read_meta_state(conn).revision != inv.revision:
+            raise StorageError("Inventory changed during inspection")
+        observations = [
+            dict(row)
+            for row in conn.execute(
+                """
+            SELECT o.domain, o.check_state, o.fact_state, o.observed_at, o.checked_at,
+                   o.stale_at, o.next_due_at
+            FROM observation_checks o JOIN packages p USING(pkg_id)
+            WHERE p.stream_id=? AND p.name=? ORDER BY o.domain
+        """,
+                (stream, name),
+            )
+        ]
+    return (
+        data
+        | _row(entry)
+        | {
+            "comparison_track": policy.comparison_track,
+            "watch": policy.watch,
+            "declared_monitors": sorted(policy.monitors),
+            "disabled": sorted(policy.disabled_monitors),
+            "track_status": (
+                "off" if policy.comparison_track is None else "bound" if entry.track else "missing"
+            ),
+            "not_run": sorted(
+                {d for domains in SCOPES.values() for d in domains}
+                - {r["domain"] for r in observations}
+                - policy.disabled_monitors
+            ),
+            "checks": observations,
+        }
+    )
+
+
+def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
+    import httpx2
+
+    from lookout.domains.monitoring.collector import run_checks
+    from lookout.domains.monitoring.collector.http import EvidenceClient
+
+    catalog = manager.current
+    stream = catalog.streams[args.stream]
+    with collection_writer(manager.settings.db_path, catalog, [stream], status_only=True) as conn:
+        now = now_sec(None)
+        inv = load_inventory(conn, catalog, stream.stream_id, now)
+        with httpx2.Client(timeout=12.0, trust_env=False, follow_redirects=False) as http:
+            client = EvidenceClient(conn, http, now, args.max_requests, args.max_seconds)
+            return run_checks(conn, inv, catalog, args.check, frozenset(args.package), client)
+
+
+def run(manager: CatalogManager, args: argparse.Namespace) -> int:
+    try:
+        if args.stream not in manager.current.streams:
+            raise ValueError("Unknown or disabled stream")
+        if args.command == "monitor":
+            data = _poll(manager, args)
+        else:
+            with closing(open_reader(manager.settings.db_path)) as conn:
+                data = _inspect(conn, manager.current, args, now_sec(None))
+        print(json.dumps(data, ensure_ascii=False))
+        return (
+            1
+            if data.get("interrupted")
+            or any(key.endswith((":error", ":partial")) for key in data.get("outcomes", {}))
+            else 0
+        )
+    except CollectorBusy as exc:
+        print(exc, file=sys.stderr)
+        return os.EX_TEMPFAIL
+    except (StorageError, sqlite3.Error, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _budget(raw: str) -> int:
+    value = int(raw)
+    if not 0 <= value <= 10000:
+        raise argparse.ArgumentTypeError("expected 0..10000")
+    return value
+
+
+def configure_parsers(sub: Any) -> None:
+    for command, help_text in (
+        ("explain", "Inspect one published package and its rule provenance offline"),
+        ("gaps", "Rank untracked packages by reverse dependencies offline"),
+        ("monitor", "Check a published inventory against a bounded public provider"),
+    ):
+        parser = sub.add_parser(command, help=help_text)
+        add_catalog_arguments(parser)
+        parser.add_argument("--stream", required=True)
+        if command == "explain":
+            parser.add_argument("package")
+        elif command == "gaps":
+            parser.add_argument("--limit", type=_budget, default=0, help="Zero lists all matches")
+        else:
+            parser.add_argument("--check", choices=tuple(SCOPES), required=True)
+            parser.add_argument(
+                "--package", action="append", default=[], help="Repeat for a sample"
+            )
+            parser.add_argument(
+                "--max-requests", type=_budget, default=100, help="Zero uses cache only"
+            )
+            parser.add_argument("--max-seconds", type=_budget, default=45)
+        parser.set_defaults(handler=run)

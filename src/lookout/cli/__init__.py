@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable, Sequence
 
 from lookout import __version__
-from lookout.cli import backup, collect, config_dump, serve
+from lookout.cli import backup, collect, config_dump, monitor, serve
 from lookout.config import CatalogManager, ConfigError
 
 type CommandHandler = Callable[[CatalogManager, argparse.Namespace], int]
@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     backup.configure_parser(subparsers.add_parser("backup", help=backup.HELP))
     collect.configure_parser(subparsers.add_parser("collect", help=collect.HELP))
     serve.configure_parser(subparsers.add_parser("serve", help=serve.HELP))
+    monitor.configure_parsers(subparsers)
     return parser
 
 

@@ -157,6 +157,7 @@ authority over the database. It is not an ordered script of edits.
 | `VersionPoll(revision, stream_ids)` | Shared `upstream_version` evidence and package observations on selected streams | No inventory edits. A changed revision invalidates the in-flight batch. |
 | `RequiresEval(stream_id, revision)` | Only `requires` observations on that stream | Any intervening write invalidates the batch, including provider-only changes. |
 | `UpstreamRequirementsPoll(revision, stream_ids)` | Shared `upstream_requirements` release metadata and per-stream package observations | No inventory edits. A changed revision invalidates the in-flight batch. |
+| `MonitorPoll(stream_id, revision)` | Shared `monitor_http` resources and opt-in [release observations](monitoring.md) | No inventory edits. Incomplete passes can cache HTTP work but cannot clear prior findings. |
 | No publication | Trusted local writes, including partial target updates and other domains | No authority to prune a stream or advance Git HEAD. Not a substitute for a collector's scope. |
 
 * A version batch reads authorized inventories and cached tracks at one revision.
@@ -223,7 +224,7 @@ authority over the database. It is not an ordered script of edits.
 | Write Kind | Prior Row Match | Stored `check_state` | Payload & Timestamp Effect | `failure_count` |
 | :--- | :--- | :--- | :--- | :--- |
 | `fresh` | Any or none | `'ok'` (or `'degraded'` when `error` is set on `observations`) | Replaces JSON payload, sets `observed_at = checked_at = ts`, sets `stale_at = ts + stale_after_sec` (or `NULL` if `0` on observations), and records optional degraded sub-error in `last_error` (e.g., unavailable `rpm_spec` Git history with `"changelog": null`). | `0` |
-| `revalidated` | Must exist with non-null JSON and matching `input_fingerprint` (else raises `StorageError`) | `'ok'` | Preserves `observed_at` and JSON payload, advances `checked_at = ts` and `stale_at = ts + stale_after_sec`. Skips `FTS5` rebuilds. Skips downstream cascades when prior `check_state` was already `'ok'`; revalidating a `'degraded'` `rpm_spec` or `obs_build` observation back to `'ok'` schedules downstream re-evaluation across all provided targets. | `0` |
+| `revalidated` | Must exist with non-null JSON and matching `input_fingerprint` (else raises `StorageError`) | `'ok'` | Preserves `observed_at` and JSON payload, advances `checked_at = ts` and `stale_at = ts + stale_after_sec`. Skips `FTS5` rebuilds. Skips downstream cascades when prior `check_state` was already `'ok'`; revalidating a `'degraded'` `rpm_spec` observation back to `'ok'` schedules downstream re-evaluation across all provided targets. | `0` |
 | `failed` | Prior non-null JSON exists with **matching** `input_fingerprint` and `retain_prior_evidence=True` (default on `upstream_evidence`), or `retain_prior_fact=True` on `observations` | `'degraded'` | Retains prior JSON payload, `fact_state`, `input_fingerprint`, `observed_at`, and `stale_at`; updates `attempt_fingerprint` and `last_error`. | `1` when `attempt_fingerprint` changed; `failure_count + 1` on repeated failures of that same `attempt_fingerprint` |
 | `failed` | No prior JSON, `retain_prior_evidence=False` on `upstream_evidence` (refuted cache), or `input_fingerprint` **changed** with `retain_prior_fact=False` | `'error'` | Clears stale JSON payload, `observed_at`, `stale_at`, and `etag` so refuted or superseded evidence is never reused. | `1` on new `attempt_fingerprint`; `failure_count + 1` on repeated failures of that same `attempt_fingerprint` |
 | `inactive` | Any or none (`observations` only) | `'untracked'` or `'not_applicable'` | Clears the stale deadline. Drops the fact by default. With `retain_prior_fact=True`, keeps the historical payload, fingerprint and observation times. Excluded from `has_active_observation` and `has_check_error`. | `0` |
@@ -295,14 +296,15 @@ architecture still requires a different target ID.
 
 Before stream sync, the Web reader masks mismatched cells and omits their facets.
 On sync, a repository or service change removes the affected live cells and facet
-rows and queues the providers' capabilities for dependency checks in the same
-transaction. Historical OBS observations keep their original coordinates. The
+rows in the same transaction. Historical OBS observations keep their original coordinates. The
 aggregate build state describes the last observation, not a newly confirmed build.
 
 ### Bounded Capability Fan-Out
 
 Provider mutations schedule consumer `requires` re-evaluation without rewriting unchanged consumer projections.
-Changed `PackageBuildWrite` rows (insertions, state transitions, or `replace_all_targets=True` deletions, including batches paired with `ObservationWrite.fresh(domain="obs_build")` on an already-healthy observation) scope invalidation strictly to the changed `target_id`s; package-level observation health or standalone `fact_state` transitions (`failed`, `inactive`, recovery from non-`'ok'`, or standalone `rpm_spec` / `obs_build` writes) invalidate all provided targets of that package:
+The evaluator reads SPEC health and capability edges, not OBS. Only changes to
+those inputs can invalidate a consumer. Repository moves clear affected build
+cells. SPEC target removal still invalidates the corresponding capability edges.
 
 * **Distinct-package unit**: Consumer discovery deduplicates `pkg_id` per capability before applying `FANOUT_INLINE_LIMIT` or `DIRTY_DRAIN_BATCH_SIZE`, so packages declaring multiple version constraints or relations on the same capability never truncate fan-out slices.
 * **Inline path (`|D| <= FANOUT_INLINE_LIMIT`)**: `commit_package_batch()` pulls `observations.next_due_at` forward to `ts` for active future `requires` observations (`next_due_at > ts`) and reports the exact number of rows advanced in `invalidated_downstream_count`.
@@ -341,8 +343,8 @@ have caught up. Check the matching run report and deadlines separately.
 The CLI holds a per-database advisory lock across planning, network calls and
 publication. Use one canonical path and a local filesystem. The full pass waits;
 `collect --obs-status-only` skips a busy writer (exit 75), never syncs rules,
-requires a published inventory and usable OBS project metadata, and reevaluates
-local dependencies after draining invalidations. Status expires in 300 seconds;
+requires a published inventory and usable OBS project metadata and leaves
+SPEC dependency deadlines and pending cursors to the full pass. Status expires in 300 seconds;
 project and history evidence have independent 3,600-second lifetimes.
 
 ## 5. Read Queries, Facets, and Staleness Clock

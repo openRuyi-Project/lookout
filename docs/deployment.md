@@ -136,7 +136,13 @@ systemctl --user daemon-reload
 
 * `lookout-ng-obs.timer` requests a status pass once a minute. It uses web.toml
   without secrets; both overlays must resolve identical business rules. A lock
-  collision skips the tick (75). This is not a latency guarantee during a full pass.
+  collision skips the tick (75). Run it only alongside a healthy full collector:
+  a tick cannot renew the 3,600-second project metadata lease. It never drains
+  dependency cursors or evaluates SPEC requirements. Stop OBS polling if the
+  full collector is paused; backup remains independent.
+* [Additional release checks](monitoring.md) are manual. Rebuild the runtime
+  lock after dependency changes and publish the updated catalog with a full
+  collection before using them. No new service or schema reset is required.
 * `lookout-ng-backup.timer` schedules a daily, offline-network online SQLite
   backup. Monitor free space; move verified backups off-host and set retention
   before enabling. Never mount the backups directory in Web.
