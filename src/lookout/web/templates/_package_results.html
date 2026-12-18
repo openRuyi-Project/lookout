@@ -21,6 +21,16 @@ SPDX-License-Identifier: MulanPSL-2.0
       </a>
     {% endfor %}
   </nav>
+  {% if not summary_only %}
+    <details class="queues"{% if view.action %} open{% endif %}>
+      <summary>Maintenance queues{% if action_target %} · {{ action_target[0] }}{% endif %}</summary>
+      <nav class="presets" aria-label="Maintenance queues">
+        {% for key, (label, href) in action_links.items() %}
+          <a href="{{ href }}"{% if key == view.action %} aria-current="page"{% endif %}>{{ label }}</a>
+        {% endfor %}
+      </nav>
+    </details>
+  {% endif %}
   <details class="filters">
     <summary>
       <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
@@ -90,6 +100,9 @@ SPDX-License-Identifier: MulanPSL-2.0
         <tr>
           <th scope="row" class="package">
             <a href="{{ url }}">{{ pkg.name }}</a>
+            {% if action_target %}
+              <a class="quality" href="{{ url }}#{{ action_target[1] }}">{{ action_target[0] }}</a>
+            {% endif %}
             {% if view.sort == "impact" and pkg.reverse_dep_count %}
               <small>{{ pkg.reverse_dep_count }} dependents</small>
             {% endif %}
@@ -161,7 +174,10 @@ SPDX-License-Identifier: MulanPSL-2.0
   </table>
 {% else %}
   <div class="empty">
-    {% if not view.total and not view.q and not view.select_params %}
+    {% if view.action %}
+      <h2>No matching current evidence.</h2>
+      <p>Unrun and expired checks do not prove absence. <a href="/status?stream={{ view.stream_id }}">Check collection</a></p>
+    {% elif not view.total and not view.q and not view.select_params %}
       <h2>No packages in this stream yet.</h2>
       <p>There is no inventory to filter.</p>
       <a href="/status?stream={{ view.stream_id }}">Check collection</a>

@@ -14,6 +14,12 @@ from shutil import copytree
 from fastapi.testclient import TestClient
 
 from lookout.config import load_catalog_dir
+from lookout.domains.rpm_spec.models import (
+    DisabledCheck,
+    SpecFact,
+    TargetSpecSummary,
+    encode_spec_fact,
+)
 from lookout.domains.upstream_version.models import (
     UpstreamVersionFact,
     encode_upstream_version_fact,
@@ -42,7 +48,7 @@ _DECOYS = (
 
 
 def _signal(domain: str, state: str) -> ObservationWrite:
-    fact = {
+    fact: dict[str, object] = {
         "domain": domain,
         "state": state,
         "summary": "<script>untrusted</script>",
@@ -54,7 +60,17 @@ def _signal(domain: str, state: str) -> ObservationWrite:
         "candidate": "2" if domain == "toolchain" else None,
         "details": [_PR, *_DECOYS] if domain == "github" else [],
         "advisory_ids": ["CVE-2026-1234"] if domain == "security" else [],
+        "kev_ids": ["CVE-2026-1234"] if domain == "security" else None,
     }
+    if domain == "security":
+        fact["advisories"] = [
+            {
+                "advisory_id": "PYSEC-2026-1234",
+                "url": "https://osv.dev/vulnerability/PYSEC-2026-1234",
+                "references": ["https://example.org/patch", "javascript:alert(1)"],
+                "fixed_events": [{"kind": "ECOSYSTEM", "introduced": "0", "fixed": "1.2"}],
+            }
+        ]
     return ObservationWrite.fresh(
         stream_id="creek",
         name="demo",
@@ -69,6 +85,9 @@ def _signal(domain: str, state: str) -> ObservationWrite:
 
 def _assert_reviews(client: TestClient, alerts: dict[str, str]) -> None:
     html = client.get(_PATH).raise_for_status().text
+    assert "CISA KEV:" in html
+    assert 'href="https://osv.dev/vulnerability/PYSEC-2026-1234"' in html
+    assert 'href="https://example.org/patch"' in html and "fixed in <code>1.2" in html
     assert "CVE-2026-1234" in html and "&lt;script&gt;untrusted" in html
     assert f'href="{_PR}" rel="noopener noreferrer"' in html
     assert all(f'href="{url}"' not in html for url in _DECOYS)
@@ -108,8 +127,14 @@ def test_release_evidence_links_queues_and_deadline(tmp_path: Path) -> None:
         )
         response = client.get(_API).raise_for_status()
         data = response.json()["monitoring"]
+        url = "/api/v1/worklist?stream=creek"
+        assert not client.get(url).raise_for_status().json()["monitoring"]
+        url += "&monitoring=true"
+        assert client.get(url).raise_for_status().json()["monitoring"] == {"demo": data}
+        assert not client.get(url + "&q=absent").raise_for_status().json()["monitoring"]
         assert data["security"]["observed_at"] == 100
         assert data["security"]["version"] == "1.0"
+        assert data["security"]["advisories"][0]["fixed_events"][0]["fixed"] == "1.2"
         assert not data["security"]["historical"]
         assert data["toolchain"]["historical"]
         _assert_reviews(client, alerts)
@@ -117,6 +142,8 @@ def test_release_evidence_links_queues_and_deadline(tmp_path: Path) -> None:
         expired = client.get(_API, headers={"If-None-Match": response.headers["etag"]})
         previous = expired.raise_for_status().json()["monitoring"]["security"]
         assert previous["historical"] and previous["is_stale"]
+        work = client.get(url).raise_for_status().json()
+        assert work["sampled_at"] == now and work["monitoring"]["demo"]["security"] == previous
         assert "Historical · stale" in client.get(_PATH).text
 
 
@@ -191,3 +218,104 @@ def test_same_candidate_number_different_project(tmp_path: Path) -> None:
             )
             checks = client.get(_API).raise_for_status().json()["monitoring"]
             assert checks["toolchain"]["historical"] is (project != "demo")
+            actions = client.get("/api/v1/worklist?action=toolchain").raise_for_status().json()
+            assert actions["total"] == (1 if project == "demo" else 0)
+            work = client.get("/api/v1/worklist?monitoring=true").raise_for_status().json()
+            assert work["monitoring"]["demo"] == checks
+
+
+def _spec(name: str, disabled: bool) -> ObservationWrite:
+    fact = SpecFact(
+        spec_path=f"{name}.spec",
+        spec_sha256="a" * 64,
+        spec_commit=_HEAD,
+        name=name,
+        version="1.0",
+        release="1",
+        summary=None,
+        license=None,
+        url=None,
+        description=None,
+        buildsystem="demo",
+        go_module=None,
+        sources=(),
+        subpackages=(),
+        patch_cves=(),
+        changelog_cves=(),
+        lockfiles=(),
+        vendor_artifacts=(),
+        bundled_provides=(),
+        targets={
+            "rva23": TargetSpecSummary(
+                "rva23",
+                "riscv64",
+                "ok",
+                check_state="comments",
+                disabled_by=DisabledCheck(42) if disabled else None,
+            ),
+            "x86_64": TargetSpecSummary("x86_64", "x86_64", "ok", check_state="nonempty"),
+        },
+    )
+    return ObservationWrite.fresh(
+        stream_id="creek",
+        name=name,
+        domain="rpm_spec",
+        fact_state="ok",
+        fact_json=encode_spec_fact(fact),
+        input_fingerprint=name,
+        stale_after_sec=20,
+        next_due_at=120,
+    )
+
+
+def test_action_scope_is_shared_by_facets_export_and_html(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "actions.db"
+    now = 110
+    app = create_app(db_path=db, catalog=catalog, clock=lambda: now)
+    names = ("demo", "demo-no-proof")
+    with closing(open_writer(db)) as writer, TestClient(app) as client:
+        sync_catalog_streams(writer, catalog)
+        assert client.get("/api/v1/packages?action=kev").status_code == 503
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite("creek", n, spec_commit=_HEAD, packaged_version="1.0")
+                for n in names
+            ],
+            publication=SpecInventory("creek", catalog, None, _HEAD, frozenset(names)),
+            observations=[_spec(n, n == "demo") for n in names],
+            now=100,
+        )
+        commit_package_batch(
+            writer,
+            observations=[
+                _signal("github", "active"),
+                _signal("security", "advisory"),
+                _signal("ecosystem_requires", "blocked"),
+            ],
+            now=100,
+        )
+        assert client.get("/api/v1/packages?action=typo").status_code == 422
+        assert client.get("/api/v1/packages?action=open_issue").json()["total"] == 0
+        html = client.get(_PATH).raise_for_status().text
+        assert "Tests disabled" in html and "line 42" in html and "nonempty" in html
+        for key in ("open_pr", "kev", "tests_disabled", "ecosystem_requires"):
+            params = f"?stream=creek&action={key}&q=demo&sort=impact&per_page=1"
+            listing = client.get("/api/v1/packages" + params).raise_for_status().json()
+            assert listing["total"] == 1 and listing["items"][0]["name"] == "demo"
+            assert listing["facet_counts"]["source"] == {"ok": 1}
+            work = client.get("/api/v1/worklist" + params + "&select=source=ok").json()
+            assert work["items"] == listing["items"] and work["action"] == key
+            assert client.get("/api/v1/worklist?action=" + key + "&q=demo-no").json()["total"] == 0
+            page = client.get("/" + params).raise_for_status().text
+            assert f'name="action" value="{key}"' in page and "Export worklist" in page
+        url = "/api/v1/packages?action=kev&q=de"
+        now = 120
+        assert client.get("/api/v1/packages?action=tests_disabled").json()["total"] == 0
+        current = client.get(url).raise_for_status()
+        assert current.json()["total"] == 1
+        # The SPEC expired earlier, so the row's minimum deadline no longer moves.
+        now = 160
+        expired = client.get(url, headers={"If-None-Match": current.headers["ETag"]})
+        assert expired.status_code == 200 and expired.json()["total"] == 0

@@ -7,7 +7,6 @@
 
 """Package HTTP adapters. HTML and JSON share queries, not representation validators."""
 
-import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +19,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from pydantic import BaseModel, ConfigDict
 
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
+from lookout.domains.monitoring.models import is_advisory_url
 from lookout.domains.obs_build.models import describe_obs_status
 from lookout.domains.requires.models import describe_requires_state
 from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
@@ -34,9 +34,17 @@ from lookout.kernel import (
     read_tx,
 )
 from lookout.kernel.query import PackageQuery
+from lookout.web.actions import action_scope, github_link
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
-from lookout.web.detail import PackageDetailView, detail_snapshot, release_comparison
+from lookout.web.detail import (
+    MonitoringView,
+    PackageDetailView,
+    detail_snapshot,
+    release_comparison,
+    worklist_monitoring,
+)
 from lookout.web.listing import (
+    Action,
     PackageListItem,
     PackageListView,
     build_groups,
@@ -62,14 +70,6 @@ def _detail_href(package_name: str, query: str) -> str:
     return f"/packages/{quote(package_name, safe='')}{query}"
 
 
-def _github_link(value: str) -> bool:
-    # Keep other provider details inert, including lookalikes and URLs with credentials.
-    return bool(re.fullmatch(
-        r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*/(?:pull|issues)/[1-9][0-9]*",
-        value,
-    ))
-
-
 def _utc_clock(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, UTC).isoformat(timespec="minutes")
 
@@ -86,7 +86,8 @@ def create_jinja_env() -> Environment:
     filters = cast(dict[str, Any], env.filters)
     filters["release_comparison"] = release_comparison
     filters["utc_clock"] = _utc_clock
-    filters["github_link"] = _github_link
+    filters["github_link"] = github_link
+    filters["advisory_link"] = is_advisory_url
     filters["review_signals"] = review_signals
     filters["build_groups"] = build_groups
     filters["obs_status"] = describe_obs_status
@@ -128,6 +129,7 @@ class ListingParams(BaseModel):
     sort: SortOrder = "name"
     page: int = 1
     per_page: int = 100
+    action: Action | None = None
 
     def package_query(self, stream_id: str) -> PackageQuery:
         return PackageQuery(
@@ -150,7 +152,9 @@ def _listing(
     catalog, _ = state.current_snapshot()
     stream = resolve_stream(catalog, params.stream)
     query = params.package_query(stream.stream_id)
-    with state.reader() as conn:
+    with state.reader() as conn, read_tx(conn):
+        now = state.clock()
+        query = action_scope(conn, catalog, query, params.action, now)
         return listing_snapshot(
             conn,
             catalog,
@@ -158,7 +162,8 @@ def _listing(
             representation=representation,
             theme=theme,
             if_none_match=request.headers.get("If-None-Match"),
-            ts=state.clock(),
+            ts=now,
+            action=params.action,
         )
 
 
@@ -206,6 +211,7 @@ def list_packages_html(request: Request, params: Annotated[ListingParams, Query(
         page=view.page,
         per_page=view.per_page,
         select=view.select_params,
+        action=view.action,
     )
     env = request.app.state.lookout.jinja
     html = env.get_template("packages.html").render(
@@ -242,7 +248,7 @@ def get_package_detail_html(
     theme = resolve_theme(request)
     # Carry only listing parameters, never a caller-supplied return URL.
     listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v5:{listing}", theme)
+    etag, detail = _detail(request, name, params.stream, f"dossier-v6:{listing}", theme)
     headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -259,7 +265,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v4")
+    etag, detail = _detail(request, name, stream, "json-detail-v5")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -282,9 +288,12 @@ class Worklist:
     sort: SortOrder
     total: int
     items: tuple[PackageListItem, ...]
+    monitoring: dict[str, dict[str, MonitoringView]]
+    action: Action | None
 
 
 class WorklistParams(ListingParams):
+    monitoring: bool = False
     revision: int | None = None
 
 
@@ -306,7 +315,13 @@ def export_worklist(
             raise HTTPException(503, "No SPEC inventory published for the active catalog")
         now = state.clock()
         bound = listing_targets(conn, stream, query)
+        query = action_scope(conn, catalog, query, params.action, now)
         rows = query.worklist(conn, now)
+        items = tuple(public_item(row, stream, bound) for row in rows)
+        evidence = (
+            worklist_monitoring(conn, catalog, stream.stream_id, tuple(i.name for i in items), now)
+            if params.monitoring else {}
+        )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Disposition"] = (
         f'attachment; filename="worklist-{meta.revision}.json"'
@@ -322,5 +337,7 @@ def export_worklist(
         query.filters.to_select_params(),
         query.sort,
         len(rows),
-        tuple(public_item(row, stream, bound) for row in rows),
+        items,
+        evidence,
+        params.action,
     )

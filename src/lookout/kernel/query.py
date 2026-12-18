@@ -6,6 +6,7 @@
 
 """Parameterized SQL package query and disjunctive facet-count compiler."""
 
+import json
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
@@ -277,38 +278,39 @@ def _candidate_columns_sql(requested: set[str] | None, filters: FilterQuery) -> 
     return ", ".join(cols)
 
 
-def _compile_text_ctes(
+def _compile_candidates(
     query_text: str,
     stream_id: str,
     *,
+    names: tuple[str, ...] | None,
     columns_sql: str,
     materialize: bool,
 ) -> tuple[list[str], list[object], bool]:
-    """Compile FTS5 trigram (len >= 3) or idx_proj_stream_sort range (len 1..2) CTEs."""
-    if not query_text:
+    """Intersect the search with an optional, snapshot-local set before counting facets."""
+    if not query_text and names is None:
         return [], [], False
-
     mode = "MATERIALIZED" if materialize else "NOT MATERIALIZED"
+    source = "package_projection AS p"
+    predicate = "p.stream_id = ?"
+    params: list[object] = [stream_id]
     if len(query_text) >= 3:
         # Stream FTS hits into the projection. Only the facet branches reuse candidates.
-        ctes = [
-            f"base_cand AS {mode} ("
-            f"SELECT {columns_sql} FROM package_fts "
-            "CROSS JOIN package_projection AS p ON p.pkg_id = package_fts.rowid "
-            "WHERE package_fts MATCH ? AND p.stream_id = ?)",
-        ]
-        return ctes, [_escape_fts_phrase(query_text), stream_id], True
-
-    folded = query_text.casefold()
-    upper = _prefix_upper_bound(folded)
-    predicate = "p.stream_id = ? AND p.name_sort >= ?"
-    params: list[object] = [stream_id, folded]
-    if upper is not None:
-        predicate += " AND p.name_sort < ?"
-        params.append(upper)
-    return [
-        f"base_cand AS {mode} (SELECT {columns_sql} FROM package_projection AS p WHERE {predicate})"
-    ], params, True
+        source = f"package_fts CROSS JOIN {source} ON p.pkg_id = package_fts.rowid"
+        predicate += " AND package_fts MATCH ?"
+        params.append(_escape_fts_phrase(query_text))
+    elif query_text:
+        folded = query_text.casefold()
+        predicate += " AND p.name_sort >= ?"
+        params.append(folded)
+        if (upper := _prefix_upper_bound(folded)) is not None:
+            predicate += " AND p.name_sort < ?"
+            params.append(upper)
+    if names is not None:
+        # An empty queue is a restriction, not an instruction to show the whole stream.
+        predicate += " AND p.name IN (SELECT value FROM json_each(?))"
+        params.append(json.dumps(names))
+    cte = f"base_cand AS {mode} (SELECT {columns_sql} FROM {source} WHERE {predicate})"
+    return [cte], params, True
 
 
 def _compile_check_predicate(values: tuple[str, ...], ts: int) -> tuple[str, list[object]]:
@@ -550,6 +552,7 @@ def _execute_total_and_facets(
     *,
     stream_id: str,
     query_text: str,
+    names: tuple[str, ...] | None,
     filters: FilterQuery,
     requested: set[str] | None,
     ts: int,
@@ -559,8 +562,8 @@ def _execute_total_and_facets(
     shared = wanted.difference(selected)
     partition = next((f for f in PROJECTION_FACET_COLUMNS if f in shared), None)
     cols = _candidate_columns_sql(requested, filters)
-    ctes, params, has_base = _compile_text_ctes(
-        query_text, stream_id, columns_sql=cols, materialize=bool(wanted)
+    ctes, params, has_base = _compile_candidates(
+        query_text, stream_id, columns_sql=cols, materialize=bool(wanted), names=names
     )
 
     scope = _compile_scope_clauses(
@@ -611,6 +614,7 @@ def _execute_page_items(
     *,
     stream_id: str,
     query_text: str,
+    names: tuple[str, ...] | None,
     filters: FilterQuery,
     sort: SortOrder,
     limit: int,
@@ -624,10 +628,11 @@ def _execute_page_items(
     )
     # NOT MATERIALIZED lets SQLite inline single-consumer base_cand so the bounded Top-N heap
     # discards non-winning rows before reading overflow summary_json pages.
-    ctes, params, has_base = _compile_text_ctes(
+    ctes, params, has_base = _compile_candidates(
         query_text,
         stream_id,
         columns_sql=f"{_ITEM_SELECT_COLUMNS}, p.name_sort",
+        names=names,
         materialize=False,
     )
     from_sql, where_sql, scope_params = _compile_scope_clauses(
@@ -672,6 +677,7 @@ class PackageQuery:
     sort: SortOrder = "name"
     page: int = 1
     per_page: int = 100
+    names: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         stream = _clean_query_token(
@@ -691,7 +697,8 @@ class PackageQuery:
         if not conn.in_transaction:
             raise StorageError("a worklist requires an active read transaction")
         rows = _execute_page_items(
-            conn, stream_id=self.stream_id, query_text=self.q, filters=self.filters,
+            conn, stream_id=self.stream_id, query_text=self.q, names=self.names,
+            filters=self.filters,
             sort=self.sort, limit=MAX_WORKLIST + 1, offset=0, ts=now,
         )
         if len(rows) > MAX_WORKLIST:
@@ -714,6 +721,7 @@ class PackageQuery:
             conn,
             stream_id=self.stream_id,
             query_text=self.q,
+            names=self.names,
             filters=self.filters,
             requested=requested,
             ts=now,
@@ -725,6 +733,7 @@ class PackageQuery:
                 conn,
                 stream_id=self.stream_id,
                 query_text=self.q,
+                names=self.names,
                 filters=self.filters,
                 sort=self.sort,
                 limit=self.per_page,

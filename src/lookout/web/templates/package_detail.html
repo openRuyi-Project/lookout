@@ -466,7 +466,33 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% if signal.state != "disabled" %}<span class="state">{{ signal.state | replace("_", " ") }}</span>{% endif %}
           </h3>
           <p>{{ signal.summary }}</p>
+          {% if signal.kev_ids %}
+            <p><strong>CISA KEV:</strong> {{ signal.kev_ids | join(", ") }}</p>
+          {% elif signal.domain == "security" and signal.advisory_ids and signal.kev_ids is none %}
+            <p class="meta-text">KEV priority unverified.</p>
+          {% endif %}
           {% if signal.advisory_ids %}<code>{{ signal.advisory_ids | join(", ") }}</code>{% endif %}
+          {% if signal.advisories %}
+            {% for advisory in signal.advisories %}
+              <div>
+                {% if advisory.url | advisory_link %}
+                  <a href="{{ advisory.url }}" rel="noopener noreferrer">{{ advisory.advisory_id }}</a>
+                {% else %}
+                  {{ advisory.advisory_id }}
+                {% endif %}
+                {% for ref in advisory.references if ref | advisory_link %}
+                  · <a href="{{ ref }}" rel="noopener noreferrer">Reference {{ loop.index }}</a>
+                {% endfor %}
+                {% for event in advisory.fixed_events %}
+                  <div>
+                    {{ event.kind }}{% if event.repository %} · <code>{{ event.repository }}</code>{% endif %}:
+                    {% if event.introduced == "0" %}From the beginning{% else %}Introduced <code>{{ event.introduced }}</code>{% endif %}
+                    → fixed {% if event.kind == "GIT" %}in commit{% else %}in{% endif %} <code>{{ event.fixed }}</code>
+                  </div>
+                {% endfor %}
+              </div>
+            {% endfor %}
+          {% endif %}
           {% for note in signal.details %}
             {% if domain == "github" and note | github_link %}
               <a href="{{ note }}" rel="noopener noreferrer">{{ note }}</a>
@@ -515,6 +541,7 @@ SPDX-License-Identifier: MulanPSL-2.0
             <th scope="col">Status</th>
             <th scope="col">Version</th>
             <th scope="col">Capabilities</th>
+            <th scope="col">%check declaration</th>
           </tr>
         </thead>
         <tbody>
@@ -540,10 +567,21 @@ SPDX-License-Identifier: MulanPSL-2.0
                   <span class="meta-text">Not evaluated</span>
                 {% endif %}
               </td>
+              <td>
+                {{ t_spec.check_state or "Unknown" }}
+                {% if t_spec.disabled_by %}
+                  <strong>Tests disabled</strong> · line {{ t_spec.disabled_by.line }}:
+                  {% if t_spec.disabled_by.option %}
+                    <code>%bcond {{ t_spec.disabled_by.option }}</code>
+                  {% else %}
+                    <code>%check</code> overrides the build system default
+                  {% endif %}
+                {% endif %}
+              </td>
             </tr>
           {% else %}
             <tr>
-              <td colspan="5">No target evaluations recorded.</td>
+              <td colspan="6">No target evaluations recorded.</td>
             </tr>
           {% endfor %}
         </tbody>

@@ -7,14 +7,17 @@
 
 """Package evidence. Current source agreement is not a stored build result."""
 
+import json
 import sqlite3
 from dataclasses import dataclass, replace
+from itertools import groupby
+from operator import itemgetter
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from lookout.config import BuildTarget, PackagePolicy, ResolvedCatalog, StreamConfig
-from lookout.domains.monitoring.models import Finding
+from lookout.domains.monitoring.models import Finding, monitor_disabled
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -183,20 +186,37 @@ class MonitoringView(Finding):
 _MONITOR = TypeAdapter(MonitoringView)
 
 
+@dataclass(frozen=True, slots=True)
+class _Source:
+    name: str
+    spec_commit: str | None
+    packaged_version: str | None
+
+
+def _current(row: sqlite3.Row | None, ts: int) -> bool:
+    return bool(
+        row and row["current_input"] and row["check_state"] == "ok"
+        and row["stale_at"] is not None and row["stale_at"] > ts
+    )
+
+
 def _monitoring(
     facts: dict[str, str],
     checks: dict[str, sqlite3.Row],
     policy: PackagePolicy,
-    item: PackageListItem,
+    item: _Source,
     published: bool,
     candidate: tuple[str, str] | None,
     ts: int,
 ) -> dict[str, MonitoringView]:
     views: dict[str, MonitoringView] = {}
-    for domain in sorted(MONITOR_DOMAINS & (facts.keys() | policy.disabled_monitors)):
-        disabled = domain in policy.disabled_monitors
+    for domain in sorted(MONITOR_DOMAINS & (checks.keys() | policy.disabled_monitors)):
+        disabled = monitor_disabled(domain, policy.disabled_monitors)
         if domain not in facts:
-            views[domain] = MonitoringView(domain, "disabled", "No stored evidence", disabled=True)
+            state = "disabled" if disabled else checks[domain]["check_state"]
+            views[domain] = MonitoringView(
+                domain, state, "No stored evidence", check_state=state, disabled=disabled
+            )
             continue
         try:
             fact = _MONITOR.validate_json(facts[domain], strict=True)
@@ -207,8 +227,7 @@ def _monitoring(
         row = checks[domain]
         stale = row["stale_at"] is not None and row["stale_at"] <= ts
         historical = (
-            disabled or stale or not published or not row["current_input"]
-            or row["check_state"] != "ok"
+            disabled or not published or not _current(row, ts)
             or fact.spec_commit != item.spec_commit
             or fact.packaged_version != item.packaged_version
             or (fact.candidate is not None and candidate != (
@@ -340,6 +359,17 @@ def _obs_evidence(
         raise StorageError(f"invalid OBS evidence for {name!r}") from exc
 
 
+def _version_fact(name: str, facts: dict[str, str]) -> UpstreamVersionFact | None:
+    try:
+        return (
+            decode_upstream_version_fact(facts[VERSION_DOMAIN_ID], expected_name=name)
+            if VERSION_DOMAIN_ID in facts
+            else None
+        )
+    except ValueError as exc:
+        raise StorageError(f"invalid upstream_version evidence for {name!r}") from exc
+
+
 def _decode_detail_facts(
     name: str, facts: dict[str, str]
 ) -> tuple[
@@ -352,14 +382,7 @@ def _decode_detail_facts(
         spec = decode_spec_fact(facts["rpm_spec"]) if "rpm_spec" in facts else None
     except ValueError as exc:
         raise StorageError(f"invalid SPEC evidence for {name!r}") from exc
-    try:
-        version = (
-            decode_upstream_version_fact(facts[VERSION_DOMAIN_ID], expected_name=name)
-            if VERSION_DOMAIN_ID in facts
-            else None
-        )
-    except ValueError as exc:
-        raise StorageError(f"invalid upstream_version evidence for {name!r}") from exc
+    version = _version_fact(name, facts)
     try:
         requires = (
             decode_requires_fact(facts[REQUIRES_DOMAIN_ID], expected_name=name)
@@ -388,23 +411,76 @@ def _requires_due(check: sqlite3.Row | None, ts: int) -> bool:
 
 
 def _candidate_release(
-    item: PackageListItem,
+    item: _Source,
     catalog: ResolvedCatalog,
     policy: PackagePolicy,
     version: UpstreamVersionFact | None,
+    checks: dict[str, sqlite3.Row],
+    ts: int,
 ) -> tuple[str, str] | None:
     # A label or watch can change without moving the release; a reused track ID cannot prove it.
     track = catalog.tracks.get(policy.comparison_track or "")
+    latest = checks.get(VERSION_DOMAIN_ID)
     if (
-        item.version_state == "outdated"
-        and item.upstream_version
+        _current(latest, ts)
         and track
         and version
+        and version.fact_state == "outdated"
+        and version.spec_commit == item.spec_commit
+        and version.packaged_version == item.packaged_version
+        and version.latest_version
         and version.upstream_id
         and version.matches_comparison(policy, track)
     ):
-        return version.upstream_id, item.upstream_version
+        return version.upstream_id, version.latest_version
     return None
+
+
+def worklist_monitoring(
+    conn: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    stream_id: str,
+    names: tuple[str, ...],
+    ts: int,
+    *,
+    domains: frozenset[str] = MONITOR_DOMAINS,
+) -> dict[str, dict[str, MonitoringView]]:
+    """Use the worklist's read transaction and clock, not a later detail request per row."""
+    if not names:
+        return {}
+    requested = domains
+    if domains.intersection({"license", "toolchain", "ecosystem_requires"}):
+        requested = domains | {VERSION_DOMAIN_ID}
+    records = conn.execute(
+        """
+        SELECT p.name, p.spec_commit, p.packaged_version, c.domain, c.fact_state,
+               c.check_state, c.observed_at, c.stale_at, f.fact_json,
+               c.attempt_fingerprint = c.input_fingerprint AS current_input
+        FROM json_each(?) AS selection
+        JOIN packages p ON p.stream_id=? AND p.name=selection.value
+        JOIN observation_checks c ON c.pkg_id=p.pkg_id
+        LEFT JOIN observation_facts f ON f.pkg_id=p.pkg_id AND f.domain=c.domain
+        WHERE c.domain IN (SELECT value FROM json_each(?))
+        ORDER BY p.pkg_id
+        """,
+        (json.dumps(names), stream_id, json.dumps(sorted(requested))),
+    )
+    result: dict[str, dict[str, MonitoringView]] = {}
+    for name, group in groupby(records, itemgetter("name")):
+        checks = {r["domain"]: r for r in group}
+        if not MONITOR_DOMAINS.intersection(checks):
+            continue
+        row = next(iter(checks.values()))
+        item = _Source(name, row["spec_commit"], row["packaged_version"])
+        policy = catalog.policy_for(name, stream_id)
+        facts = {k: r["fact_json"] for k, r in checks.items() if r["fact_json"]}
+        latest = checks.get(VERSION_DOMAIN_ID)
+        version = (
+            _version_fact(name, facts) if latest and latest["fact_state"] == "outdated" else None
+        )
+        candidate = _candidate_release(item, catalog, policy, version, checks, ts)
+        result[name] = _monitoring(facts, checks, policy, item, True, candidate, ts)
+    return result
 
 
 def _previous_assessment(
@@ -501,7 +577,8 @@ def detail_snapshot(
 
     spec, version, requires, upstream_reqs = _decode_detail_facts(name, facts)
     item = public_item(row, stream, bound)
-    candidate = _candidate_release(item, catalog, policy, version)
+    source = _Source(item.name, item.spec_commit, item.packaged_version)
+    candidate = _candidate_release(source, catalog, policy, version, checks, ts)
     different_inputs = requires is not None and (
         requires.fact_state != item.requires_state
         or requires.spec_commit != item.spec_commit
@@ -539,6 +616,6 @@ def detail_snapshot(
         upstream_requirements_historical=_previous_assessment(
             upstream_reqs, item, catalog, statuses, policy, candidate,
         ),
-        monitoring=_monitoring(facts, checks, policy, item, head is not None, candidate, ts),
+        monitoring=_monitoring(facts, checks, policy, source, head is not None, candidate, ts),
         rule_proposal=proposal,
     )

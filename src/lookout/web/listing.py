@@ -9,6 +9,7 @@
 
 import sqlite3
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlencode
 
 from pydantic import BaseModel, ValidationError
@@ -25,11 +26,23 @@ from lookout.kernel import (
     StorageError,
     read_meta_state,
     read_published_head,
-    read_tx,
 )
 from lookout.kernel.query import PackageQuery
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied, stream_projection_stale_marker
+
+type Action = Literal[
+    "kev", "open_pr", "open_issue", "toolchain", "ecosystem_requires", "tests_disabled"
+]
+# Queue key -> (maintainer-facing label, evidence section).
+ACTIONS: dict[Action, tuple[str, str]] = {
+    "kev": ("Known exploited", "monitor-security"),
+    "open_pr": ("Open PRs", "monitor-github"),
+    "open_issue": ("Open issues", "monitor-github"),
+    "toolchain": ("Toolchain blockers", "monitor-toolchain"),
+    "ecosystem_requires": ("Ecosystem blockers", "monitor-ecosystem_requires"),
+    "tests_disabled": ("Tests disabled", "spec-heading"),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +122,7 @@ class PackageListView:
     items: tuple[PackageListItem, ...]
     facet_counts: dict[str, dict[str, int]]
     inventory_published: bool = False
+    action: Action | None = None
 
 
 class _Summary(BaseModel):
@@ -179,34 +193,37 @@ def listing_snapshot(
     theme: str,
     if_none_match: str | None,
     ts: int,
+    action: Action | None = None,
 ) -> tuple[str, PackageListView | None]:
     stream = catalog.streams[query.stream_id]
     selections = query.filters.selections
     params = query.filters.to_select_params()
-    with read_tx(conn):
-        meta = read_meta_state(conn)
-        bound = listing_targets(conn, stream, query)
-        marker = stream_projection_stale_marker(conn, meta, query.stream_id, ts)
-        etag = entity_tag(
-            meta.revision,
-            catalog,
-            query.stream_id,
-            representation,
-            theme,
-            marker,
-            query.q,
-            params,
-            query.sort,
-            query.page,
-            query.per_page,
-        )
-        if if_none_match_satisfied(if_none_match, etag):
-            return etag, None
-        head = read_published_head(conn, catalog, query.stream_id)
-        result = query.in_snapshot(conn, revision=meta.revision, now=ts)
+    meta = read_meta_state(conn)
+    bound = listing_targets(conn, stream, query)
+    marker = stream_projection_stale_marker(conn, meta, query.stream_id, ts)
+    etag = entity_tag(
+        meta.revision,
+        catalog,
+        query.stream_id,
+        representation,
+        theme,
+        marker,
+        action,
+        query.names,
+        query.q,
+        params,
+        query.sort,
+        query.page,
+        query.per_page,
+    )
+    if if_none_match_satisfied(if_none_match, etag):
+        return etag, None
+    head = read_published_head(conn, catalog, query.stream_id)
+    result = query.in_snapshot(conn, revision=meta.revision, now=ts)
 
     return etag, PackageListView(
         revision=result.revision,
+        action=action,
         inventory_published=head is not None,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
@@ -275,6 +292,7 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
         page: int = 1,
         stream: str = view.stream_id,
         sort: SortOrder = view.sort,
+        action: Action | None = view.action,
     ) -> str:
         if stream != view.stream_id:
             # Target bindings are verified for the current stream only.
@@ -287,6 +305,7 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
                 "page": page,
                 "per_page": view.per_page,
                 "select": selections,
+                **({"action": action} if action else {}),
             },
             doseq=True,
         )
@@ -309,9 +328,20 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
             options.append(FacetOptionView(value, count, token in removal, link))
         return options
 
-    clear = href(())
+    clear = href((), action=None)
+
+    def action_views() -> dict[str, object]:
+        links = {
+            key: (title, href((), sort=priority, action=key)) for key, (title, _) in ACTIONS.items()
+        }
+        return {
+            "action_links": links,
+            "action_target": ACTIONS[view.action] if view.action else None,
+        }
 
     def issue_views() -> list[tuple[str, str, bool, int | None]]:
+        if view.action:
+            return [("All", clear, False, None)]
         presets: list[tuple[str, str, bool, int | None]] = [
             ("All", clear, not params, view.total if not params else None)
         ]
@@ -344,6 +374,7 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
     return {
         "target_failures": target_failures(),
         "presets": issue_views(),
+        **action_views(),
         "clear_href": clear,
         "api_href": "/api/v1/packages" + href(page=view.page)[1:],
         "facet_groups": [

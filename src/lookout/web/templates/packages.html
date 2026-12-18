@@ -23,6 +23,7 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% block content %}
   <section class="panel workspace" aria-label="Package explorer">
     <form id="package-filter-form" class="toolbar" action="/" method="get">
+      {% if view.action %}<input type="hidden" name="action" value="{{ view.action }}">{% endif %}
       {% for sel in view.select_params %}
         <input type="hidden" name="select" value="{{ sel }}">
       {% endfor %}
