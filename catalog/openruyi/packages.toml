@@ -12,6 +12,7 @@ breeze = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 calico = {monitors = {eol = {product = "calico", cycle_parts = 2}}}
 ceph = {monitors = {eol = {product = "ceph", cycle_parts = 1}}}
 clamav = {monitors = {eol = {product = "clamav", cycle_parts = 2}}}
+clang-wrap = {monitors = {rpm_spec = {local_sources = ["macros.clang-wrap"]}}}
 cloud-hypervisor = {compare = "cloud-hypervisor@commits", watch = ["cloud-hypervisor"]}
 containerd = {monitors = {security = {vendor = "linuxfoundation", product = "containerd"}, eol = {product = "containerd", cycle_parts = 2}}}
 curl = {monitors = {security = {vendor = "haxx", product = "curl"}}}
@@ -90,7 +91,7 @@ libxml2 = {monitors = {security = {vendor = "xmlsoft", product = "libxml2"}}}
 linux = {monitors = {security = {vendor = "linux", product = "linux_kernel", part = "o"}, eol = {product = "linux", cycle_parts = 2}}}
 linux-headers = {monitors = {eol = {product = "linux", cycle_parts = 2}}}
 linux-lts = {monitors = {security = {vendor = "linux", product = "linux_kernel", part = "o"}, eol = {product = "linux", cycle_parts = 2}}}
-linux-lts-kmhv2 = {monitors = {eol = {product = "linux", cycle_parts = 2}}}
+linux-lts-kmhv2 = {monitors = {eol = {product = "linux", cycle_parts = 2}, rpm_spec = {local_sources = ["series"]}}}
 lua = {monitors = {security = {vendor = "lua", product = "lua"}, eol = {product = "lua", cycle_parts = 2}}}
 mariadb = {monitors = {security = {vendor = "mariadb", product = "mariadb"}, eol = {product = "mariadb", cycle_parts = 2}}}
 memcached = {monitors = {security = {vendor = "memcached", product = "memcached"}, eol = {product = "memcached", cycle_parts = 2}}}
@@ -101,6 +102,7 @@ nginx = {monitors = {security = {vendor = "f5", product = "nginx"}, eol = {produ
 nodejs = {monitors = {security = {vendor = "nodejs", product = "node.js"}, eol = {product = "nodejs", cycle_parts = 1}}}
 oniguruma = {monitors = {eol = {product = "oniguruma", cycle_parts = 1}}}
 openvpn = {monitors = {eol = {product = "openvpn", cycle_parts = 2}}}
+pam = {monitors = {rpm_spec = {local_sources = ["macros.pam"]}}}
 pcre2 = {monitors = {security = {vendor = "pcre", product = "pcre2"}}}
 perl = {monitors = {security = {vendor = "perl", product = "perl"}, eol = {product = "perl", cycle_parts = 2}}}
 php = {monitors = {security = {vendor = "php", product = "php"}, eol = {product = "php", cycle_parts = 2}}}

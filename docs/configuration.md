@@ -285,36 +285,6 @@ independently with `monitors.upstream_requirements = false`.
   `catalog_digest`. Updating a mapping triggers local re-evaluation from cached
   release declarations without external HTTP requests.
 
-### Audit or convert v0.6 rules offline
-
-The shipped catalog has 5,715 legacy tracks, the additional `openssl@3.0`
-track and 184 package policies. The compact catalog under `tests/fixtures/`
-is not the deployment default. The converter handles rules only. It does
-not import SQLite history, host settings or distribution dependency aliases.
-
-From the source checkout with the project environment active, work on a
-**separate, unpublished directory**. Start with the target streams and any
-local catalog extensions you want to keep.
-
-```sh
-stage=$(mktemp -d)
-cp catalog/openruyi/*.toml "$stage/"
-PYTHONPATH="$PWD/src:$PWD" python scripts/convert_v06_catalog.py --v06-config-dir ../lookout/config --target-dir "$stage" --check
-```
-
-Exit 0 means the proposed result validates. Exit 1 lists conflicting keys
-and fields without writing. Exit 2 reports invalid input or an I/O failure.
-Review conflicts before explicitly selecting `--on-conflict prefer-v06` or
-`--on-conflict prefer-target`. Rerun without `--check` to write the stage.
-The converter chooses whole track definitions and preserves target package
-notes and branch exceptions. A legacy `comparable = false` disables comparison.
-Only a binding supported by the **source** tracks can supply an extra watch.
-
-Unchanged files keep their original bytes (`written: false` if nothing changes).
-Changed files are rendered in full and can lose comments. The writer replaces
-one file at a time, not the whole directory. Discard the stage on failure.
-Validate with `lookout config-dump --catalog-dir "$stage"` before publication.
-
 ### Read and propose rules
 
 The detail page shows the effective host policy. The editable TOML instead
@@ -337,7 +307,7 @@ public declaration, even when a host override hides a change from the collector.
 
 ## 4. Catalog Reference
 
-Catalog maintainers edit `streams.toml`, `versions.toml`, and `packages.toml` inside a catalog directory and validate changes directly with `lookout config-dump --catalog-dir catalog/openruyi`.
+Catalog maintainers edit `streams.toml`, `versions.toml`, `packages.toml`, and `dependencies.toml` inside `catalog/openruyi/` and validate changes directly with `lookout config-dump --catalog-dir catalog/openruyi`. The compact catalog under `tests/fixtures/catalog/` is for automated tests only, not for deployment.
 
 ### Naming Rules
 
@@ -486,4 +456,13 @@ track_label = "3.0-lts"
 [openssl.monitors]
 security = { vendor = "openssl", product = "openssl" }
 eol = false
+```
+
+### Stage Local SPEC Auxiliary Files
+
+When a package's `.spec` evaluates sibling files in `%{_sourcedir}` during header parsing (such as `%include`, `%load`, or a patch series list), declare up to 16 distinct flat regular Git filenames (`<= 1 MiB` each, without path separators) under `monitors.rpm_spec.local_sources`:
+
+```toml
+# packages.toml
+pam = { monitors = { rpm_spec = { local_sources = ["macros.pam"] } } }
 ```
