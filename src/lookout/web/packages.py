@@ -16,7 +16,7 @@ from urllib.parse import quote, urlencode
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
 from lookout.domains.monitoring.models import is_advisory_url
@@ -33,7 +33,8 @@ from lookout.kernel import (
     read_published_head,
     read_tx,
 )
-from lookout.kernel.query import PackageQuery
+from lookout.kernel.query import MAX_PER_PAGE, PackageQuery
+from lookout.web import PROBLEM_RESPONSE
 from lookout.web.actions import action_scope, github_link
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
 from lookout.web.detail import (
@@ -127,8 +128,8 @@ class ListingParams(BaseModel):
     q: str = ""
     select: tuple[str, ...] = ()
     sort: SortOrder = "name"
-    page: int = 1
-    per_page: int = 100
+    page: int = Field(default=1, ge=1)
+    per_page: int = Field(default=100, ge=1, le=MAX_PER_PAGE)
     action: Action | None = None
 
     def package_query(self, stream_id: str) -> PackageQuery:
@@ -297,7 +298,9 @@ class WorklistParams(ListingParams):
     revision: int | None = None
 
 
-@router.get("/api/v1/worklist", responses={409: {"description": "Revision changed"}})
+@router.get(
+    "/api/v1/worklist", responses={409: {**PROBLEM_RESPONSE, "description": "Revision changed"}}
+)
 def export_worklist(
     request: Request, response: Response, params: Annotated[WorklistParams, Query()]
 ) -> Worklist:

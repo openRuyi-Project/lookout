@@ -23,6 +23,7 @@ from lookout.kernel import (
     open_writer,
     sync_catalog_streams,
 )
+from lookout.web import PROBLEM_MEDIA_TYPE
 from lookout.web.app import create_app
 
 _CATALOG = Path(__file__).parents[1] / "fixtures/catalog"
@@ -174,7 +175,8 @@ def test_pinned_worklist_and_unpublished_catalog(
             publication=SpecInventory("creek", catalog, None, head, names),
         )
         status = client.get("/api/v1/status").raise_for_status().json()
-        url = "/api/v1/worklist?q=lib&select=build=untracked&per_page=1&page=2&sort=impact"
+        query = "?q=lib&select=build=untracked&per_page=1&sort=impact"
+        url = f"/api/v1/worklist{query}&page=2"
         revision = status["revision"]
         response = client.get(f"{url}&revision={revision}").raise_for_status()
         assert response.headers["cache-control"] == "no-store"
@@ -184,7 +186,18 @@ def test_pinned_worklist_and_unpublished_catalog(
         assert data["select"] == ["build=untracked"] and data["sort"] == "impact"
         assert data["sampled_at"] == 120 and data["catalog_digest"] == catalog.catalog_digest
         assert data["revision"] == revision and data["git_head_commit"] == head
-        assert client.get(f"{url}&revision={revision - 1}").status_code == 409
+        # The export ignores pagination, but the API and HTML must agree on each page.
+        for page, item in enumerate(data["items"], start=1):
+            params = f"{query}&page={page}"
+            listing = client.get("/api/v1/packages" + params).raise_for_status().json()
+            assert listing["revision"] == revision and listing["items"] == [item]
+            html = client.get("/" + params).raise_for_status().text
+            links = {name for name in names if f'href="/packages/{name}?' in html}
+            assert links == {item["name"]}
+
+        conflict = client.get(f"{url}&revision={revision - 1}")
+        assert conflict.status_code == conflict.json()["status"] == 409
+        assert conflict.headers["content-type"] == PROBLEM_MEDIA_TYPE
         assert client.get("/api/v1/worklist?select=build:ghost=failed").status_code == 422
         monkeypatch.setattr("lookout.kernel.query.MAX_WORKLIST", 1)
         assert client.get(url).status_code == 422

@@ -24,26 +24,14 @@ from lookout import __version__
 from lookout.config import CatalogManager, ResolvedCatalog
 from lookout.config.runtime import DEFAULT_RULE_REPO_URL, parse_rule_repo_url
 from lookout.kernel import QueryError, StorageError, open_reader, read_meta_state
+from lookout.web import PROBLEM_MEDIA_TYPE, PROBLEM_RESPONSE, ProblemDetails
 from lookout.web.packages import create_jinja_env, resolve_theme
 from lookout.web.packages import router as packages_router
 from lookout.web.status import router as status_router
 
-PROBLEM_MEDIA_TYPE = "application/problem+json"
-
 
 def _wall_clock_sec() -> int:
     return int(time.time())
-
-
-@dataclass(frozen=True, slots=True)
-class ProblemDetails:
-    """RFC 9457 Problem Details payload for structured HTTP error responses."""
-
-    title: str
-    status: int
-    detail: str
-    instance: str
-    type: str = "about:blank"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,16 +120,13 @@ def _register_exception_handlers(app: FastAPI) -> None:
         return _render_problem(request, exc.status_code, exc.detail, exc.headers)
 
 
-_PROBLEM: dict[str, object] = {"model": ProblemDetails, "content": {PROBLEM_MEDIA_TYPE: {}}}
-
-
 def _register_probe_routes(app: FastAPI) -> None:
     @app.get("/healthz", response_model=HealthStatus)
     def healthz() -> HealthStatus:
         """Confirm web worker process liveness without touching SQLite."""
         return HealthStatus(status="ok")
 
-    @app.get("/readyz", response_model=ReadinessStatus, responses={503: _PROBLEM})
+    @app.get("/readyz", response_model=ReadinessStatus, responses={503: PROBLEM_RESPONSE})
     def readyz(request: Request) -> ReadinessStatus:
         """Confirm read-only SQLite WAL connection and meta_state availability."""
         state: _WebRuntimeState = request.app.state.lookout
@@ -187,7 +172,7 @@ def create_app(
     app.state.lookout = _WebRuntimeState(db_path, current_snapshot, create_jinja_env(), clock)
     _register_exception_handlers(app)
     _register_probe_routes(app)
-    errors: dict[int | str, dict[str, object]] = {404: _PROBLEM, 422: _PROBLEM, 503: _PROBLEM}
+    errors: dict[int | str, dict[str, object]] = dict.fromkeys((404, 422, 503), PROBLEM_RESPONSE)
     app.include_router(packages_router, responses=errors)
     app.include_router(status_router, responses=errors)
 

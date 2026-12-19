@@ -9,14 +9,18 @@
 import json
 import shutil
 import sqlite3
+import tomllib
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from djlint.lint import linter as djlint_linter
 from djlint.settings import Config as DjlintConfig
 from fastapi.testclient import TestClient
+from httpx2 import Response
 
 from lookout.config import CatalogManager, ResolvedCatalog, StreamConfig, atomic_write_bytes
 from lookout.config.catalog import assemble_resolved_catalog
@@ -67,6 +71,7 @@ from lookout.kernel import (
     UpstreamEvidenceWrite,
     commit_package_batch,
     commit_upstream_evidence,
+    open_reader,
     open_writer,
     read_meta_state,
     sync_catalog_streams,
@@ -74,10 +79,10 @@ from lookout.kernel import (
 from lookout.web.app import PROBLEM_MEDIA_TYPE, create_app
 
 
-def _make_catalog(*, display_name: str = "openRuyi Creek") -> ResolvedCatalog:
+def _make_catalog() -> ResolvedCatalog:
     stream = StreamConfig(
         stream_id="creek",
-        display_name=display_name,
+        display_name="openRuyi Creek",
         git_repo_url="https://git.example.org/openruyi/specs.git",
         git_branch="creek",
         obs_api_url="https://obs.example.org",
@@ -100,6 +105,47 @@ def _assert_valid_html(html: str) -> None:
     cfg = DjlintConfig("rendered.html", profile="html")
     errors = djlint_linter(cfg, html, "rendered.html", "rendered.html")
     assert errors == {"rendered.html": []}
+
+
+def _fresh(
+    name: str, domain: str, state: str, body: str, *, ttl: int = 3600, due: int = 3700
+) -> ObservationWrite:
+    return ObservationWrite.fresh(
+        stream_id="creek",
+        name=name,
+        domain=domain,
+        fact_state=state,
+        fact_json=body,
+        input_fingerprint=f"{name}:{domain}",
+        stale_after_sec=ttl,
+        next_due_at=due,
+    )
+
+
+def _obs_fact(
+    stream: StreamConfig,
+    package: str,
+    srcmd5: str,
+    builds: dict[str, tuple[str, ObsLastSuccess]],
+) -> ObsBuildFact:
+    return ObsBuildFact(
+        name=package,
+        obs_api_url=stream.obs_api_url,
+        obs_project=stream.obs_project,
+        in_obs_inventory=True,
+        source_index_confirmed=True,
+        targets={
+            tid: ObsTargetBuild(
+                target_id=tid,
+                label=stream.targets[tid].label,
+                repository=stream.targets[tid].repository,
+                architecture=stream.targets[tid].architecture,
+                flavors=(ObsFlavorBuild(package, status, srcmd5=srcmd5, last_success=success),),
+                history_confirmed=True,
+            )
+            for tid, (status, success) in builds.items()
+        },
+    )
 
 
 def _seed_obs_checkpoints(
@@ -177,7 +223,9 @@ def test_liveness_and_readiness_lifecycle(tmp_path: Path) -> None:
         assert client.get("/").status_code == 200
 
 
-def test_listing_html_and_json_share_single_query_contract(tmp_path: Path) -> None:
+@pytest.fixture
+def impact_client(tmp_path: Path) -> Iterator[TestClient]:
+    """One library, one failing consumer, and one package without probes."""
     db_path = tmp_path / "lookout.sqlite3"
     catalog = _make_catalog()
     openssl_spec = SpecFact(
@@ -251,70 +299,63 @@ def test_listing_html_and_json_share_single_query_contract(tmp_path: Path) -> No
                 ),
             ),
             observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="openssl",
-                    domain="rpm_spec",
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(openssl_spec),
-                    input_fingerprint="fp-openssl-spec",
-                    stale_after_sec=300,
-                    next_due_at=400,
+                _fresh(
+                    "openssl", "rpm_spec", "ok", encode_spec_fact(openssl_spec), ttl=300, due=400
                 ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="gcc-c++",
-                    domain="obs_build",
-                    fact_state="failed",
-                    fact_json="{}",
-                    input_fingerprint="fp-gcc-obs",
-                    stale_after_sec=300,
-                    next_due_at=400,
-                ),
+                _fresh("gcc-c++", "obs_build", "failed", "{}", ttl=300, due=400),
             ),
             now=100,
         )
 
     with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: 120)) as client:
-        api_all = client.get("/api/v1/packages", params={"sort": "impact"})
-        assert api_all.status_code == 200
-        payload = api_all.json()
-        assert [item["name"] for item in payload["items"]] == ["openssl", "gcc-c++", "unprobed"]
-        assert payload["items"][0]["reverse_dep_count"] == 1
-        assert "pkg_id" not in payload["items"][0]
-        assert "summary_json" not in payload["items"][0]
-        assert payload["facet_counts"]["check"] == {"ok": 2, "stale": 0, "error": 0}
+        yield client
 
-        full_html = client.get("/", params={"q": "gcc"})
-        assert full_html.status_code == 200
-        assert 'id="package-search"' in full_html.text
-        assert "/packages/gcc-c%2B%2B?stream=creek" in full_html.text
-        assert full_html.text.index('id="package-search"') < full_html.text.index(
-            'id="package-results"'
-        )
-        _assert_valid_html(full_html.text)
 
-        assert "hx-get" not in full_html.text and "CVE" not in full_html.text
-        assert "security%3Duntracked" not in full_html.text
-        assert payload["facet_counts"]["security"] == {"untracked": 3}
-        active = client.get("/", params={"select": "security=untracked"}).text
-        assert "security=untracked (remove)" in active
-        history = client.get("/packages/openssl").raise_for_status().text
-        assert "Git changelog at SPEC evaluation" in history and "fix &lt;libssl&gt;" in history
-        _assert_valid_html(history)
+def test_listing_html_and_json_share_single_query_contract(impact_client: TestClient) -> None:
+    client = impact_client
+    api_all = client.get("/api/v1/packages", params={"sort": "impact"})
+    assert api_all.status_code == 200
+    payload = api_all.json()
+    assert [item["name"] for item in payload["items"]] == ["openssl", "gcc-c++", "unprobed"]
+    assert payload["items"][0]["reverse_dep_count"] == 1
+    assert "pkg_id" not in payload["items"][0]
+    assert "summary_json" not in payload["items"][0]
+    assert payload["facet_counts"]["check"] == {"ok": 2, "stale": 0, "error": 0}
 
-        fts_hit = client.get("/api/v1/packages", params={"q": "devel"})
-        assert [item["name"] for item in fts_hit.json()["items"]] == ["openssl"]
+    gcc = client.get("/api/v1/packages", params={"q": "gcc"}).raise_for_status().json()
+    assert [item["name"] for item in gcc["items"]] == ["gcc-c++"]
+    full_html = client.get("/", params={"q": "gcc"})
+    assert full_html.status_code == 200
+    assert 'id="package-search"' in full_html.text
+    assert "/packages/gcc-c%2B%2B?stream=creek" in full_html.text
+    assert full_html.text.index('id="package-search"') < full_html.text.index(
+        'id="package-results"'
+    )
+    _assert_valid_html(full_html.text)
 
-        filtered_html = client.get("/", params={"select": "build:x86_64=failed", "page": 99})
-        assert filtered_html.status_code == 200
-        assert "build:x86_64=failed (remove)" in filtered_html.text
-        _assert_valid_html(filtered_html.text)
+    assert "hx-get" not in full_html.text and "CVE" not in full_html.text
+    assert "security%3Duntracked" not in full_html.text
+    assert payload["facet_counts"]["security"] == {"untracked": 3}
+    active = client.get("/", params={"select": "security=untracked"}).text
+    assert "security=untracked (remove)" in active
 
-        empty_html = client.get("/", params={"q": "nonexistent-pkg"})
-        assert empty_html.status_code == 200
-        assert "No matching packages." in empty_html.text
-        _assert_valid_html(empty_html.text)
+    filtered_html = client.get("/", params={"select": "build:x86_64=failed", "page": 99})
+    assert filtered_html.status_code == 200
+    assert "build:x86_64=failed (remove)" in filtered_html.text
+    _assert_valid_html(filtered_html.text)
+
+    empty_html = client.get("/", params={"q": "nonexistent-pkg"})
+    assert empty_html.status_code == 200
+    assert "No matching packages." in empty_html.text
+    _assert_valid_html(empty_html.text)
+
+
+def test_subpackage_search_and_escaped_source_history(impact_client: TestClient) -> None:
+    result = impact_client.get("/api/v1/packages", params={"q": "devel"}).raise_for_status()
+    assert [item["name"] for item in result.json()["items"]] == ["openssl"]
+    history = impact_client.get("/packages/openssl").raise_for_status().text
+    assert "Git changelog at SPEC evaluation" in history and "fix &lt;libssl&gt;" in history
+    _assert_valid_html(history)
 
 
 def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_path: Path) -> None:
@@ -347,45 +388,18 @@ def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_pa
             "x86_64": TargetSpecSummary("x86_64", "x86_64", "ok", "14.1.0", "1"),
         },
     )
-    prior_win = ObsLastSuccess(completed_at=90, version="14.1.0", srcmd5="md5-old")
-    obs_fact = ObsBuildFact(
-        name="gcc-c++",
-        obs_api_url=stream.obs_api_url,
-        obs_project=stream.obs_project,
-        in_obs_inventory=True,
-        source_index_confirmed=True,
-        targets={
-            "rva23": ObsTargetBuild(
-                target_id="rva23",
-                label="RVA23",
-                repository="rva23_repo",
-                architecture="riscv64",
-                flavors=(
-                    ObsFlavorBuild(
-                        package="gcc-c++",
-                        raw_status="failed",
-                        srcmd5="md5-new",
-                        last_success=prior_win,
-                    ),
-                ),
-                history_confirmed=True,
+    obs_fact = _obs_fact(
+        stream,
+        "gcc-c++",
+        "md5-new",
+        {
+            "rva23": (
+                "failed",
+                ObsLastSuccess(completed_at=90, version="14.1.0", srcmd5="md5-old"),
             ),
-            "x86_64": ObsTargetBuild(
-                target_id="x86_64",
-                label="x86_64",
-                repository="standard",
-                architecture="x86_64",
-                flavors=(
-                    ObsFlavorBuild(
-                        package="gcc-c++",
-                        raw_status="succeeded",
-                        srcmd5="md5-new",
-                        last_success=ObsLastSuccess(
-                            completed_at=95, version="14.1.0", srcmd5="md5-new"
-                        ),
-                    ),
-                ),
-                history_confirmed=True,
+            "x86_64": (
+                "succeeded",
+                ObsLastSuccess(completed_at=95, version="14.1.0", srcmd5="md5-new"),
             ),
         },
     )
@@ -411,25 +425,9 @@ def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_pa
                 ),
             ),
             observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="gcc-c++",
-                    domain="rpm_spec",
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(spec_fact),
-                    input_fingerprint="fp-spec",
-                    stale_after_sec=3600,
-                    next_due_at=3700,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="gcc-c++",
-                    domain="obs_build",
-                    fact_state=obs_fact.fact_state,
-                    fact_json=encode_obs_build_fact(obs_fact),
-                    input_fingerprint="fp-obs",
-                    stale_after_sec=3600,
-                    next_due_at=3700,
+                _fresh("gcc-c++", "rpm_spec", "ok", encode_spec_fact(spec_fact)),
+                _fresh(
+                    "gcc-c++", "obs_build", obs_fact.fact_state, encode_obs_build_fact(obs_fact)
                 ),
             ),
             now=100,
@@ -455,136 +453,134 @@ def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_pa
         _assert_valid_html(html_res.text)
 
 
-def test_openapi_schema_and_rfc9457_problem_details(tmp_path: Path) -> None:
-    db_path = tmp_path / "lookout.sqlite3"
-    catalog = _make_catalog()
-    with closing(open_writer(db_path, now=100)) as writer:
-        sync_catalog_streams(writer, catalog, now=100)
-
-    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: 100)) as client:
-        openapi_res = client.get("/openapi.json")
-        assert openapi_res.status_code == 200
-        schemas = openapi_res.json()["components"]["schemas"]
-        assert "PackageListView" in schemas
-        assert "PackageDetailView" in schemas
-        assert "ProblemDetails" in schemas
-        dumped_schemas = json.dumps(schemas)
-        assert '"pkg_id"' not in dumped_schemas
-        assert '"summary_json"' not in dumped_schemas
-
-        bad_cases: list[tuple[str, dict[str, str], int]] = [
-            ("/api/v1/packages", {"select": "unknown_facet=1"}, 422),
-            ("/api/v1/packages", {"page": "0"}, 422),
-            ("/api/v1/packages", {"per_page": "999"}, 422),
-            ("/api/v1/packages", {"q": "x" * 101}, 422),
-            ("/api/v1/packages", {"page": "not-an-int"}, 422),
-            ("/api/v1/packages", {"sort": "random"}, 422),
-            ("/api/v1/packages/%20", {}, 422),
-            ("/api/v1/packages", {"stream": "missing"}, 404),
-            ("/api/v1/packages", {"stream": ""}, 422),
-            ("/api/v1/packages", {"select": "build:retired=failed"}, 422),
-            ("/api/v1/packages/missing", {}, 404),
-        ]
-        for path, params, expected_status in bad_cases:
-            res = client.get(path, params=params, headers={"If-None-Match": "*"})
-            assert res.status_code == expected_status
-            assert res.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
-            problem = res.json()
-            assert problem["status"] == expected_status
-            assert problem["type"] == "about:blank"
-            assert problem["title"]
-            assert problem["detail"]
-            assert problem["instance"]
-
-        missing_html = client.get("/packages/missing", headers={"Accept": "text/html"})
-        assert missing_html.status_code == 404
-        assert "text/html" in missing_html.headers["content-type"]
-        _assert_valid_html(missing_html.text)
+def _assert_problem(response: Response, status: int) -> None:
+    assert response.status_code == status
+    assert response.headers["content-type"] == PROBLEM_MEDIA_TYPE
+    problem = response.json()
+    assert problem["status"] == status and problem["type"] == "about:blank"
+    assert problem["instance"] == response.request.url.path
+    assert problem["title"] and problem["detail"]
 
 
-def test_listing_etag_tracks_sequential_staleness_deadlines_without_db_writes(
-    tmp_path: Path,
+@pytest.mark.parametrize("path", ["/api/v1/packages", "/api/v1/worklist"])
+def test_published_paging_bounds(published_client: TestClient, path: str) -> None:
+    client = published_client
+    operation = client.get("/openapi.json").raise_for_status().json()["paths"][path]["get"]
+    fields = {p["name"]: p["schema"] for p in operation["parameters"]}
+    # The external contract is fixed independently of the kernel's validation constants.
+    for key, expected_max in (("page", None), ("per_page", 200)):
+        field = fields[key]
+        assert field["type"] == "integer" and field["minimum"] == 1
+        assert field.get("maximum") == expected_max
+        for bound, step in (("minimum", -1), ("maximum", 1)):
+            if bound not in field:
+                continue
+            limit = field[bound]
+            assert client.get(path, params={key: limit}).status_code == 200
+            invalid = client.get(path, params={key: limit + step}, headers={"If-None-Match": "*"})
+            _assert_problem(invalid, 422)
+    # Length applies after trimming. A raw maxLength would reject a valid search.
+    q = "x" * 100
+    assert client.get(path, params={"q": f" {q} "}).raise_for_status().json()["q"] == q
+    _assert_problem(client.get(path, params={"q": q + "x"}, headers={"If-None-Match": "*"}), 422)
+
+
+def test_validation_and_missing_resources_take_precedence_over_304(
+    published_client: TestClient,
 ) -> None:
-    db_path = tmp_path / "lookout.sqlite3"
+    client = published_client
+    for suffix, status in (
+        ("?select=unknown_facet=1", 422),
+        ("?page=not-an-int", 422),
+        ("?sort=random", 422),
+        ("/%20", 422),
+        ("?stream=missing", 404),
+        ("?stream=", 422),
+        ("?select=build:retired=failed", 422),
+        ("/missing", 404),
+    ):
+        res = client.get("/api/v1/packages" + suffix, headers={"If-None-Match": "*"})
+        _assert_problem(res, status)
+    missing_html = client.get("/packages/missing", headers={"Accept": "text/html"})
+    assert missing_html.status_code == 404
+    assert "text/html" in missing_html.headers["content-type"]
+    _assert_valid_html(missing_html.text)
+    rejected = client.post("/api/v1/packages")
+    _assert_problem(rejected, 405)
+    assert "GET" in rejected.headers["allow"]
+
+
+def test_api_schema_matches_available_representations(published_client: TestClient) -> None:
+    spec = published_client.get("/openapi.json").raise_for_status().json()
+    schemas = spec["components"]["schemas"]
+    assert {"PackageListView", "PackageDetailView", "ProblemDetails"} <= schemas.keys()
+    serialized = json.dumps(schemas)
+    assert '"pkg_id"' not in serialized and '"summary_json"' not in serialized
+    paths = spec["paths"]
+    assert "/" not in paths and "/packages/{name}" not in paths
+    assert set(paths["/healthz"]["get"]["responses"]) == {"200"}
+    assert set(paths["/readyz"]["get"]["responses"]) == {"200", "503"}
+    problem = {PROBLEM_MEDIA_TYPE: {"schema": {"$ref": "#/components/schemas/ProblemDetails"}}}
+    assert paths["/readyz"]["get"]["responses"]["503"]["content"] == problem
+    for path in ("/api/v1/packages", "/api/v1/packages/{name}", "/api/v1/worklist"):
+        responses = paths[path]["get"]["responses"]
+        statuses = {"404", "422", "503"}
+        if path == "/api/v1/worklist":
+            statuses.add("409")
+            assert "304" not in responses
+        else:
+            assert "409" not in responses and "content" not in responses["304"]
+        for status in statuses:
+            assert responses[status]["content"] == problem
+
+
+def test_listing_etag_tracks_deadlines_without_db_writes(tmp_path: Path) -> None:
+    db = tmp_path / "listing.db"
     catalog = _make_catalog()
-    with closing(open_writer(db_path, now=100)) as writer:
+    with closing(open_writer(db, now=100)) as writer:
         sync_catalog_streams(writer, catalog, now=100)
         commit_package_batch(
             writer,
-            sources=(
-                PackageSourceWrite("creek", "openssl"),
-                PackageSourceWrite("creek", "curl"),
-            ),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="openssl",
-                    domain="security",
-                    fact_state="clean",
-                    fact_json="{}",
-                    input_fingerprint="fp1",
-                    stale_after_sec=60,
-                    next_due_at=200,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="curl",
-                    domain="security",
-                    fact_state="clean",
-                    fact_json="{}",
-                    input_fingerprint="fp2",
-                    stale_after_sec=100,
-                    next_due_at=250,
-                ),
-            ),
+            sources=[PackageSourceWrite("creek", n) for n in ("openssl", "curl")],
+            observations=[
+                _fresh("openssl", "security", "clean", "{}", ttl=60, due=200),
+                _fresh("curl", "security", "clean", "{}", ttl=100, due=250),
+            ],
             now=100,
         )
-        initial_meta = read_meta_state(writer)
-        assert initial_meta.next_stale_at == 160
+        initial = read_meta_state(writer)
+        assert initial.next_stale_at == 160
 
-    clock = [159]
-    with TestClient(create_app(db_path=db_path, catalog=catalog, clock=lambda: clock[0])) as client:
-        r159 = client.get("/api/v1/packages")
-        assert r159.status_code == 200
-        etag_159 = r159.headers["etag"]
-        assert r159.json()["facet_counts"]["check"]["stale"] == 0
+    # A reader must cross both deadlines even though the stored watermark stays at 160.
+    url = "/api/v1/packages"
+    examples: dict[int, Response] = {}
+    now = 159
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
+        for now, stale in ((159, 0), (160, 1), (170, 1), (199, 1), (200, 2)):
+            response = client.get(url).raise_for_status()
+            assert response.json()["revision"] == initial.revision, now
+            assert response.json()["facet_counts"]["check"] == {
+                "ok": 2 - stale,
+                "stale": stale,
+                "error": 0,
+            }
+            tag = response.headers["etag"]
+            first = examples.setdefault(stale, response)
+            assert first.headers["etag"] == tag and first.content == response.content
+            for previous, sample in examples.items():
+                known = sample.headers["etag"]
+                for candidate in (known, f"W/{known}"):
+                    checked = client.get(url, headers={"If-None-Match": candidate})
+                    assert checked.status_code == (304 if previous == stale else 200)
+                    assert checked.content == (b"" if previous == stale else response.content)
+                    assert checked.headers["etag"] == tag
 
-        assert (
-            client.get("/api/v1/packages", headers={"If-None-Match": etag_159}).status_code == 304
-        )
-        assert (
-            client.get("/api/v1/packages", headers={"If-None-Match": f"W/{etag_159}"}).status_code
-            == 304
-        )
-
-        # Cross first package deadline (t=160) with zero DB writes.
-        clock[0] = 160
-        r160 = client.get("/api/v1/packages", headers={"If-None-Match": etag_159})
-        assert r160.status_code == 200
-        etag_160 = r160.headers["etag"]
-        assert etag_160 != etag_159
-        assert r160.json()["facet_counts"]["check"] == {"ok": 1, "stale": 1, "error": 0}
-
-        # Between deadlines (t=170), 304 matches and unconditional 200 body is byte-identical.
-        clock[0] = 170
-        assert (
-            client.get("/api/v1/packages", headers={"If-None-Match": etag_160}).status_code == 304
-        )
-        assert client.get("/api/v1/packages").content == r160.content
-
-        # Cross second package deadline (t=200) while meta_state.next_stale_at is still 160.
-        clock[0] = 200
-        r200 = client.get("/api/v1/packages", headers={"If-None-Match": etag_160})
-        assert r200.status_code == 200
-        etag_200 = r200.headers["etag"]
-        assert etag_200 not in (etag_159, etag_160)
-        assert r200.json()["facet_counts"]["check"] == {"ok": 0, "stale": 2, "error": 0}
-
-        # HTML theme variants and JSON never collide on ETag.
         html_auto = client.get("/").headers["etag"]
         client.cookies.set("__Host-theme", "dark")
         html_dark = client.get("/").headers["etag"]
-        assert len({html_auto, html_dark, etag_200}) == 3
+        assert len({html_auto, html_dark, examples[2].headers["etag"]}) == 3
+    with closing(open_reader(db)) as reader:
+        assert read_meta_state(reader) == initial
 
 
 def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: Path) -> None:
@@ -617,32 +613,9 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
     manager = CatalogManager(builtin_dir, overlay_path)
     stream = manager.current.streams["creek"]
 
-    obs_fact = ObsBuildFact(
-        name="openssl",
-        obs_api_url=stream.obs_api_url,
-        obs_project=stream.obs_project,
-        in_obs_inventory=True,
-        source_index_confirmed=True,
-        targets={
-            "rva23": ObsTargetBuild(
-                target_id="rva23",
-                label="RVA23",
-                repository="rva23_repo",
-                architecture="riscv64",
-                flavors=(
-                    ObsFlavorBuild(
-                        package="openssl",
-                        raw_status="succeeded",
-                        srcmd5="md5-ok",
-                        last_success=ObsLastSuccess(
-                            completed_at=90, version="3.3.2", srcmd5="md5-ok"
-                        ),
-                    ),
-                ),
-                history_confirmed=True,
-            )
-        },
-    )
+    success = ObsLastSuccess(completed_at=90, version="3.3.2", srcmd5="md5-ok")
+    obs_fact = _obs_fact(stream, "openssl", "md5-ok", {"rva23": ("succeeded", success)})
+    status = _fresh("openssl", "obs_build", "succeeded", encode_obs_build_fact(obs_fact), due=200)
 
     with closing(open_writer(db_path, now=100)) as writer:
         sync_catalog_streams(writer, manager.current, now=100)
@@ -658,18 +631,7 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
             writer,
             sources=(PackageSourceWrite("creek", "openssl"),),
             builds=(PackageBuildWrite("creek", "openssl", {"rva23": "succeeded"}),),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="openssl",
-                    domain="obs_build",
-                    fact_state="succeeded",
-                    fact_json=encode_obs_build_fact(obs_fact),
-                    input_fingerprint="fp-obs",
-                    stale_after_sec=3600,
-                    next_due_at=200,
-                ),
-            ),
+            observations=(status,),
             now=100,
         )
         # Status heartbeat extends observation deadline to 7250 without renewing source_index.
@@ -680,7 +642,7 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
                     stream_id="creek",
                     name="openssl",
                     domain="obs_build",
-                    input_fingerprint="fp-obs",
+                    input_fingerprint=status.input_fingerprint,
                     stale_after_sec=3600,
                     next_due_at=3800,
                 ),
@@ -688,8 +650,8 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
             now=3650,
         )
 
-    clock = [3699]
-    with TestClient(create_app(manager=manager, clock=lambda: clock[0])) as client:
+    now = 3699
+    with TestClient(create_app(manager=manager, clock=lambda: now)) as client:
         r3699 = client.get("/api/v1/packages/openssl")
         assert r3699.status_code == 200
         assert r3699.json()["obs_build"]["current_source_match"] is True
@@ -700,7 +662,7 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
         )
 
         # At t=3700, upstream source_index expires while observation check (stale_at=7250) is fresh.
-        clock[0] = 3700
+        now = 3700
         r3700 = client.get("/api/v1/packages/openssl", headers={"If-None-Match": etag_3699})
         assert r3700.status_code == 200
         assert r3700.json()["obs_build"]["current_source_match"] is None
@@ -731,28 +693,6 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
         assert matrix["facet_counts"].get("build:rva23", {}).get("succeeded", 0) == 0
         html = client.get("/packages/openssl").text
         assert "rva23_repo/riscv64" in html and "new_repo/riscv64" not in html
-
-
-def test_openapi_matches_conditional_get_and_problem_media(tmp_path: Path) -> None:
-    app = create_app(db_path=tmp_path / "missing.db", catalog=_make_catalog())
-    with TestClient(app) as client:
-        paths = client.get("/openapi.json").json()["paths"]
-        assert "/" not in paths and "/packages/{name}" not in paths
-        assert set(paths["/healthz"]["get"]["responses"]) == {"200"}
-        assert set(paths["/readyz"]["get"]["responses"]) == {"200", "503"}
-        ref = {"$ref": "#/components/schemas/ProblemDetails"}
-        problem = {PROBLEM_MEDIA_TYPE: {"schema": ref}}
-        assert paths["/readyz"]["get"]["responses"]["503"]["content"] == problem
-        for path in ("/api/v1/packages", "/api/v1/packages/{name}"):
-            responses = paths[path]["get"]["responses"]
-            assert "content" not in responses["304"]
-            for status in ("404", "422", "503"):
-                assert responses[status]["content"] == problem
-
-        rejected = client.post("/api/v1/packages")
-        assert rejected.status_code == 405
-        assert "GET" in rejected.headers["allow"]
-        assert rejected.headers["content-type"] == PROBLEM_MEDIA_TYPE
 
 
 def test_reenter_app_and_redact_reader_failure(tmp_path: Path) -> None:
@@ -918,15 +858,11 @@ def _seed_upstream_comparison(db: Path, catalog: ResolvedCatalog) -> None:
                 )
             ],
             observations=[
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="glibc",
-                    domain=VERSION_DOMAIN_ID,
-                    fact_state=ver_fact.fact_state,
-                    fact_json=encode_upstream_version_fact(ver_fact),
-                    input_fingerprint="fp-ver",
-                    stale_after_sec=3600,
-                    next_due_at=3700,
+                _fresh(
+                    "glibc",
+                    VERSION_DOMAIN_ID,
+                    ver_fact.fact_state,
+                    encode_upstream_version_fact(ver_fact),
                 )
             ],
             now=100,
@@ -981,10 +917,6 @@ def test_web_hot_reloads_rules_invalidates_etag_and_recovers_from_faults(
     fixture_catalog: ResolvedCatalog,
     tmp_path: Path,
 ) -> None:
-    import tomllib
-
-    from lookout.config import CatalogManager
-
     db = tmp_path / "hot-web.db"
     _seed_upstream_comparison(db, fixture_catalog)
     overlay = tmp_path / "lookout.toml"
@@ -1038,9 +970,7 @@ def test_web_hot_reloads_rules_invalidates_etag_and_recovers_from_faults(
 
         # Corrupt hot_catalog_dir falls back to built-in catalog while keeping valid overlay rules.
         hot_dir = tmp_path / "hot"
-        hot_dir.mkdir()
-        for fname in ("streams.toml", "versions.toml", "packages.toml"):
-            (hot_dir / fname).write_bytes((fixture_catalog_dir / fname).read_bytes())
+        shutil.copytree(fixture_catalog_dir, hot_dir)
         (hot_dir / "packages.toml").write_text(
             (fixture_catalog_dir / "packages.toml").read_text(encoding="utf-8")
             + '\nglibc_bad = "not-a-table"\n',
@@ -1059,10 +989,6 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
     fixture_catalog: ResolvedCatalog,
     tmp_path: Path,
 ) -> None:
-    import tomllib
-
-    from lookout.domains.rpm_spec.models import SpecFact, SpecFileRef, encode_spec_fact
-
     db = tmp_path / "untracked.db"
     spec = SpecFact(
         spec_path="SPECS/python-demo/python-demo.spec",
@@ -1107,16 +1033,7 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
                 )
             ],
             observations=[
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="python-demo",
-                    domain="rpm_spec",
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(spec),
-                    input_fingerprint="fp-spec",
-                    stale_after_sec=3600,
-                    next_due_at=3650,
-                )
+                _fresh("python-demo", "rpm_spec", "ok", encode_spec_fact(spec), due=3650)
             ],
             now=50,
         )
@@ -1151,7 +1068,7 @@ def test_public_rule_change_beneath_overlay_invalidates_detail_only(
         listing = client.get("/api/v1/packages").raise_for_status()
         path = directory / "packages.toml"
         atomic_write_bytes(
-            path, path.read_bytes().replace(b'glibc = {', b'glibc = { notes = "LTS",')
+            path, path.read_bytes().replace(b"glibc = {", b'glibc = { notes = "LTS",')
         )
         updated = client.get(url, headers={"If-None-Match": old.headers["etag"]})
         assert updated.status_code == 200
@@ -1207,16 +1124,7 @@ def _seed_unmet_dependency(db_path: Path, catalog: ResolvedCatalog) -> None:
                 PackageSourceWrite("creek", "app", spec_commit="old-c1", packaged_version="1.0"),
             ),
             observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="app",
-                    domain=REQUIRES_DOMAIN_ID,
-                    fact_state="unmet",
-                    fact_json=encode_requires_fact(req_fact),
-                    input_fingerprint="fp-req-1",
-                    stale_after_sec=3600,
-                    next_due_at=900,
-                ),
+                _fresh("app", REQUIRES_DOMAIN_ID, "unmet", encode_requires_fact(req_fact), due=900),
             ),
             now=100,
         )
