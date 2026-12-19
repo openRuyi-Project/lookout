@@ -19,7 +19,7 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from pydantic import BaseModel, ConfigDict, Field
 
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
-from lookout.domains.monitoring.models import is_advisory_url
+from lookout.domains.monitoring.models import github_link, is_advisory_url
 from lookout.domains.obs_build.models import describe_obs_status
 from lookout.domains.requires.models import describe_requires_state
 from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
@@ -35,7 +35,7 @@ from lookout.kernel import (
 )
 from lookout.kernel.query import MAX_PER_PAGE, PackageQuery
 from lookout.web import PROBLEM_RESPONSE
-from lookout.web.actions import action_scope, github_link
+from lookout.web.actions import action_scope
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
 from lookout.web.detail import (
     MonitoringView,
@@ -201,7 +201,7 @@ _CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "No
 @router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "matrix-page-v6", theme)
+    etag, view = _listing(request, params, "matrix-page-v8", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -249,7 +249,7 @@ def get_package_detail_html(
     theme = resolve_theme(request)
     # Carry only listing parameters, never a caller-supplied return URL.
     listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v6:{listing}", theme)
+    etag, detail = _detail(request, name, params.stream, f"dossier-v9:{listing}", theme)
     headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -266,7 +266,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v5")
+    etag, detail = _detail(request, name, stream, "json-detail-v7")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)

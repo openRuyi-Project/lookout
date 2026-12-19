@@ -1,0 +1,150 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+{% extends "base.html" %}
+{% set security_page = true %}
+{% set bulletin = path == "/kev" %}
+{% set stream = view.stream_id %}
+{% macro stamp(ts) -%}
+  {% if ts is not none %}
+    {% set stamp = ts | utc_clock %}
+    <time datetime="{{ stamp }}">{{ stamp[:16] | replace("T", " ") }}</time>
+  {% else %}—{% endif %}
+{%- endmacro %}
+{% macro package(name) -%}
+  <a href="{{ detail_href(name, '?stream=' ~ stream) }}#monitor-security">{{ name }}</a>
+{%- endmacro %}
+{% block title %}Security · {{ view.stream_display_name }} · openRuyi Lookout{% endblock %}
+{% block heading %}
+  <div class="heading">
+    <h1>Security</h1>
+    <nav class="streams" aria-label="Security reports">
+      <a href="{{ '/security?stream=' ~ stream }}" {% if not bulletin %}aria-current="page"{% endif %}>Package coverage</a>
+      <a href="{{ '/kev?stream=' ~ stream }}" {% if bulletin %}aria-current="page"{% endif %}>CISA KEV additions</a>
+    </nav>
+  </div>
+{% endblock %}
+{% block header_nav %}
+  <nav class="streams" aria-label="Streams">
+    {% for tab in view.streams %}
+      <a href="{{ path }}?stream={{ tab.stream_id }}"
+         {% if tab.stream_id == stream %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+    {% endfor %}
+  </nav>
+{% endblock %}
+{% block content %}
+  <section class="panel report" aria-label="Security review">
+    {% if bulletin %}
+      <form class="toolbar" method="get" action="{{ path }}">
+        <input type="hidden" name="stream" value="{{ stream }}">
+        <label>Added since <input name="since" type="date" required value="{{ params.since or '' }}"></label>
+        <button type="submit">Filter</button>
+        <a href="{{ path }}?stream={{ stream }}">All dates</a>
+        <a class="api" href="https://github.com/cisagov/kev-data" rel="noopener noreferrer">CISA source ↗</a>
+      </form>
+      <p class="meta">
+        <strong>Catalog: {{ view.feed_state }}{% if view.version %} · {{ view.version }}{% endif %}</strong>
+        <span>Checked {{ stamp(view.checked_at) }} UTC</span>
+        <span>Last attempt {{ stamp(view.last_attempt_at) }} UTC</span>
+      </p>
+      {% if view.feed_state != "current" %}
+        <p class="state warn">Catalog not current. Any events below are historical. Check CISA directly.</p>
+      {% elif not view.git_head_commit %}
+        <p class="state warn">Package inventory pending. Local comparison is unavailable.</p>
+      {% else %}
+        <p class="notes">Current package checks: <strong>{{ view.assessed }} / {{ view.inventory_total }}</strong>. Unchecked or stale packages are not compared.</p>
+      {% endif %}
+      <p class="notes">All additions in the saved catalog, not just package matches. No local match does not rule out bundled or deployed code.</p>
+    {% else %}
+      <div class="meta">
+        <strong>{{ view.assessed }} / {{ view.total }} packages with a current result</strong>
+        <span>Only advisory matches and completed queries with no match count. Disabled packages remain in the inventory.</span>
+      </div>
+      <nav class="streams breakdown" aria-label="Coverage filter">
+        <a href="{{ path }}?stream={{ stream }}" {% if not params.state %}aria-current="page"{% endif %}>All {{ view.total }}</a>
+        {% for key in order %}
+          <a href="{{ path }}?stream={{ stream }}&amp;state={{ key }}" {% if params.state == key %}aria-current="page"{% endif %}>
+            {{ labels[key].text }} <b>{{ view.counts[key] }}</b>
+          </a>
+        {% endfor %}
+      </nav>
+      <div class="meta">
+        <span>Overlapping selections:</span>
+        {% for key, label, count in [("missing", "No record", view.missing_records), ("kev", "KEV matches", view.kev_matches), ("unverified", "KEV unverified", view.kev_unverified)] %}
+          <a href="{{ path }}?stream={{ stream }}&amp;state={{ key }}" {% if params.state == key %}aria-current="page"{% endif %}>{{ label }} {{ count }}</a>
+        {% endfor %}
+        <a href="{{ '/kev?stream=' ~ stream }}">CISA catalog: {{ view.feed_state }}</a>
+      </div>
+      {% if params.state in labels %}
+        <p class="notes">{{ labels[params.state].hint }}</p>
+      {% endif %}
+    {% endif %}
+    <div class="meta">
+      <strong>{{ view.selected }} {{ "events" if bulletin else "packages" }}</strong>
+      <a class="api" href="{{ '/api/v1' ~ path ~ query }}">All results · JSON ↗</a>
+    </div>
+    {% if items %}
+      <div class="table-box" tabindex="0" role="region" aria-label="Results">
+        <table>
+          {% if bulletin %}
+            <thead><tr><th scope="col">Added</th><th scope="col">CVE</th><th scope="col">Vendor · Product</th><th scope="col">Current package leads</th></tr></thead>
+            <tbody>
+              {% for event in items %}
+                <tr>
+                  <td>{{ event.entry.date_added }}</td>
+                  <th scope="row">{{ event.entry.cve_id }}</th>
+                  <td>{{ event.entry.vendor }} · {{ event.entry.product }}</td>
+                  <td>
+                    {% if event.packages is none %}Not compared
+                    {% elif not event.packages %}Not in checked subset
+                    {% else %}
+                      {% for name in event.packages %}{{ package(name) }}{% if not loop.last %}, {% endif %}{% endfor %}
+                    {% endif %}
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          {% else %}
+            <thead><tr><th scope="col">Package</th><th scope="col">Review</th><th scope="col">Saved query</th><th scope="col">Checked (UTC)</th><th scope="col">Dependents</th></tr></thead>
+            <tbody>
+              {% for row in items %}
+                <tr>
+                  <th scope="row">{{ package(row.name) }}</th>
+                  <td>
+                    <span class="state {{ row.review.message.kind }}">{{ row.review.message.text }}</span>
+                    {% if row.kev_ids %}<strong>KEV</strong>{% endif %}
+                  </td>
+                  <td>
+                    {% if row.query %}
+                      {{ row.review.source }}{% if row.query[0] != "NVD" %} · {{ row.query[0] }}{% endif %}
+                      <code>{{ row.query[1] }}{% if row.query[1] %}@{% endif %}{{ row.query[2] }}</code>
+                    {% else %}—{% endif %}
+                  </td>
+                  <td>
+                    {{ stamp(row.review.checked_at) }}
+                    {% if row.review.state == "failed" %}<br><small>Attempt {{ stamp(row.review.last_attempt_at) }}</small>{% endif %}
+                  </td>
+                  <td>{{ row.reverse_dep_count }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          {% endif %}
+        </table>
+      </div>
+    {% else %}
+      <p class="empty">{{ "No events to display for this catalog and date range." if bulletin else "No packages in this selection." }}</p>
+    {% endif %}
+    <div class="meta bottom">
+      <span>Revision {{ view.revision }} · As of {{ stamp(view.sampled_at) }} UTC</span>
+      <nav class="pager" aria-label="Pages">
+        {% if page > 1 %}<a href="{{ path }}{{ query }}&amp;page={{ page - 1 }}">Previous</a>{% endif %}
+        Page {{ page }}
+        {% if more %}<a href="{{ path }}{{ query }}&amp;page={{ page + 1 }}">Next</a>{% endif %}
+      </nav>
+    </div>
+  </section>
+{% endblock %}

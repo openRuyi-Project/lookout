@@ -18,7 +18,7 @@ from typing import Any
 from lookout.cli._common import add_catalog_arguments
 from lookout.cli.collect import CollectorBusy, collection_writer
 from lookout.config import CatalogManager, ResolvedCatalog
-from lookout.domains.monitoring.inventory import Entry, load_inventory
+from lookout.domains.monitoring.inventory import Entry, load_inventory, monitor_scope
 from lookout.domains.monitoring.models import SCOPES, effective_disabled
 from lookout.kernel import StorageError, open_reader, read_meta_state, read_tx
 from lookout.kernel.db import now_sec
@@ -116,18 +116,29 @@ def _inspect(
 
 
 def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
-    from lookout.domains.monitoring.collector import run_checks
+    from lookout.domains.monitoring.collector import refresh_kev, run_checks
     from lookout.domains.monitoring.collector.http import DEFAULT_TIMEOUT, EvidenceClient
     from lookout.kernel.http import open_client
 
     catalog = manager.current
     stream = catalog.streams[args.stream]
-    with collection_writer(manager.settings.db_path, catalog, [stream], status_only=True) as conn:
+    feed_only = args.check == "kev"
+    if feed_only and args.package:
+        raise ValueError("--check kev refreshes a global catalog; omit --package")
+    with (
+        collection_writer(
+            manager.settings.db_path, catalog, [] if feed_only else [stream], status_only=True
+        ) as conn,
+        open_client(DEFAULT_TIMEOUT) as http,
+    ):
         now = now_sec(None)
-        inv = load_inventory(conn, catalog, stream.stream_id, now)
-        with open_client(DEFAULT_TIMEOUT) as http:
-            client = EvidenceClient(conn, http, now, args.max_requests, args.max_seconds)
-            return run_checks(conn, inv, catalog, args.check, frozenset(args.package), client)
+        client = EvidenceClient(conn, http, now, args.max_requests, args.max_seconds)
+        if feed_only:
+            return refresh_kev(client)
+        selected: frozenset[str] = frozenset(args.package)
+        scope = monitor_scope(args.check, selected, catalog)
+        inv = load_inventory(conn, catalog, stream.stream_id, now, selected=scope)
+        return run_checks(conn, inv, catalog, args.check, selected, client)
 
 
 def run(manager: CatalogManager, args: argparse.Namespace) -> int:
@@ -143,6 +154,7 @@ def run(manager: CatalogManager, args: argparse.Namespace) -> int:
         return (
             1
             if data.get("interrupted")
+            or data.get("catalog_state", "current") != "current"
             or any(key.endswith((":error", ":partial")) for key in data.get("outcomes", {}))
             else 0
         )
@@ -175,7 +187,7 @@ def configure_parsers(sub: Any) -> None:
         elif command == "gaps":
             parser.add_argument("--limit", type=_budget, default=0, help="Zero lists all matches")
         else:
-            parser.add_argument("--check", choices=tuple(SCOPES), required=True)
+            parser.add_argument("--check", choices=(*SCOPES, "kev"), required=True)
             parser.add_argument(
                 "--package", action="append", default=[], help="Repeat for a sample"
             )

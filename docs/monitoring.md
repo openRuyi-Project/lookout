@@ -29,6 +29,9 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
 * `gaps`: untracked version comparisons, ordered by descending reverse dependency
   count then name. An absent comparison does not imply absent source evidence.
 * `monitor`: repeat `--package` to sample a cohort. Omit it to consider the stream.
+  A targeted registry check also reads the configured Rust compiler, but only
+  checks and publishes the named packages. Ecosystem checks need the full
+  inventory to resolve CPAN modules.
   The JSON `review` list ranks actionable package/domain pairs by impact.
   No entry in `outcomes` means no finding was produced, not a successful check.
   Public checks disclose project identifiers, exact versions or commit IDs to
@@ -59,7 +62,8 @@ Never derive a repository from an RPM package name or a project homepage.
 | ecosystems | [Go](https://go.dev/ref/mod#go-mod-file-retract): check exact tags and retractions, language floor and explicitly managed current components, not suggested toolchains. [CPAN](https://metacpan.org/pod/CPAN::Meta::Spec): static runtime minimums only, verify provided module versions. Dynamic or ambiguous declarations are unknown. No transitive resolver. |
 
 For Go and CPAN, dependency checks use candidates, explicit rules or a package
-sample. Go retractions also apply to current releases. Use `dependencies.toml`
+sample. A bulk pass that skips a sampled check neither clears it nor extends
+its expiry. Go retractions also apply to current releases. Use `dependencies.toml`
 package mappings for rust, go, perl and exceptions such as
 `"cpanmodule.example.util" = "perl-Example"`. The distribution must still prove
 the module. In a package policy use `monitors.<domain> = false` to disable a
@@ -87,7 +91,9 @@ retires unseen rows. Two checks can also publish verified work on exit 1:
   add confirmed paths and issue hints. Only a complete PR file list without
   any SPECS paths permits title or label hints for that PR. A
   [3,000-file ceiling](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
-  is not proof of absence. Both queues use the entire set of links.
+  is not proof of absence. If replacing a package's links would remove an
+  earlier link, the partial result counts in `outcomes` but appears in
+  `github_deferred`, not `review`. The stored links keep their original expiry.
 
 Repeat the same selection to advance from cached pages. Rate
 limits, transport outages and HTTP 5xx stop the pass; shared failures appear
@@ -104,7 +110,10 @@ by their SPEC and, where relevant, comparison deadlines; EOL also expires at
 UTC midnight. A batch shares transport and budget, not a single expiry.
 Each registry, advisory or ecosystem decision expires with the first input
 it used. A Go retraction and a compiler check can use different manifests.
-A repository scan has one inventory. Run a new check to refresh these signals.
+GitHub activity belongs to a package name in the stream's repository, not to
+an RPM release. A SPEC expiry or revision alone cannot retire its open items.
+Repository changes require a new stream while packages exist. GitHub expiry,
+disabled rules and incomplete-scan protections still apply.
 
 An explicit monitor rule stamps its findings with `rule_fingerprint`. Changing
 the rule marks prior results historical in detail and worklist views even when
@@ -113,12 +122,13 @@ invalidate a withdrawal. Facets still show the last observation. After upgrading
 rerun checks with explicit rules before removing any: older records cannot
 distinguish a removed rule from automatic discovery.
 
-Toolchain and ecosystem findings record the local `providers` they used as
-RPM package name and version pairs. A provider change retires the old action
-at read time. The next check recomputes it. Changing an unrelated package does
-not invalidate the finding. After upgrading a database with older findings
-that lack provider identities, rerun `registry` and `ecosystems` before relying
-on either queue.
+Toolchain and ecosystem findings record local `providers` as RPM name/version
+pairs and `bindings` as the dependency keys and package mappings actually used.
+A missing CPAN module mapping is recorded as null so a later override counts.
+Remapping a tool retires its old action even if the old RPM is still installed.
+Unrelated mappings do not. A fresh upstream manifest can be reused on recheck.
+Older provider records without bindings stay historical. Rerun `registry` and
+`ecosystems` after upgrading. Repeat explicit samples for current-only checks.
 
 Security evidence includes the query triple (ecosystem, subject, version),
 or (`commit`, empty string, full SHA), or (`NVD`, [part:]vendor:product,
@@ -127,6 +137,30 @@ in the CLI review queue. One shared feed lookup checks the known CVE IDs of
 the batch; `kev_ids=null` means unverified, not clear. Feed failure never
 discards an advisory. A repository match is only a lead, not a finding about
 every module in the repository.
+
+### Reading a package security check
+
+Use `security.state` on `GET /api/v1/packages/{name}?stream=creek` for the
+same decision as the **Security** panel. Do not use `check_state=ok` or the
+absence of an advisory as clearance.
+
+| State | Next step |
+| --- | --- |
+| `not_configured` | A usable SPEC has neither an automatic security identity nor an explicit rule. Review the mapping. |
+| `not_checked` / `needs_spec` | A route exists but has no current check, or the source inventory must be refreshed first. A skipped batch need not leave a record. |
+| `disabled` | Check the stream's policy. Old evidence is history. |
+| `failed` / `stale` / `outdated` | Retry a failed check, refresh expired evidence or check again against the current inventory and rules. |
+| `unknown` | Check the identity and exact version. No definitive query result is available. |
+| `no_match` | No hit for this query. Check recent upstream disclosures separately; a miss cannot distinguish reporting lag from a mapping gap. |
+| `advisory` | Verify applicability, prepared sources and backports, published per-target RPMs, then the running code and configuration. |
+
+`security.source` describes the saved `monitoring.security.query`, never a
+guessed provider. It may be absent or historical. `security.checked_at` is a
+local check (possibly cached), **not** an upstream synchronization timestamp.
+A failed retry can update `last_attempt_at` without advancing `checked_at` or
+the original `observed_at`. Times are Unix seconds. KEV here ranks matches,
+not new catalog entries. Applications, containers and hosts need separate
+inventory evidence; a build is not proof of deployment.
 
 The package detail API adds `monitoring`, including historical/disabled flags.
 Use `/api/v1/worklist?stream=creek&monitoring=true` for a sparse, package-keyed
@@ -137,6 +171,38 @@ List and worklist retain the existing security, license, yanked and EOL columns;
 they are last observations. Verify freshness, scope and details before acting.
 Use `/api/v1/packages?stream=creek&select=yanked%3Dyanked` for withdrawn items.
 The other signals live in detail, not in additional matrix columns.
+
+### Two separate daily reports
+
+* [Coverage](/security?stream=creek) starts from the published package list.
+  `GET /api/v1/security?stream=creek&state=missing` returns rows without a saved
+  check. That subset overlaps the reasons in `counts` (for example, no usable
+  SPEC versus no applicable rule). Filters change `selected` and `items` but
+  not `total`. Only current advisory leads and checked misses count as
+  `assessed`. A different SPEC attempt or a changed registry identity can
+  retire a finding without changing the packaged version. Refresh automatic
+  checks on upgrade: older facts have no identity origin.
+* [CISA additions](/kev?stream=creek) uses the [public KEV catalog](https://github.com/cisagov/kev-data)
+  even before inventory publication. `GET /api/v1/kev?stream=creek&since=2026-12-16`
+  includes the specified calendar day (CISA `dateAdded`), not the local poll
+  time. Events stay visible without a package. `packages: []` means no match
+  **among assessed packages**; `null` means no reliable comparison. Never
+  infer absence of exposure. A failed refresh can still show historical rows.
+
+Refresh the global catalog independently in an initialized database:
+
+```sh
+lookout monitor --catalog-dir catalog/openruyi --overlay /config/collect.toml \
+  --stream creek --check kev --max-requests 1 --max-seconds 30
+```
+
+A current feed updates priority without rewriting package evidence. Failed or
+expired feeds remove current KEV priority, not the underlying advisory. If a
+database has no global feed, saved package-local KEV matches can still appear
+on the package side. Do not use these counts as an event feed.
+
+See [reviewed identities](coverage-rules.md), [artifact and SBOM review](evidence-review.md)
+and [pre-cutover observation](deployment.md). Neither endpoint checks a running host.
 
 ## Current maintenance queues
 

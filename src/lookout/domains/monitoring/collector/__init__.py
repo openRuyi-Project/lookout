@@ -14,11 +14,17 @@ from datetime import UTC, datetime
 from typing import Any
 
 from lookout.config import ResolvedCatalog, canonical_digest
-from lookout.kernel import ObservationWrite, commit_package_batch, read_meta_state
+from lookout.kernel import (
+    ObservationWrite,
+    commit_package_batch,
+    commit_upstream_evidence,
+    read_meta_state,
+)
 from lookout.kernel.projection import MonitorPoll
 
 from .. import advisory, ecosystems, github, lifecycle, registry
-from ..inventory import Entry, Inventory
+from ..inventory import Entry, Inventory, package_selection
+from ..kev import KEV_URL, read_kev
 from ..models import (
     REVIEW_STATES,
     SCOPES,
@@ -98,6 +104,7 @@ def _anchors(entry: Entry, domain: str) -> dict[str, str | None]:
     if domain == "ecosystem_requires" and s.ecosystem == "Go":
         uses_candidate = "go" not in s.monitors.get("upstream_requirements", {})
     return {
+        "identity_origin": entry.origin,
         "spec_commit": entry.anchor,
         "packaged_version": s.rpm_version,
         "ecosystem": s.ecosystem,
@@ -128,7 +135,7 @@ def _failure(
     )
 
 
-def _fingerprint(
+def _release_fingerprint(
     s: Subject, result: Finding, anchors: dict[str, str | None]
 ) -> str:
     domain = result.domain
@@ -139,7 +146,7 @@ def _fingerprint(
             s.source_url,
             (s.source_repository, s.source_commit) if domain == "security" else s.source_commit,
             s.monitors.get(domain),
-            result.providers or None,
+            (result.providers, result.bindings) if result.bindings else None,
             s.monitors.get("upstream_requirements") if domain == "ecosystem_requires" else None,
         )
     )
@@ -154,10 +161,16 @@ def _observation(
     prior: sqlite3.Row | None,
 ) -> ObservationWrite | None:
     domain = result.domain
-    anchors = _anchors(entry, domain)
     stream = inv.stream_id
     s = entry.subject
-    fp = _fingerprint(s, result, anchors)
+    if result.uses_spec:
+        anchors = _anchors(entry, domain)
+        fp = _release_fingerprint(s, result, anchors)
+        until = min(entry.deadline, deadline)
+    else:
+        anchors = {}
+        fp = canonical_digest((domain, s.name, s.monitors.get(domain)))
+        until = deadline
     if result.state == "error":
         return _failure(stream, s.name, domain, fp, now, result.summary, prior)
     fields = {k: v for k, v in asdict(result).items() if v is not None}
@@ -166,10 +179,9 @@ def _observation(
     if not result.providers:
         del fields["providers"]
     payload = json.dumps(fields | anchors, ensure_ascii=False, separators=(",", ":"))
-    until = deadline if domain == "github" else min(entry.deadline, deadline)
     for provider, _ in result.providers:
         until = min(until, inv.entries[provider].deadline)
-    if anchors["candidate"]:
+    if anchors.get("candidate"):
         until = min(until, entry.candidate_deadline)
     if domain == "eol":
         until = min(until, (now // 86400 + 1) * 86400)
@@ -193,12 +205,16 @@ def _observation(
     )
 
 
-def _owned(check: str, entry: Entry) -> tuple[str, ...]:
+def _owned(check: str, entry: Entry, *, explicit: bool) -> tuple[str, ...]:
     # A Go retract and a Cargo withdrawal share a public facet but not an input source.
     if check == "registry" and entry.subject.ecosystem == "Go":
         return ("toolchain",)
-    if check == "ecosystems" and entry.subject.ecosystem != "Go":
-        return ("ecosystem_requires",)
+    if check == "ecosystems":
+        go = entry.subject.ecosystem == "Go"
+        if ecosystems.requirements_scope(entry.subject, explicit=explicit) == "skip":
+            return ("yanked",) if go else ()
+        if not go:
+            return ("ecosystem_requires",)
     return SCOPES[check]
 
 
@@ -210,6 +226,22 @@ def _loses_links(prior: sqlite3.Row | None, result: Finding) -> bool:
     return not set(links).issubset(result.details)
 
 
+def _previous(
+    conn: sqlite3.Connection, stream: str, domains: tuple[str, ...], selected: frozenset[str]
+) -> dict[tuple[str, str], sqlite3.Row]:
+    scope, params = package_selection(selected)
+    rows = conn.execute(
+        f"""
+        SELECT p.name, o.domain, o.check_state, o.input_fingerprint, o.attempt_fingerprint,
+               o.next_due_at, o.last_error, o.stale_at, o.fact_json
+        FROM observations o JOIN packages p USING(pkg_id)
+        WHERE p.stream_id=? {scope} AND o.domain IN ({','.join('?' * len(domains))})
+        """,
+        (stream, *params, *domains),
+    )
+    return {(r["name"], r["domain"]): r for r in rows}
+
+
 def _writes(
     conn: sqlite3.Connection,
     inv: Inventory,
@@ -219,24 +251,18 @@ def _writes(
     now: int,
     client: EvidenceClient,
     partial: bool,
-) -> list[ObservationWrite]:
-    domains = SCOPES[check]
-    previous = {
-        (r["name"], r["domain"]): r
-        for r in conn.execute(
-            f"SELECT p.name,o.* FROM observations o JOIN packages p USING(pkg_id) "
-            f"WHERE p.stream_id=? AND domain IN ({','.join('?' * len(domains))})",
-            (inv.stream_id, *domains),
-        )
-    }
+) -> tuple[list[ObservationWrite], set[str]]:
+    previous = _previous(conn, inv.stream_id, SCOPES[check], selected)
+    deferred: set[str] = set()
     writes: list[ObservationWrite] = []
     for name in sorted(selected or inv.entries):
         entry = inv.entries[name]
-        for domain in _owned(check, entry):
+        for domain in _owned(check, entry, explicit=bool(selected)):
             prior = previous.get((name, domain))
             result = results.get((name, domain))
             if result:
                 if partial and domain == "github" and _loses_links(prior, result):
+                    deferred.add(name)
                     continue
                 write = _observation(
                     entry, inv, result, now, client.expires(name, domain), prior
@@ -263,7 +289,33 @@ def _writes(
                         retain_prior_fact=True,
                     )
                 )
-    return writes
+    return writes, deferred
+
+
+def refresh_kev(client: EvidenceClient) -> dict[str, Any]:
+    """Refresh a single global source, even if no local package has a known CVE."""
+    reason = None
+    try:
+        client(KEV_URL)
+    except (BudgetReached, FetchError) as exc:
+        reason = str(exc)
+    if client.writes:
+        commit_upstream_evidence(client.conn, tuple(client.writes.values()), now=client.now)
+    feed = read_kev(client.conn, client.now)
+    return {
+        "check": "kev",
+        "revision": read_meta_state(client.conn).revision,
+        "requests": dict(client.sent),
+        "cache_hits": client.hits,
+        "observations_written": 0,
+        "interrupted": reason,
+        "catalog_state": feed.state,
+        "catalog_version": feed.version,
+        "entries": len(feed.entries),
+        "checked_at": feed.checked_at,
+        "last_attempt_at": feed.last_attempt_at,
+        "stale_at": feed.stale_at,
+    }
 
 
 def run_checks(
@@ -281,10 +333,13 @@ def run_checks(
     now = client.now
     results: Results = {}
     writes: list[ObservationWrite] = []
+    deferred: set[str] = set()
     reason = None
     try:
         results, reason = _evaluate(check, inventory, selected, client, repo)
-        writes = _writes(conn, inventory, check, selected, results, now, client, reason is not None)
+        writes, deferred = _writes(
+            conn, inventory, check, selected, results, now, client, reason is not None
+        )
     except (BudgetReached, FetchError) as exc:
         # Keep bounded warm-up work. An interrupted scan proves no negative findings.
         reason = str(exc)
@@ -305,7 +360,10 @@ def run_checks(
         "cache_hits": client.hits,
         "observations_written": len(writes),
         "interrupted": reason,
-        **({"github_complete": reason is None} if check == "github" else {}),
+        **(
+            {"github_complete": reason is None, "github_deferred": sorted(deferred)}
+            if check == "github" else {}
+        ),
         "review": [
             {
                 "package": name, "domain": domain, "state": f.state,
@@ -317,7 +375,7 @@ def run_checks(
                     not item[1].kev_ids, -inventory.entries[item[0][0]].dependents, item[0]
                 ),
             )
-            if f.state == REVIEW_STATES[domain]
+            if f.state == REVIEW_STATES[domain] and name not in deferred
         ],
         "outcomes": dict(Counter(f"{r.domain}:{r.state}" for r in results.values())),
     }

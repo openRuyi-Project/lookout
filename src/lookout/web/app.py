@@ -27,6 +27,7 @@ from lookout.kernel import QueryError, StorageError, open_reader, read_meta_stat
 from lookout.web import PROBLEM_MEDIA_TYPE, PROBLEM_RESPONSE, ProblemDetails
 from lookout.web.packages import create_jinja_env, resolve_theme
 from lookout.web.packages import router as packages_router
+from lookout.web.security import router as security_router
 from lookout.web.status import router as status_router
 
 
@@ -175,6 +176,7 @@ def create_app(
     errors: dict[int | str, dict[str, object]] = dict.fromkeys((404, 422, 503), PROBLEM_RESPONSE)
     app.include_router(packages_router, responses=errors)
     app.include_router(status_router, responses=errors)
+    app.include_router(security_router, responses=errors)
 
     # FastAPI attaches additional response models to the success media type.
     for path in app.openapi()["paths"].values():

@@ -21,10 +21,12 @@ from fastapi.testclient import TestClient
 
 from lookout.cli import main
 from lookout.config import CatalogManager
+from lookout.domains.monitoring import advisory
 from lookout.domains.monitoring.collector import run_checks
 from lookout.domains.monitoring.collector.http import BudgetReached, EvidenceClient, FetchError
-from lookout.domains.monitoring.inventory import load_inventory
-from lookout.domains.monitoring.models import REVIEW_STATES, SCOPES
+from lookout.domains.monitoring.inventory import load_inventory, monitor_scope
+from lookout.domains.monitoring.kev import KEV_URL, parse_catalog, read_kev
+from lookout.domains.monitoring.models import REVIEW_STATES, SCOPES, Finding
 from lookout.domains.rpm_spec.models import (
     DisabledCheck,
     SpecFact,
@@ -152,6 +154,29 @@ def test_explain_no_track_and_gaps(
     assert main(["explain", *args, "absent"]) == 2
 
 
+@pytest.mark.parametrize("check", ["security", "registry"])
+def test_partial_selection_rejects_unknown_package_before_fetch(
+    published: tuple[Path, list[str]], capsys: pytest.CaptureFixture[str], check: str
+) -> None:
+    _, args = published
+    cmd = ["monitor", *args, "--check", check, "--max-requests", "0"]
+    assert main([*cmd, "--package", _NAMES[0], "--package", "absent"]) == 2
+    assert "not in the published inventory" in capsys.readouterr().err
+
+
+def test_selected_registry_needs_only_the_mapped_compiler(
+    tmp_path: Path, fixture_catalog_dir: Path
+) -> None:
+    rules = tmp_path / "lookout.toml"
+    rules.write_text('[dependencies.packages]\nrust = "rust-branch"\n', encoding="utf-8")
+    catalog = CatalogManager(fixture_catalog_dir, rules).current
+    selected = frozenset(_NAMES)
+    assert monitor_scope("registry", selected, catalog) == {*selected, "rust-branch"}
+    assert not monitor_scope("registry", frozenset(), catalog)
+    assert not monitor_scope("ecosystems", selected, catalog)
+    assert monitor_scope("license", selected, catalog) == selected
+
+
 def test_monitor_scopes_cover_publication_review_and_display() -> None:
     assert set(chain.from_iterable(SCOPES.values())) == MONITOR_DOMAINS == REVIEW_STATES.keys()
     assert DOMAIN_LABELS.keys() >= MONITOR_DOMAINS
@@ -187,7 +212,8 @@ def test_go_queue_depends_only_on_this_manifest_and_its_compiler(
     with (cfg / "versions.toml").open("a", encoding="utf-8") as f:
         for name in ("a", "b"):
             f.write(f'\n[{name}]\nsource="go_proxy"\nurl="{proxy}/{name}/@latest"\n')
-    db, _ = _publish(tmp_path, cfg, {"a": "1.0.0", "b": "1.0.0", "go": "1.21.0"})
+    packages = {"a": "1.0.0", "b": "1.0.0", "go": "1.21.0", "go-next": "1.23.0"}
+    db, _ = _publish(tmp_path, cfg, packages)
     cat = CatalogManager(cfg).current
     now = int(time.time())
 
@@ -224,8 +250,29 @@ def test_go_queue_depends_only_on_this_manifest_and_its_compiler(
                 seed(f"{proxy}/{name}/@v/{path}", ttl=remaining)
                 commit_package_batch(conn, upstream_evidence=tuple(seed.writes.values()), now=now)
         assert poll("a", "b") == 4
+        assert poll() == 0  # A bulk retraction pass cannot clear or renew sampled floors.
         assert set(queue(now + 1) or ()) == {"a", "b"}
         assert queue(now + 5) == ("a",) and queue(now + 1000) == ()
+
+        # Both compilers remain installed. Only a change to the selected one retires the floor.
+        overlay = tmp_path / "mapping.toml"
+        for tool, before_count, writes, after_count in (
+            ("go", 2, 0, 2),  # Implicit and explicit bindings to go are equivalent.
+            ("go-next", 0, 2, 0),
+            ("go", 0, 2, 2),
+        ):
+            overlay.write_text(
+                f'[dependencies.packages]\ngo="{tool}"\n"pypi.torch"="other"\n', encoding="utf-8"
+            )
+            cat = CatalogManager(cfg, overlay).current
+            sync_catalog_streams(conn, cat)
+            commit_package_batch(
+                conn, now=now,
+                publication=SpecInventory("creek", cat, _HEAD, _HEAD, frozenset(packages)),
+            )
+            assert poll() == 0 and len(queue(now) or ()) == before_count
+            assert poll("a", "b") == writes
+            assert len(queue(now) or ()) == after_count
 
         def upgrade(name: str) -> None:
             commit_package_batch(
@@ -518,12 +565,18 @@ def test_slow_osv_tags_do_not_block_releases_or_retire_unfinished_work(
 
 def test_github_budget_resumes_and_only_complete_passes_retire_links(
     published: tuple[Path, list[str]],
+    fixture_catalog_dir: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db, args = published
     cmd = ["monitor", *args, "--check", "github", "--max-requests"]
-    now = int(time.time())
+    catalog = CatalogManager(fixture_catalog_dir).current
+    with closing(open_reader(db)) as reader:
+        due = reader.execute(
+            "SELECT min(stale_at) FROM observations WHERE domain='rpm_spec'"
+        ).fetchone()[0]
+    now = due - 602  # The resumed scan below finishes one second before SPEC expires.
     pulls = [1, 2]
     stamp = "2026-01-01T00:00:00Z"
     calls: list[str] = []
@@ -570,6 +623,16 @@ def test_github_budget_resumes_and_only_complete_passes_retire_links(
     assert resumed["github_complete"] and resumed["outcomes"] == {"github:active": 2}
     assert len(calls) == 4 and calls[-1].endswith("/pulls/2/files")
 
+    # The same GitHub pages must not move to history when only SPEC expires.
+    now = due
+    assert main([*cmd, "0"]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["observations_written"] == 0 and replay["requests"] == {}
+    with closing(open_reader(db)) as reader:
+        query = PackageQuery("creek")
+        assert set(action_scope(reader, catalog, query, "open_pr", now).names or ()) == set(_NAMES)
+        assert action_scope(reader, catalog, query, "open_pr", now + 599).names == ()
+
     now += 601
     stamp = "2026-01-02T00:00:00Z"
     assert main([*cmd, "3"]) == 0
@@ -581,7 +644,9 @@ def test_github_budget_resumes_and_only_complete_passes_retire_links(
     now += 601
     pulls[:] = [3, 4]
     assert main([*cmd, "2"]) == 1
-    assert json.loads(capsys.readouterr().out)["observations_written"] == 0
+    deferred = json.loads(capsys.readouterr().out)
+    assert deferred["observations_written"] == 0
+    assert deferred["github_deferred"] == [_NAMES[0]] and not deferred["review"]
     with closing(open_reader(db)) as reader:
         links = reader.execute(
             "SELECT fact_json FROM observations WHERE domain='github' AND check_state='ok'"
@@ -591,3 +656,82 @@ def test_github_budget_resumes_and_only_complete_passes_retire_links(
     pulls.clear()
     assert main([*cmd, "1"]) == 0
     assert json.loads(capsys.readouterr().out)["observations_written"] == 2
+
+
+def test_global_kev_has_no_package_watermark(
+    tmp_path: Path,
+    fixture_catalog_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "empty.db"
+    overlay = tmp_path / "overlay.toml"
+    overlay.write_text(f'[runtime]\ndb_path="{db.as_posix()}"\n', encoding="utf-8")
+    cmd = [
+        "monitor", "--catalog-dir", str(fixture_catalog_dir), "--overlay", str(overlay),
+        "--stream", "creek", "--check", "kev",
+    ]
+    now = 100
+    calls: list[str | None] = []
+    row = dict(vendorProject="demo", product="app", cveID="CVE-2026-0001", dateAdded="2026-01-01")
+    latest = row | dict(cveID="CVE-2026-0002", dateAdded="2026-01-02")
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        assert str(req.url) == KEV_URL and req.method == "GET"
+        calls.append(req.headers.get("if-none-match"))
+        if len(calls) == 3:
+            return httpx2.Response(304)
+        records = [row, latest] if len(calls) == 1 else [row, row]
+        data = dict(catalogVersion="2026.01.02", count=2, vulnerabilities=records)
+        return httpx2.Response(
+            200, headers={"etag": f'"{len(calls)}"'},
+            stream=httpx2.ByteStream(json.dumps(data).encode()),
+        )
+
+    real = httpx2.Client
+
+    def client(**kw: Any) -> httpx2.Client:
+        return real(transport=httpx2.MockTransport(reply), **kw)
+
+    def clock(_: object) -> int:
+        return now
+
+    monkeypatch.setattr(httpx2, "Client", client)
+    monkeypatch.setattr("lookout.cli.monitor.now_sec", clock)
+    with closing(open_writer(db)) as conn:
+        assert read_kev(conn, now).state == "missing"
+        assert main([*cmd, "--package", "demo"]) == 2 and not calls
+        assert main([*cmd, "--max-requests", "0"]) == 1 and not calls
+        capsys.readouterr()
+        assert main(cmd) == 0
+        report = json.loads(capsys.readouterr().out)
+        good = read_kev(conn, now)
+        assert report["catalog_state"] == good.state == "current"
+        assert good.version == "2026.01.02" and good.stale_at
+        assert [e.cve_id for e in good.entries] == [latest["cveID"], row["cveID"]]
+        assert main([*cmd, "--max-requests", "0"]) == 0
+        assert json.loads(capsys.readouterr().out)["requests"] == {}
+        with client() as http:
+            cache = EvidenceClient(conn, http, now, 0, 5)
+            finding = Finding("security", "advisory", "demo", advisory_ids=(row["cveID"],))
+            assert advisory.prioritize({"a": finding}, cache)["a"].kev_ids == finding.advisory_ids
+            late = EvidenceClient(conn, http, good.stale_at - 1, 0, 5)
+            assert advisory.prioritize({"a": finding}, late)["a"].kev_ids == finding.advisory_ids
+            assert late.expires("a", "security") > good.stale_at
+        now = good.stale_at
+        assert read_kev(conn, now).state == "stale"
+        assert main(cmd) == 1
+        failed = read_kev(conn, now)
+        assert failed.state == "failed" and failed.entries == good.entries
+        assert failed.checked_at == 100 and failed.last_attempt_at == now
+        now += 600
+        assert main(cmd) == 0 and calls == [None, '"1"', '"1"']
+        renewed = read_kev(conn, now)
+        assert renewed.state == "current" and renewed.checked_at == now
+        assert not conn.execute("SELECT 1 FROM observation_checks").fetchone()
+
+
+def test_kev_rejects_non_calendar_day() -> None:
+    record = dict(cveID="CVE-2026-0001", vendorProject="V", product="P", dateAdded="2026-02-30")
+    with pytest.raises(ValueError):
+        parse_catalog(json.dumps(dict(count=1, catalogVersion="v1", vulnerabilities=[record])))

@@ -12,12 +12,14 @@ SPDX-License-Identifier: MulanPSL-2.0
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="openRuyi Lookout package engineering observatory">
     <meta name="keywords" content="openRuyi, RPM, OBS, RISC-V, package observatory">
+    {# Both grids render at 2× in the full masthead. The 16px tab uses the same mark. #}
     {% set brand_mark -%}
-      <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
-        <rect width="32" height="32" rx="5" fill="#122438" />
-        <path d="M1 26 13 6 19 16 16 21 13 16 7 26Z" fill="#68e6bd" />
-        <path d="M12 26 22 10 32 26H26L22 19 18 26Z" fill="white" />
-        <circle cx="22" cy="5" r="2.5" fill="#68e6bd" />
+      <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 16 16"
+           shape-rendering="crispEdges" aria-hidden="true">
+        <rect width="16" height="16" rx="2" fill="#122438" />
+        <path fill="#f0f6fa" d="M7 1h2v11H7zM2 5h12v1h-1v3h-2v1H5V9H3V6H2z" />
+        <path fill="#122438" d="M4 6h3v2H4zM9 6h3v2H9z" />
+        <path fill="#75e5c7" d="M9 1h4v1h2v2h-3V3H9zM1 13h3v-1h2v1h4v-1h2v1h3v2h-3v-1h-2v1H6v-1H4v1H1z" />
       </svg>
     {%- endset %}
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{{ brand_mark | urlencode }}">
@@ -27,11 +29,28 @@ SPDX-License-Identifier: MulanPSL-2.0
   <body>
     <a class="skip-link" href="#main-content">Skip to main content</a>
     <header class="mast">
-      <svg class="landscape" aria-hidden="true" viewBox="0 0 840 164" preserveAspectRatio="none">
-        <path d="M0 164 160 85 240 124 340 54 458 135 600 30 755 130 840 70V164Z" fill="#1d3d51" />
-        <path d="M0 164 215 108 295 144 440 51 543 127 655 80 700 105 761 72 840 122V164Z" fill="#214f62" />
-        <path d="M0 164 185 121 255 143 351 106 464 149 544 111 629 138 752 82 840 130V164Z" fill="#122a3f" />
-        <circle cx="440" cy="39" r="6" fill="#73e8c0" />
+      <svg class="offing" viewBox="0 0 160 26" preserveAspectRatio="xMaxYMax meet"
+           shape-rendering="crispEdges" aria-hidden="true">
+        <path fill="#295369" d="M9 19h151v7H39v-1H19v-1h11v-1H6v-1h14v-1H0v-1h9z" />
+        <path fill="#568794"
+              d="M29 18h33v1H29z M73 18h23v1H73z M126 18h34v1h-34z M41 15h11v1H41z M48 14h9v1h-9z M133 11h9v1h-9z
+                 M137 10h11v1h-11z" />
+        <path fill="#78c9be" d="M65 12h4v1h1v1h1v4h-8v-4h1v-1h1zM61 19h12v1H61zM65 21h5v1h-5zM62 23h5v1h-5z" />
+        <path fill="#73a0af" d="M83 8h2v1h2V8h2v1h-2v1h-2V9h-2zM90 5h2v1h1V5h2v1h-2v1h-1V6h-2z" />
+        <path fill="#578093"
+              d="M110 2h1v16h-1z M105 6h11v1h-11z M103 11h15v1h-15z M116 7h1v1h-1z M117 8h1v1h-1z M118 9h1v1h-1z
+                 M119 10h1v1h-1z M120 11h1v1h-1z M121 12h1v1h-1z M122 13h1v1h-1z M123 14h1v1h-1z" />
+        <path fill="#9dbec7" d="M106 6h8v2h1v2h-10V8h1zM105 11h10v1h1v3h-12v-3h1z" />
+        <path fill="#709bae" d="M103 9h1v1h-1v3h-1v2h-5v-1h2v-2h2v-2h2zM118 11h1v1h1v1h1v1h1v1h-5v-2h1z" />
+        <path fill="#75e5c7" d="M111 2h4v1h3v2h-4V4h-3z" />
+        <path fill="#09192b" d="M96 16h7v1h18v-1h5v-1h3v1h-2v1h-2v1h-1v1h-2v1h-22v-1h-2v-2h-2z" />
+        <path fill="#487287" d="M102 18h2v1h-2zM106 18h2v1h-2zM110 18h2v1h-2zM114 18h2v1h-2zM118 18h2v1h-2z" />
+        <path fill="#47788a"
+              d="M15 21h13v1H15z M36 23h16v1H36z M52 20h5v1h-5z M78 22h9v1h-9z M90 20h10v1H90z M101 24h8v1h-8z
+                 M118 22h12v1h-12z M138 20h5v1h-5z M148 23h12v1h-12z" />
+        <path fill="#122438"
+              d="M1 23h6v1H1z M29 25h18v1H29z M56 22h7v1h-7z M69 24h7v1h-7z M104 21h12v1h-12z M107 23h5v1h-5z
+                 M126 25h16v1h-16z M151 21h9v1h-9z" />
       </svg>
       <div class="wrap">
         <div class="topline">
@@ -43,7 +62,11 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% set stream = detail.stream_id if detail is defined else view.stream_id %}
             <nav class="primary" aria-label="Lookout">
               <a href="{{ listing_href | default('/?stream=' ~ stream) }}"
-                 {% if not collection | default(false) %}aria-current="page"{% endif %}>Packages</a>
+                 {% if not collection | default(false) and not security_page | default(false) %}aria-current="page"{% endif %}>Packages</a>
+              {% if not summary_only %}
+                <a href="{{ '/security?stream=' ~ stream }}"
+                   {% if security_page | default(false) %}aria-current="page"{% endif %}>Security</a>
+              {% endif %}
               <a href="/status?stream={{ stream }}"
                  {% if collection | default(false) %}aria-current="page"{% endif %}>Collection</a>
             </nav>

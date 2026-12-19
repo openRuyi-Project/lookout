@@ -22,7 +22,14 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% macro verdict(meta) -%}
   <span class="state {{ meta.kind }}">{{ meta.text }}</span>
 {%- endmacro %}
+{% macro utc(timestamp) -%}
+  {% set stamp = timestamp | utc_clock %}
+  <time datetime="{{ stamp }}">{{ stamp[:16] | replace("T", " ") }} UTC</time>
+{%- endmacro %}
 {% block content %}
+  {% set security = detail.security %}
+  {% set signal = detail.monitoring.get("security") %}
+  {% set others = detail.monitoring.values() | rejectattr("domain", "equalto", "security") | list %}
   {% set pkg = detail.item %}
   {% set req_check = detail.requires_check %}
   {% set cross_stream = detail.streams | length > 1 %}
@@ -37,6 +44,9 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% endif %}
   <div class="dossier">
     <nav class="anchors" aria-label="Package evidence">
+      {% if not summary_only %}
+        <a href="#monitor-security">Security {{ verdict(security.message) }}</a>
+      {% endif %}
       {% if cross_stream %}<a href="#streams-heading">Versions by stream</a>{% endif %}
       <a href="#obs-heading">OBS builds {{ verdict(pkg.build_state | obs_status) }}</a>
       <a href="#version-heading">Upstream
@@ -68,7 +78,7 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% endif %}
       </a>
       {% endif %}
-      {% if detail.monitoring %}
+      {% if others %}
         <a href="#monitoring-heading">Release checks</a>
       {% endif %}
       <a href="#spec-heading">SPEC <code>{{ pkg.packaged_version or pkg.source_state }}</code></a>
@@ -82,6 +92,86 @@ SPDX-License-Identifier: MulanPSL-2.0
       <small>Revision {{ detail.revision }}</small>
     </nav>
     <div class="record">
+      {% if not summary_only %}
+      <section class="panel evidence" aria-labelledby="monitor-security">
+        <h2 id="monitor-security">Security {{ verdict(security.message) }}</h2>
+        {% if signal and (not signal.disabled or security.checked_at is not none) %}
+          <p class="meta-text">
+            {% if security.state == "failed" and security.last_attempt_at is not none %}
+              Failed attempt {{ utc(security.last_attempt_at) }} ·
+            {% endif %}
+            {% if signal and signal.historical %}Previous result · {% endif %}
+            {% if signal and signal.query %}
+              {% set kind, project, version = signal.query %}
+              {{ security.source }}{% if kind != "NVD" %} · {{ kind }}{% endif %}
+              <code>{% if project %}{{ project }}@{% endif %}{{ version }}</code>
+            {% else %}
+              No recorded query
+            {% endif %}
+            {% if security.checked_at is not none %} · Local check {{ utc(security.checked_at) }}{% endif %}
+          </p>
+        {% endif %}
+        <p>{{ security.message.hint }}
+          {% if security.state == "failed" %}<a href="#checks-heading">Diagnostics</a>{% endif %}
+          {% if security.state == "not_configured" %}<a href="#rule-heading">Rules</a>{% endif %}
+          {% if security.state == "needs_spec" %}<a href="#spec-heading">SPEC</a>{% endif %}
+          <a href="{{ '/security?stream=' ~ detail.stream_id }}">Coverage</a> ·
+          <a href="{{ '/kev?stream=' ~ detail.stream_id }}">CISA additions</a>
+        </p>
+        {% if signal and signal.observed_at is not none %}
+          {% if security.state == "advisory" %}
+            {% if signal.kev_ids %}
+              <p><strong>CISA KEV:</strong> {{ signal.kev_ids | join(", ") }}</p>
+            {% elif signal.kev_ids is none %}
+              <p class="meta-text">KEV priority unverified.</p>
+            {% endif %}
+          {% endif %}
+          <details>
+            <summary>
+              {% if signal.historical %}Historical{% if signal.is_stale %} · stale{% endif %} evidence{% else %}Evidence{% endif %}
+              {% if signal.advisory_ids %} · IDs including aliases: {{ signal.advisory_ids | length }}{% endif %}
+            </summary>
+            {% if not signal.query or signal.historical %}<p>{{ signal.summary }}</p>{% endif %}
+            <p class="meta-text">
+              Observed {{ utc(signal.observed_at) }}
+              {% if signal.packaged_version %} · Packaged {{ signal.packaged_version }}{% endif %}
+            </p>
+            {% for note in signal.details %}<div>{{ note }}</div>{% endfor %}
+            {% if signal.advisory_ids and signal.kev_ids == () %}
+              <p>No KEV match among the checked CVE IDs.</p>
+            {% elif signal.historical and signal.kev_ids %}
+              <p>Previous CISA KEV: {{ signal.kev_ids | join(", ") }}</p>
+            {% endif %}
+            <p class="meta-text">
+              Only matched CVEs are checked against the <a href="https://github.com/cisagov/kev-data" rel="noopener noreferrer">CISA KEV catalog</a>.
+              This is not a feed of new entries.
+            </p>
+            {% if signal.advisory_ids %}<code>{{ signal.advisory_ids | join(", ") }}</code>{% endif %}
+            {% if signal.advisories %}
+              {% for advisory in signal.advisories %}
+                <div>
+                  {% if advisory.url | advisory_link %}
+                    <a href="{{ advisory.url }}" rel="noopener noreferrer">{{ advisory.advisory_id }}</a>
+                  {% else %}
+                    {{ advisory.advisory_id }}
+                  {% endif %}
+                  {% for ref in advisory.references if ref | advisory_link %}
+                    · <a href="{{ ref }}" rel="noopener noreferrer">Reference {{ loop.index }}</a>
+                  {% endfor %}
+                  {% for event in advisory.fixed_events %}
+                    <div>
+                      {{ event.kind }}{% if event.repository %} · <code>{{ event.repository }}</code>{% endif %}:
+                      {% if event.introduced == "0" %}From the beginning{% else %}Introduced <code>{{ event.introduced }}</code>{% endif %}
+                      → upstream fixed {% if event.kind == "GIT" %}in commit{% else %}in{% endif %} <code>{{ event.fixed }}</code>
+                    </div>
+                  {% endfor %}
+                </div>
+              {% endfor %}
+            {% endif %}
+          </details>
+        {% endif %}
+      </section>
+      {% endif %}
       {% if cross_stream %}
       <section class="panel evidence peers" aria-labelledby="streams-heading">
         <h2 id="streams-heading">Versions by stream</h2>
@@ -455,10 +545,11 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% endif %}
   </section>
   {% endif %}
-  {% if detail.monitoring %}
+  {% if others %}
     <section class="panel evidence" aria-labelledby="monitoring-heading">
       <h2 id="monitoring-heading">Release checks &amp; activity</h2>
-      {% for domain, signal in detail.monitoring.items() %}
+      {% for signal in others %}
+        {% set domain = signal.domain %}
         <div class="monitor" id="monitor-{{ domain }}">
           <h3>{{ signal.label }}
             {% if signal.disabled %}<span class="state">Disabled</span>{% endif %}
@@ -466,33 +557,6 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% if signal.state != "disabled" %}<span class="state">{{ signal.state | replace("_", " ") }}</span>{% endif %}
           </h3>
           <p>{{ signal.summary }}</p>
-          {% if signal.kev_ids %}
-            <p><strong>CISA KEV:</strong> {{ signal.kev_ids | join(", ") }}</p>
-          {% elif signal.domain == "security" and signal.advisory_ids and signal.kev_ids is none %}
-            <p class="meta-text">KEV priority unverified.</p>
-          {% endif %}
-          {% if signal.advisory_ids %}<code>{{ signal.advisory_ids | join(", ") }}</code>{% endif %}
-          {% if signal.advisories %}
-            {% for advisory in signal.advisories %}
-              <div>
-                {% if advisory.url | advisory_link %}
-                  <a href="{{ advisory.url }}" rel="noopener noreferrer">{{ advisory.advisory_id }}</a>
-                {% else %}
-                  {{ advisory.advisory_id }}
-                {% endif %}
-                {% for ref in advisory.references if ref | advisory_link %}
-                  · <a href="{{ ref }}" rel="noopener noreferrer">Reference {{ loop.index }}</a>
-                {% endfor %}
-                {% for event in advisory.fixed_events %}
-                  <div>
-                    {{ event.kind }}{% if event.repository %} · <code>{{ event.repository }}</code>{% endif %}:
-                    {% if event.introduced == "0" %}From the beginning{% else %}Introduced <code>{{ event.introduced }}</code>{% endif %}
-                    → fixed {% if event.kind == "GIT" %}in commit{% else %}in{% endif %} <code>{{ event.fixed }}</code>
-                  </div>
-                {% endfor %}
-              </div>
-            {% endfor %}
-          {% endif %}
           {% set many_links = domain == "github" and signal.details | length > 16 %}
           {% if many_links %}<details><summary>Show all repository links</summary>{% endif %}
           {% for note in signal.details %}
@@ -666,8 +730,7 @@ SPDX-License-Identifier: MulanPSL-2.0
               </td>
               <td>
                 {% if obs.checked_at is not none %}
-                  {% set stamp = obs.checked_at | utc_clock %}
-                  <time datetime="{{ stamp }}">{{ stamp[:16] | replace("T", " ") }} UTC</time>
+                  {{ utc(obs.checked_at) }}
                 {% else %}
                   No check
                 {% endif %}

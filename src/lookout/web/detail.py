@@ -9,15 +9,19 @@
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from itertools import groupby
 from operator import itemgetter
+from typing import Literal, NamedTuple
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from lookout.config import BuildTarget, PackagePolicy, ResolvedCatalog, StreamConfig
-from lookout.domains.monitoring.models import Finding, effective_disabled, rule_fingerprint
+from lookout.domains.monitoring.inventory import identify_source
+from lookout.domains.monitoring.kev import KevFeed, read_kev
+from lookout.domains.monitoring.models import Finding, Subject, effective_disabled, rule_fingerprint
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -32,7 +36,13 @@ from lookout.domains.requires.models import (
     RequiresFact,
     decode_requires_fact,
 )
-from lookout.domains.rpm_spec.models import SpecFact, decode_spec_fact
+from lookout.domains.rpm_spec.models import (
+    SourceIdentity,
+    SpecFact,
+    current_source_identity,
+    decode_spec_fact,
+    is_usable_rpm_version,
+)
 from lookout.domains.upstream_requirements.models import (
     UPSTREAM_REQUIREMENTS_DOMAIN_ID,
     RequirementAssessment,
@@ -43,6 +53,7 @@ from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
     UpstreamVersionFact,
     decode_upstream_version_fact,
+    track_registry_identity,
 )
 from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
 from lookout.kernel.projection import MONITOR_DOMAINS
@@ -172,12 +183,35 @@ class MonitoringView(Finding):
     project: str | None = None
     version: str | None = None
     candidate: str | None = None
+    identity_origin: str | None = None
     rule_fingerprint: str | None = None
     check_state: str = "not_applicable"
     observed_at: int | None = None
     disabled: bool = False
     historical: bool = False
     is_stale: bool = False
+
+    def matches_track(self, catalog: ResolvedCatalog, policy: PackagePolicy) -> bool:
+        # Direct archives identify themselves; Go archive URLs need the module track.
+        if self.identity_origin != "track" and not (
+            self.identity_origin == "source0" and self.ecosystem == "Go"
+        ):
+            return True
+        if self.domain == "security" and "security" in policy.monitors:
+            return True
+        track = catalog.tracks.get(policy.comparison_track or "")
+        return track is not None and track_registry_identity(track.source, track.options) == (
+            self.ecosystem, self.project
+        )
+
+    def matches_release(self, item: _Source, candidate: tuple[str, str] | None) -> bool:
+        if not self.uses_spec:
+            return True
+        if self.spec_commit != item.spec_commit or self.packaged_version != item.packaged_version:
+            return False
+        return self.candidate is None or candidate == (
+            f"{self.ecosystem}:{self.project}", self.candidate
+        )
 
     @property
     def label(self) -> str:
@@ -194,10 +228,24 @@ class _Source:
     packaged_version: str | None
 
 
+# A failed parse can retain both the previous SPEC and its commit. A changed
+# attempt invalidates dependent conclusions even before their own TTL expires.
+_SPEC_INPUT = """
+    NOT EXISTS (
+        SELECT 1 FROM observation_checks src
+        WHERE src.pkg_id=p.pkg_id AND src.domain='rpm_spec'
+          AND (src.check_state NOT IN ('ok','degraded')
+               OR src.input_fingerprint != src.attempt_fingerprint
+               OR src.stale_at IS NULL OR src.stale_at <= :ts)
+    )
+"""
+_BOUND_DOMAINS = ",".join(f"'{name}'" for name in sorted(MONITOR_DOMAINS - {"github"}))
+
 # A compiler can be upgraded between two monitor passes. Check just the saved
 # providers in the same snapshot as the detail or queue, not the whole stream.
-_CURRENT_INPUT = """
+_CURRENT_INPUT = f"""
     c.attempt_fingerprint = c.input_fingerprint
+    AND (c.domain NOT IN ({_BOUND_DOMAINS}) OR {_SPEC_INPUT})
     AND (c.domain NOT IN ('ecosystem_requires', 'toolchain') OR NOT EXISTS (
         SELECT 1 FROM json_each(f.fact_json, '$.providers') dep
         WHERE NOT EXISTS (
@@ -211,9 +259,11 @@ _CURRENT_INPUT = """
 """
 
 
-def _current(row: sqlite3.Row | None, ts: int) -> bool:
+def _current(
+    row: sqlite3.Row | None, ts: int, states: tuple[str, ...] = ("ok",)
+) -> bool:
     return bool(
-        row and row["current_input"] and row["check_state"] == "ok"
+        row and row["current_input"] and row["check_state"] in states
         and row["stale_at"] is not None and row["stale_at"] > ts
     )
 
@@ -227,6 +277,7 @@ def _monitoring(
     candidate: tuple[str, str] | None,
     ts: int,
     *,
+    catalog: ResolvedCatalog,
     sparse: bool = False,
 ) -> dict[str, MonitoringView]:
     views: dict[str, MonitoringView] = {}
@@ -251,17 +302,150 @@ def _monitoring(
         historical = (
             disabled or not published or not _current(row, ts)
             or fact.rule_fingerprint != rule_fingerprint(domain, policy.monitors)
-            or fact.spec_commit != item.spec_commit
-            or fact.packaged_version != item.packaged_version
-            or (fact.candidate is not None and candidate != (
-                f"{fact.ecosystem}:{fact.project}", fact.candidate
-            ))
+            or not fact.bindings_current(catalog.dependencies.packages)
+            or not fact.matches_track(catalog, policy)
+            or not fact.matches_release(item, candidate)
         )
         views[domain] = replace(
             fact, disabled=disabled, is_stale=stale, historical=historical,
             observed_at=row["observed_at"], check_state=row["check_state"],
         )
     return views
+
+
+type SecurityState = Literal[
+    "disabled", "not_configured", "needs_spec", "not_checked", "failed", "stale",
+    "outdated", "unknown", "no_match", "advisory",
+]
+
+
+class _SecurityMessage(NamedTuple):
+    text: str
+    hint: str
+    kind: str = "neutral"
+
+
+SECURITY_MESSAGES: dict[SecurityState, _SecurityMessage] = {
+    "disabled": _SecurityMessage("Disabled", "The package policy turns off security checks."),
+    "not_configured": _SecurityMessage(
+        "Not configured", "No automatic security check applies. Add a reviewed rule."
+    ),
+    "needs_spec": _SecurityMessage(
+        "Awaiting SPEC", "Refresh the source inventory before checking advisory coverage."
+    ),
+    "not_checked": _SecurityMessage(
+        "Not checked", "Run the security check for this package and stream."
+    ),
+    "failed": _SecurityMessage(
+        "Check failed", "Review collection diagnostics and retry. No current result.", "warn"
+    ),
+    "stale": _SecurityMessage("Stale", "Refresh the expired check before using it.", "warn"),
+    "outdated": _SecurityMessage(
+        "Recheck needed", "Recheck the current source and rules. Earlier results no longer apply."
+    ),
+    "unknown": _SecurityMessage(
+        "Inconclusive", "Verify the upstream identity and exact release or commit."
+    ),
+    "no_match": _SecurityMessage(
+        "No match", "Check upstream for new notices. This result covers only the query shown."
+    ),
+    "advisory": _SecurityMessage(
+        "Advisory match",
+        "Impact unconfirmed. Check backports, published RPMs and the running configuration.",
+        "warn",
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityReview:
+    """The local check and any retained provider evidence have different clocks."""
+
+    state: SecurityState
+    source: str | None = None
+    checked_at: int | None = None
+    last_attempt_at: int | None = None
+
+    @property
+    def message(self) -> _SecurityMessage:
+        return SECURITY_MESSAGES[self.state]
+
+
+def _usable_spec(head: str | None, checks: dict[str, sqlite3.Row], ts: int) -> bool:
+    return head is not None and _current(checks.get("rpm_spec"), ts, ("ok", "degraded"))
+
+
+def _advisory_feed(conn: sqlite3.Connection, row: sqlite3.Row | None, ts: int) -> KevFeed:
+    if row and row["fact_state"] == "advisory" and _current(row, ts):
+        return read_kev(conn, ts)
+    return KevFeed("missing")
+
+
+def _apply_kev(
+    views: dict[str, MonitoringView], feed: KevFeed, known: frozenset[str]
+) -> None:
+    # A catalog refresh can change priority without changing a package observation.
+    # With no separate catalog, retain only the check's own time-bounded verification.
+    signal = views.get("security")
+    if not signal or signal.historical or signal.state != "advisory" or feed.state == "missing":
+        return
+    ids = [v for v in signal.advisory_ids if v.startswith("CVE-")]
+    matches = tuple(sorted(known.intersection(ids))) if ids and feed.state == "current" else None
+    views["security"] = replace(signal, kev_ids=matches)
+
+
+def _unchecked(
+    catalog: ResolvedCatalog, policy: PackagePolicy, spec: SpecFact | SourceIdentity | None,
+    item: _Source, usable: bool,
+) -> SecurityState:
+    # The monitor is sparse. No record can also mean an automatic check has not run.
+    if not (
+        usable and spec and spec.version
+        and is_usable_rpm_version(spec.version)
+        and (spec.name, spec.spec_commit, spec.version)
+        == (item.name, item.spec_commit, item.packaged_version)
+    ):
+        return "needs_spec"
+    subject, origin = identify_source(
+        Subject(item.name, spec.version, monitors=policy.monitors), spec,
+        catalog.tracks.get(policy.comparison_track or ""),
+    )
+    if subject.security_provider:
+        return "not_checked"
+    return "unknown" if origin == "conflict" else "not_configured"
+
+
+def _security_review(
+    state: SecurityState, signal: MonitoringView | None, check: sqlite3.Row | None,
+) -> SecurityReview:
+    if check is None:
+        return SecurityReview(state)
+    # Never attribute a retained query to a newer rule or a failed attempt.
+    source = None
+    if signal and signal.query:
+        source = "NVD" if signal.query[0] == "NVD" else "OSV"
+    return SecurityReview(state, source, check["checked_at"], check["last_attempt_at"])
+
+
+def _review_state(signal: MonitoringView | None) -> SecurityState | None:
+    """Only missing or retired checks need a fresh look at possible coverage."""
+    if signal is None:
+        return None
+    if signal.disabled:
+        return "disabled"
+    if signal.check_state in ("untracked", "not_applicable"):
+        return None
+    if signal.check_state in ("degraded", "error"):
+        return "failed"
+    if signal.is_stale:
+        return "stale"
+    if signal.historical or signal.check_state != "ok":
+        return "outdated"
+    if signal.state == "advisory":
+        return "advisory"
+    if signal.state == "no_match" and signal.query:
+        return "no_match"
+    return "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +468,7 @@ class PackageDetailView:
     upstream_requirements: UpstreamRequirementsFact | None
     upstream_requirements_historical: bool
     monitoring: dict[str, MonitoringView]
+    security: SecurityReview
     rule_proposal: RuleProposalView
     inventory_published: bool = False
 
@@ -481,6 +666,8 @@ def worklist_monitoring(
             names=json.dumps(names), stream=stream_id, domains=json.dumps(sorted(requested)), ts=ts
         ),
     )
+    feed = read_kev(conn, ts) if "security" in domains else KevFeed("missing")
+    known = feed.ids
     result: dict[str, dict[str, MonitoringView]] = {}
     for name, group in groupby(records, itemgetter("name")):
         checks = {r["domain"]: r for r in group}
@@ -495,7 +682,11 @@ def worklist_monitoring(
             _version_fact(name, facts) if latest and latest["fact_state"] == "outdated" else None
         )
         candidate = _candidate_release(item, catalog, policy, version, checks, ts)
-        result[name] = _monitoring(facts, checks, policy, item, True, candidate, ts, sparse=True)
+        result[name] = _monitoring(
+            facts, checks, policy, item, True, candidate, ts,
+            catalog=catalog, sparse=True,
+        )
+        _apply_kev(result[name], feed, known)
     return result
 
 
@@ -545,6 +736,7 @@ def detail_snapshot(
             for r in conn.execute(
                 f"""
                 SELECT c.domain, c.fact_state, c.check_state, c.observed_at, c.checked_at,
+                       c.last_attempt_at,
                        c.stale_at, c.next_due_at, c.failure_count, c.last_error,
                        {_CURRENT_INPUT} AS current_input, f.fact_json
                 FROM observation_checks AS c JOIN packages p USING (pkg_id)
@@ -560,6 +752,7 @@ def detail_snapshot(
         # A dependency can become due before its previous evidence expires.
         disabled = REQUIRES_DOMAIN_ID in policy.disabled_monitors
         requires_due = not disabled and _requires_due(checks.get(REQUIRES_DOMAIN_ID), ts)
+        feed = _advisory_feed(conn, checks.get("security"), ts)
         # Host overrides can mask edits to the public declaration in catalog_digest.
         etag = entity_tag(
             meta.revision,
@@ -569,6 +762,7 @@ def detail_snapshot(
             theme,
             name,
             row.is_stale,
+            feed.state,
             tuple((s.domain, s.is_stale, checks[s.domain]["current_input"]) for s in statuses),
             match,
             requires_due,
@@ -612,6 +806,15 @@ def detail_snapshot(
         version_fact=version,
         rule_repo_url=rule_repo_url,
     )
+    monitoring = _monitoring(
+        facts, checks, policy, source, head is not None, candidate, ts,
+        catalog=catalog,
+    )
+    _apply_kev(monitoring, feed, feed.ids)
+    signal = monitoring.get("security")
+    state = _review_state(signal) or _unchecked(
+        catalog, policy, spec, source, _usable_spec(head, checks, ts)
+    )
     return etag, PackageDetailView(
         revision=meta.revision,
         inventory_published=head is not None,
@@ -632,6 +835,77 @@ def detail_snapshot(
         upstream_requirements_historical=_previous_assessment(
             upstream_reqs, item, catalog, statuses, policy, candidate,
         ),
-        monitoring=_monitoring(facts, checks, policy, source, head is not None, candidate, ts),
+        monitoring=monitoring,
+        security=_security_review(state, signal, checks.get("security")),
         rule_proposal=proposal,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SecurityRow:
+    name: str
+    packaged_version: str | None
+    reverse_dep_count: int
+    recorded: bool
+    review: SecurityReview
+    query: tuple[str, str, str] | None
+    advisory_ids: tuple[str, ...]
+    kev_ids: tuple[str, ...] | None
+
+
+def security_rows(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, stream: str, ts: int, feed: KevFeed,
+    *, assessed_only: bool = False,
+) -> Iterator[SecurityRow]:
+    """Drive from the published packages, not the sparse positive findings."""
+    known = feed.ids
+    # Read Source0 only where there is no live check to explain the coverage gap.
+    rows = conn.execute(
+        f"""
+        SELECT p.name, p.spec_commit, p.packaged_version, x.reverse_dep_count,
+               c.domain, c.check_state, c.observed_at, c.checked_at, c.last_attempt_at,
+               c.stale_at, (c.attempt_fingerprint=c.input_fingerprint AND {_SPEC_INPUT})
+                   AS current_input,
+               f.fact_json, sf.fact_json AS spec_json
+        FROM packages p JOIN package_projection x USING(pkg_id)
+        LEFT JOIN observation_checks c ON c.pkg_id=p.pkg_id AND c.domain='security'
+        LEFT JOIN observation_facts f ON f.pkg_id=c.pkg_id AND f.domain=c.domain
+        LEFT JOIN observation_checks s ON s.pkg_id=p.pkg_id AND s.domain='rpm_spec'
+            AND (c.domain IS NULL OR c.check_state IN ('untracked','not_applicable'))
+            AND s.check_state IN ('ok','degraded') AND s.stale_at>:ts
+            AND s.attempt_fingerprint=s.input_fingerprint
+        LEFT JOIN observation_facts sf ON sf.pkg_id=s.pkg_id AND sf.domain=s.domain
+        WHERE p.stream_id=:stream AND (NOT :assessed OR
+              (c.fact_state IN ('advisory','no_match') AND c.check_state='ok' AND c.stale_at>:ts))
+        """,
+        dict(ts=ts, stream=stream, assessed=assessed_only),
+    )
+    for row in rows:
+        policy = catalog.policy_for(row["name"], stream)
+        item = _Source(row["name"], row["spec_commit"], row["packaged_version"])
+        check = row if row["domain"] else None
+        signal = None
+        if check:
+            views = _monitoring(
+                {"security": row["fact_json"]} if row["fact_json"] else {},
+                {"security": row}, policy, item, True, None, ts,
+                catalog=catalog, sparse=True,
+            )
+            _apply_kev(views, feed, known)
+            signal = views["security"]
+        state = _review_state(signal)
+        if state is None:
+            if "security" in policy.disabled_monitors:
+                state = "disabled"
+            else:
+                source = current_source_identity(
+                    row["spec_json"], name=item.name, spec_commit=item.spec_commit,
+                    packaged_version=item.packaged_version,
+                )
+                state = _unchecked(catalog, policy, source, item, True)
+        match = signal if state == "advisory" else None
+        yield SecurityRow(
+            item.name, item.packaged_version, row["reverse_dep_count"], check is not None,
+            _security_review(state, signal, check), signal.query if signal else None,
+            match.advisory_ids if match else (), match.kev_ids if match else None,
+        )

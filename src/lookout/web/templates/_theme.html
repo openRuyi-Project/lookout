@@ -53,13 +53,13 @@ SPDX-License-Identifier: MulanPSL-2.0
   .sr, .skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
   .skip-link:focus { position: fixed; inset: 1rem auto auto 1rem; z-index: 5; padding: 12px; background: var(--card) }
   .mast { position: relative; background: #122438; color: white; --focus: #96ffe6 }
-  .landscape { position: absolute; right: 0; bottom: 0; width: min(310px,28%); height: 100%; pointer-events: none }
+  .offing { position: absolute; right: 0; bottom: 0; width: min(320px,28%); height: 52px; pointer-events: none }
   .mast .wrap { position: relative }
   .topline,.identity,.primary,.heading,.context,.streams,.return,.toolbar,.search,.sort,.meta,.pager,.chips { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
   .topline { gap: 32px; min-height: 52px }
   .mast a { color: inherit }
-  .identity { font-size: 18px; font-weight: 700; letter-spacing: -.025em; gap: 5px }
-  .identity svg { margin-right: 3px; width: 28px }
+  .identity { font: 700 17px/1.3 ui-monospace, "SFMono-Regular", Menlo, monospace; letter-spacing: -.035em; gap: 7px }
+  .identity svg { margin-right: 2px; width: 32px; height: 32px }
   .identity span,.sample { font-weight: 460; color: #c3d4e4 }
   .primary { gap: 22px; font-size: 14px; color: #cee0ee }
   .primary a { padding-block: 15px 12px; border-bottom: 3px solid transparent }
@@ -162,6 +162,15 @@ SPDX-License-Identifier: MulanPSL-2.0
   .comparison th:first-child { position: sticky; left: 0; width: 24%; background: var(--soft) }
   .peers table { min-width: 0; margin-top: 10px }
   .peers tr:has([aria-current]) { background: var(--mint) }
+  .report .breakdown { padding: 4px 12px; border-block: 1px solid var(--line); background: var(--soft) }
+  .report [aria-current] { font-weight: 680; color: var(--accent) }
+  .report .meta,.report .notes { margin: 0; padding: 10px 16px }
+  .report .api { margin-left: auto }
+  .report p.warn { margin: 0 16px }
+  .report table { min-width: 720px; table-layout: fixed }
+  .report th:first-child { padding-left: 16px }
+  .report time { white-space: nowrap }
+  .report tr:is(:hover,:focus-within) { background: var(--soft) }
   .health .meta { padding: 15px 16px }
   .health .api { margin-left: auto }
   .health table { min-width: 960px; text-align: right }
@@ -197,9 +206,8 @@ SPDX-License-Identifier: MulanPSL-2.0
     .matrix td::before { display: block; content: attr(data-key); font-size: 11px; color: var(--dim) }
     .matrix .build-group { display: inline-block; margin-right: 8px }
     .targets { order: 1; flex-basis: 100% }
-    .landscape { display: none }
+    .offing { display: none }
     .topline { gap: 0 18px; padding-top: 8px }
-    .identity { font-size: 17px }
     .primary { order: 1; flex-basis: 100% }
     .primary a { padding-block: 9px 7px }
     .sample { margin-left: auto; border: none; padding-left: 0 }
