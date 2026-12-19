@@ -395,7 +395,7 @@ def _evaluate(
 ) -> ObservationWrite:
     reason = None
     if plan.mode == "raw":
-        outcomes = {tid: ("ok", None) for tid in stream.targets}
+        outcomes = dict.fromkeys(stream.targets, ("ok", None))
     elif plan.mode == "partial":
         outcomes = plan.partial
     if outcomes is None:

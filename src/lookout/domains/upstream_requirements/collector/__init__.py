@@ -24,8 +24,8 @@ from lookout.config import (
 )
 from lookout.domains.rpm_spec.models import (
     SPEC_DOMAIN_ID,
-    SpecFact,
-    decode_spec_fact,
+    SourceIdentity,
+    current_source_identity,
     is_usable_rpm_version,
 )
 from lookout.domains.upstream_requirements.collector._pypi import (
@@ -168,7 +168,7 @@ _DEFAULT_SCHEDULE: Final = UpstreamRequirementsScheduleConfig()
 
 
 def _resolve_pypi_identity(
-    spec: SpecFact,
+    spec: SourceIdentity,
     track: VersionTrack | None,
 ) -> tuple[str, str] | None:
     release, conflict = resolve_source_release(spec, None)
@@ -192,25 +192,10 @@ def _resolve_upgrade_target(
     if track is None or raw is None:
         return None
     fact = decode_upstream_version_fact(raw, expected_name=row["name"])
-    if (
-        fact.fact_state != "outdated"
-        or not fact.matches_comparison(policy, track)
-        or fact.spec_commit != row["spec_commit"]
-        or fact.packaged_version != row["packaged_version"]
-        or track_registry_identity(track.source, track.options) != ("PyPI", project)
-    ):
-        return None
-    return fact.latest_version
-
-
-def _current_spec(row: sqlite3.Row) -> SpecFact | None:
-    raw = row["spec_json"]
-    if raw is None:
-        return None
-    spec = decode_spec_fact(raw)
-    if spec.spec_commit != row["spec_commit"] or spec.version != row["packaged_version"]:
-        return None
-    return spec
+    candidate = fact.release_candidate(
+        policy, track, spec_commit=row["spec_commit"], packaged_version=row["packaged_version"]
+    )
+    return candidate[1] if candidate and candidate[0] == f"PyPI:{project}" else None
 
 
 def _build_stream_plans(
@@ -224,7 +209,12 @@ def _build_stream_plans(
     plans: list[_PkgPlan] = []
     for row in rows:
         name = str(row["name"])
-        spec = _current_spec(row)
+        spec = current_source_identity(
+            row["spec_json"],
+            name=name,
+            spec_commit=row["spec_commit"],
+            packaged_version=row["packaged_version"],
+        )
         stream_packages[name] = spec.version if spec else None
         if spec and spec.version and row["s_stale"] is not None:
             spec_deadlines[name] = row["s_stale"]

@@ -19,7 +19,7 @@ from lookout.config import (
     VersionTrack,
     canonical_digest,
 )
-from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SpecFact, decode_spec_fact
+from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SourceIdentity, current_source_identity
 from lookout.domains.upstream_version.collector._nvchecker import (
     NvcheckerRunner,
     TrackProbeOutcome,
@@ -104,6 +104,7 @@ class _Plan:
     stream_id: str
     name: str
     spec_commit: str | None
+    packaged_version: str | None
     spec_fp: str | None
     spec_at: int | None
     spec_expires: int | None
@@ -170,7 +171,7 @@ def _plans(conn: sqlite3.Connection, catalog: ResolvedCatalog, sid: str, ts: int
         return []
     rows = conn.execute(
         """
-        SELECT p.pkg_id, p.name, p.spec_commit,
+        SELECT p.pkg_id, p.name, p.spec_commit, p.packaged_version,
                v.check_state, v.input_fingerprint, v.attempt_fingerprint,
                v.next_due_at, v.stale_at AS expires, v.last_error,
                s.input_fingerprint AS spec_fp, s.observed_at, s.stale_at
@@ -193,6 +194,7 @@ def _plans(conn: sqlite3.Connection, catalog: ResolvedCatalog, sid: str, ts: int
                 stream_id=sid,
                 name=row["name"],
                 spec_commit=row["spec_commit"],
+                packaged_version=row["packaged_version"],
                 spec_fp=row["spec_fp"],
                 spec_at=row["observed_at"],
                 spec_expires=row["stale_at"],
@@ -332,10 +334,14 @@ def _probe_due(
     return writes
 
 
-def _spec_facts(conn: sqlite3.Connection, pkg_ids: Sequence[int]) -> dict[int, SpecFact]:
-    loaded: dict[int, SpecFact] = {}
+def _source_identities(
+    conn: sqlite3.Connection, plans: Mapping[int, _Plan]
+) -> dict[int, SourceIdentity]:
+    loaded: dict[int, SourceIdentity] = {}
+    if not plans:
+        return loaded
     with read_tx(conn):
-        for chunk in batched(pkg_ids, SQL_CHUNK_SIZE, strict=False):
+        for chunk in batched(plans, SQL_CHUNK_SIZE, strict=False):
             rows = conn.execute(
                 f"""
                 SELECT pkg_id, fact_json FROM observation_facts
@@ -343,8 +349,16 @@ def _spec_facts(conn: sqlite3.Connection, pkg_ids: Sequence[int]) -> dict[int, S
                 """,
                 (SPEC_DOMAIN_ID, *chunk),
             )
-            for row in rows:
-                loaded[row["pkg_id"]] = decode_spec_fact(row["fact_json"])
+            for pid, raw in rows:
+                plan = plans[pid]
+                source = current_source_identity(
+                    raw,
+                    name=plan.name,
+                    spec_commit=plan.spec_commit,
+                    packaged_version=plan.packaged_version,
+                )
+                if source is not None:
+                    loaded[pid] = source
     return loaded
 
 
@@ -369,7 +383,12 @@ def _fingerprint(
     # evidence, but cannot renew it. Watch clocks are part of the stored dossier.
     return canonical_digest(
         {
-            "spec": (plan.spec_commit, plan.spec_fp, plan.spec_at) if plan.spec_fp else None,
+            # An inventory update can precede the matching SPEC fact at the same HEAD.
+            "spec": (
+                (plan.spec_commit, plan.packaged_version, plan.spec_fp, plan.spec_at)
+                if plan.spec_fp
+                else None
+            ),
             "compare": plan.policy.comparison_track,
             "label": plan.policy.track_label,
             "primary": primary.identity() if primary else None,
@@ -437,7 +456,7 @@ def _failed(item: _Evaluation, schedule: VersionScheduleConfig) -> ObservationWr
     )
 
 
-def _fresh(item: _Evaluation, spec: SpecFact | None, ts: int) -> ObservationWrite:
+def _fresh(item: _Evaluation, spec: SourceIdentity | None, ts: int) -> ObservationWrite:
     plan = item.plan
     # A missing comparison must not erase an independently observed watch.
     primary = item.primary
@@ -539,8 +558,8 @@ def _evaluate_stream(
         item = _inputs(plan, slots, ts, schedule)
         _schedule_write(item, bool(attempted), counts, needed, writes, schedule, ts)
 
-    facts = _spec_facts(conn, [i.plan.pkg_id for i in needed if i.plan.spec_fp])
-    writes.extend(_fresh(i, facts.get(i.plan.pkg_id), ts) for i in needed)
+    sources = _source_identities(conn, {i.plan.pkg_id: i.plan for i in needed if i.plan.spec_fp})
+    writes.extend(_fresh(i, sources.get(i.plan.pkg_id), ts) for i in needed)
     return VersionCollectionSummary(
         stream_id=sid,
         total_packages=len(plans),

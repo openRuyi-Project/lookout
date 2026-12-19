@@ -8,7 +8,7 @@
 
 import json
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -166,7 +166,7 @@ def test_collect_once_isolates_git_outage_and_drains_dirty_capabilities(
         collect_once,
         streams=["creek", "creek"],
         sandbox_factory=_fixture_sandbox,
-        obs_client_factory=lambda _url: obs,
+        obs_client_factory=lambda _url: nullcontext(obs),
         version_runner_factory=lambda: ver_runner,
     )
     manager = CatalogManager(fixture_catalog_dir, overlay)
@@ -273,7 +273,9 @@ def test_obs_tick_uses_published_inventory_and_skips_a_busy_writer(
     overlay = tmp_path / "cli.toml"
     _write_test_overlay(overlay, db_path=db, data_dir=tmp_path / "data", git_origin=origin)
     manager = CatalogManager(fixture_catalog_dir, overlay)
-    tick = partial(collect_once, obs_status_only=True, obs_client_factory=lambda _: obs)
+    tick = partial(
+        collect_once, obs_status_only=True, obs_client_factory=lambda _: nullcontext(obs)
+    )
     with pytest.raises(StorageError, match="full collection first"):
         tick(manager)
     assert not db.exists() and not list(tmp_path.glob("*.collect.lock"))
@@ -289,7 +291,7 @@ def test_obs_tick_uses_published_inventory_and_skips_a_busy_writer(
     first = collect_once(
         manager,
         sandbox_factory=_fixture_sandbox,
-        obs_client_factory=lambda _: obs,
+        obs_client_factory=lambda _: nullcontext(obs),
         version_runner_factory=_StubVersionRunner,
     )
     assert not first.has_stage_error and obs.on_get is None
@@ -333,7 +335,7 @@ def test_cli_distinguishes_build_failure_from_collection_failure(
         partial(
             collect_once,
             sandbox_factory=_fixture_sandbox,
-            obs_client_factory=lambda _url: obs,
+            obs_client_factory=lambda _url: nullcontext(obs),
             version_runner_factory=lambda: ver_runner,
         ),
     )
@@ -418,7 +420,7 @@ def test_same_repo_shares_objects_not_branch_heads(
         CatalogManager(fixture_catalog_dir, overlay),
         streams=["2027", "creek", "2027"],
         sandbox_factory=_fixture_sandbox,
-        obs_client_factory=lambda _: obs,
+        obs_client_factory=lambda _: nullcontext(obs),
         version_runner_factory=lambda: ver_runner,
     )
     assert not report.has_stage_error

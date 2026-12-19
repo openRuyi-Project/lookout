@@ -11,10 +11,11 @@ from collections.abc import Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Final, Literal, cast
+from typing import Final, Literal, TypedDict, cast
 from urllib.parse import quote
 
 from lookout.config.streams import BuildTarget
+from lookout.domains.contract import json_adapter
 from lookout.domains.rpm_spec.models import is_usable_rpm_version
 from lookout.kernel.db import parse_finite_json_float, reject_nonfinite_json
 
@@ -455,78 +456,33 @@ class ObsBuildFact:
         return ", ".join(dict.fromkeys(reasons))
 
 
-def _identity_to_dict(ident: ObsBuildIdentity) -> dict[str, object]:
-    return {"rev": ident.rev, "bcnt": ident.bcnt, "versrel": ident.versrel}
-
-
-def _provenance_to_dict(prov: ObsBinaryProvenance) -> dict[str, object]:
-    return {
-        "filename": prov.filename,
-        "release": prov.release,
-        "architecture": prov.architecture,
-        "repository": prov.repository,
-        "target_architecture": prov.target_architecture,
-        "srcmd5": prov.srcmd5,
-        "mtime": prov.mtime,
-    }
-
-
-def _last_success_to_dict(item: ObsLastSuccess) -> dict[str, object]:
-    return {
-        "completed_at": item.completed_at,
-        "version": item.version,
-        "srcmd5": item.srcmd5,
-        "version_basis": item.version_basis,
-        "build_identity": (
-            None if item.build_identity is None else _identity_to_dict(item.build_identity)
-        ),
-        "binary_provenance": (
-            None if item.binary_provenance is None else _provenance_to_dict(item.binary_provenance)
-        ),
-        "version_error": item.version_error,
-        "version_attempted_at": item.version_attempted_at,
-    }
-
-
-def _flavor_to_dict(item: ObsFlavorBuild) -> dict[str, object]:
-    return {
-        "package": item.package,
-        "raw_status": item.raw_status,
-        "details": item.details,
-        "srcmd5": item.srcmd5,
-        "last_success": (
-            None if item.last_success is None else _last_success_to_dict(item.last_success)
-        ),
-        "history_unresolved": item.history_unresolved,
-        "log_url": item.log_url,
-    }
-
-
-def _target_to_dict(item: ObsTargetBuild) -> dict[str, object]:
-    return {
-        "label": item.label,
-        "repository": item.repository,
-        "architecture": item.architecture,
-        "flavors": [_flavor_to_dict(flavor) for flavor in item.flavors],
-        "history_confirmed": item.history_confirmed,
-        "history_error": item.history_error,
-        "status_error": item.status_error,
-    }
+class _Envelope(TypedDict):
+    name: str
+    obs_api_url: str
+    obs_project: str
+    in_obs_inventory: bool
+    source_index_confirmed: bool
+    source_index_error: str | None
+    targets: dict[str, ObsTargetBuild]
 
 
 def encode_obs_build_fact(fact: ObsBuildFact) -> str:
     """Serialize ObsBuildFact to compact canonical JSON preserving target declaration order."""
     # The collector hashes the encoded bytes, including field and target order.
-    payload = {
+    payload: _Envelope = {
         "name": fact.name,
         "obs_api_url": fact.obs_api_url,
         "obs_project": fact.obs_project,
         "in_obs_inventory": fact.in_obs_inventory,
         "source_index_confirmed": fact.source_index_confirmed,
         "source_index_error": fact.source_index_error,
-        "targets": {tid: _target_to_dict(target) for tid, target in fact.targets.items()},
+        "targets": dict(fact.targets),
     }
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return (
+        json_adapter(_Envelope)
+        .dump_json(payload, exclude={"targets": {"__all__": {"target_id"}}}, warnings="error")
+        .decode()
+    )
 
 
 class _Record:

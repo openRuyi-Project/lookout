@@ -9,14 +9,13 @@
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import cache
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, get_args
 
 from lookout.config import BuildTarget, DependencyConfig
+from lookout.domains.contract import decode_record, json_adapter
 
 if TYPE_CHECKING:
     from packaging.version import Version
-    from pydantic import TypeAdapter
 
 UPSTREAM_REQUIREMENTS_DOMAIN_ID: Final[str] = "upstream_requirements"
 MAX_DECLARATION_LEN: Final[int] = 1024
@@ -587,23 +586,9 @@ def evaluate_upstream_requirements(
     )
 
 
-@cache
-def _release_codec() -> TypeAdapter[UpstreamReleaseRequirements]:
-    from pydantic import TypeAdapter
-
-    return TypeAdapter(UpstreamReleaseRequirements)
-
-
-@cache
-def _fact_codec() -> TypeAdapter[UpstreamRequirementsFact]:
-    from pydantic import TypeAdapter
-
-    return TypeAdapter(UpstreamRequirementsFact)
-
-
 def encode_release_requirements(release: UpstreamReleaseRequirements) -> str:
     """Serialize UpstreamReleaseRequirements for upstream_evidence."""
-    return _release_codec().dump_json(release).decode()
+    return json_adapter(UpstreamReleaseRequirements).dump_json(release).decode()
 
 
 def decode_release_requirements(
@@ -613,22 +598,17 @@ def decode_release_requirements(
     expected_version: str | None = None,
 ) -> UpstreamReleaseRequirements:
     """Validate and decode cached UpstreamReleaseRequirements JSON."""
-    try:
-        rel = _release_codec().validate_json(raw, strict=True, extra="forbid")
-    except ValueError:
-        pass
-    else:
-        if expected_name is not None and rel.name != expected_name:
-            raise ValueError("stored release metadata does not match requested package")
-        if expected_version is not None and rel.version != expected_version:
-            raise ValueError("stored release metadata does not match requested version")
-        return rel
-    raise ValueError("invalid UpstreamReleaseRequirements JSON")
+    rel = decode_record(UpstreamReleaseRequirements, raw)
+    if expected_name is not None and rel.name != expected_name:
+        raise ValueError("stored release metadata does not match requested package")
+    if expected_version is not None and rel.version != expected_version:
+        raise ValueError("stored release metadata does not match requested version")
+    return rel
 
 
 def encode_upstream_requirements_fact(fact: UpstreamRequirementsFact) -> str:
     """Serialize UpstreamRequirementsFact for observation_facts."""
-    return _fact_codec().dump_json(fact).decode()
+    return json_adapter(UpstreamRequirementsFact).dump_json(fact).decode()
 
 
 def decode_upstream_requirements_fact(
@@ -637,12 +617,7 @@ def decode_upstream_requirements_fact(
     expected_name: str | None = None,
 ) -> UpstreamRequirementsFact:
     """Validate and decode stored UpstreamRequirementsFact JSON."""
-    try:
-        fact = _fact_codec().validate_json(raw, strict=True, extra="forbid")
-    except ValueError:
-        pass
-    else:
-        if expected_name is not None and fact.name != expected_name:
-            raise ValueError("stored UpstreamRequirementsFact does not match requested package")
-        return fact
-    raise ValueError("invalid UpstreamRequirementsFact JSON")
+    fact = decode_record(UpstreamRequirementsFact, raw)
+    if expected_name is not None and fact.name != expected_name:
+        raise ValueError("stored UpstreamRequirementsFact does not match requested package")
+    return fact

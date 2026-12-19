@@ -235,6 +235,9 @@ def test_package_aggregation_isolates_same_arch_targets_and_codec_validates_iden
 
     encoded = encode_requires_fact(fact)
     assert decode_requires_fact(encoded, expected_name="demo") == fact
+    with pytest.raises(ValueError, match="^invalid RequiresFact JSON$") as error:
+        decode_requires_fact('{"unknown":"fixture-only",' + encoded[1:])
+    assert error.value.__context__ is None
     with pytest.raises(ValueError, match="does not match"):
         decode_requires_fact(encoded, expected_name="other")
     with pytest.raises(ValueError, match="mismatches"):

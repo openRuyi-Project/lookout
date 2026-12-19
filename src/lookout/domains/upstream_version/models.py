@@ -10,19 +10,17 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from functools import cache
-from typing import TYPE_CHECKING, Any, Final, Literal, get_args
+from typing import Any, Final, Literal, get_args
 from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 from lookout.config import PackagePolicy, VersionTrack
-from lookout.domains.rpm_spec.models import SpecFact, is_usable_rpm_version
-
-if TYPE_CHECKING:
-    from pydantic import TypeAdapter
+from lookout.domains.contract import decode_record, json_adapter
+from lookout.domains.rpm_spec.models import SourceIdentity, SpecFact, is_usable_rpm_version
 
 VERSION_DOMAIN_ID: Final[str] = "upstream_version"
 MAX_VERSION_LEN: Final[int] = 200
 
+type _SpecSource = SourceIdentity | SpecFact
 type VersionFactState = Literal[
     "current",
     "outdated",
@@ -193,6 +191,30 @@ class UpstreamVersionFact:
             self.comparison_track == policy.comparison_track
             and self.comparison_track_fingerprint == (track.fingerprint if track else None)
         )
+
+    def release_candidate(
+        self,
+        policy: PackagePolicy,
+        track: VersionTrack | None,
+        *,
+        spec_commit: str | None,
+        packaged_version: str | None,
+    ) -> tuple[str, str] | None:
+        """Bind a fresh comparison to its packaging input and project, not labels or watches."""
+        if (
+            track
+            and self.fact_state == "outdated"
+            and self.latest_version
+            and self.upstream_id
+            and spec_commit
+            and packaged_version
+            and self.spec_commit == spec_commit
+            and self.packaged_version == packaged_version
+            and self.matches_comparison(policy, track)
+            and self.upstream_id == track_upstream_id(track)
+        ):
+            return self.upstream_id, self.latest_version
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -484,7 +506,7 @@ def observed_track_commit(track: VersionTrack, evidence: TrackProbeEvidence) -> 
     return candidate if is_commit_hash(candidate) else None
 
 
-def extract_primary_source_url(spec: SpecFact) -> str | None:
+def extract_primary_source_url(spec: _SpecSource) -> str | None:
     """Return the unambiguous Source0 URL when SpecFact has a consensus packaged version."""
     if not is_usable_rpm_version(spec.version):
         return None
@@ -591,7 +613,7 @@ def _go_release_from_source(
 
 
 def resolve_source_release(
-    spec: SpecFact,
+    spec: _SpecSource,
     expected_identity: tuple[str, str] | None,
 ) -> tuple[SourceReleaseEvidence | None, str | None]:
     """Distinguish absent registry evidence from a contradictory Source0."""
@@ -611,7 +633,7 @@ def resolve_source_release(
 
 
 def extract_source_release(
-    spec: SpecFact,
+    spec: _SpecSource,
     expected_identity: tuple[str, str] | None,
 ) -> SourceReleaseEvidence | None:
     """Return only corroborated registry provenance."""
@@ -684,7 +706,7 @@ def _same_track_repository(track: VersionTrack, repository: str) -> bool:
     return configured == repository
 
 
-def source_snapshot(spec: SpecFact) -> tuple[str, str, str | None, str] | None:
+def source_snapshot(spec: _SpecSource) -> tuple[str, str, str | None, str] | None:
     """A packaged snapshot exists independently of any branch we choose to watch."""
     raw_url = extract_primary_source_url(spec)
     if raw_url is None or spec.version is None:
@@ -718,7 +740,7 @@ _GITLAB_TAG_PATH = re.compile(
 )
 
 
-def source_tag(spec: SpecFact) -> tuple[str, str] | None:
+def source_tag(spec: _SpecSource) -> tuple[str, str] | None:
     """Preserve the actual upstream tag; the RPM version only corroborates it."""
     url = extract_primary_source_url(spec)
     parsed = _split_https_url(url, allow_fragment=True) if url else None
@@ -742,7 +764,7 @@ def source_tag(spec: SpecFact) -> tuple[str, str] | None:
 
 
 def extract_pinned_commit(
-    spec: SpecFact,
+    spec: _SpecSource,
     track: VersionTrack,
 ) -> tuple[str, str, str, str | None, str] | None:
     """Comparisons additionally require the configured repository and branch to agree."""
@@ -805,7 +827,7 @@ class _Comparison:
 
 
 def _compare_commit(
-    spec: SpecFact, track: VersionTrack, evidence: TrackProbeEvidence
+    spec: _SpecSource, track: VersionTrack, evidence: TrackProbeEvidence
 ) -> _Comparison:
     pinned = extract_pinned_commit(spec, track)
     target = observed_track_commit(track, evidence)
@@ -826,7 +848,7 @@ def _compare_commit(
 
 
 def _compare(
-    spec: SpecFact | None,
+    spec: _SpecSource | None,
     track: VersionTrack,
     evidence: TrackProbeEvidence | None,
     *,
@@ -853,7 +875,7 @@ def evaluate_package_version(
     pkg_name: str,
     policy: PackagePolicy,
     track: VersionTrack | None,
-    spec: SpecFact | None,
+    spec: _SpecSource | None,
     track_evidence: TrackProbeEvidence | None,
     *,
     spec_usable: bool,
@@ -893,25 +915,8 @@ def evaluate_package_version(
     )
 
 
-@cache
-def _codec[T](model: type[T]) -> TypeAdapter[T]:
-    # The nvchecker plugins import this module without loading the application stack.
-    from pydantic import TypeAdapter
-
-    return TypeAdapter(model)
-
-
-def _decode[T](model: type[T], raw: str) -> T:
-    try:
-        return _codec(model).validate_json(raw, strict=True, extra="forbid")
-    except ValueError:
-        pass
-    # ValidationError may contain the original payload.
-    raise ValueError(f"invalid {model.__name__} JSON")
-
-
 def encode_track_probe_evidence(evidence: TrackProbeEvidence) -> str:
-    return _codec(TrackProbeEvidence).dump_json(evidence).decode()
+    return json_adapter(TrackProbeEvidence).dump_json(evidence).decode()
 
 
 def decode_track_probe_evidence(
@@ -919,14 +924,14 @@ def decode_track_probe_evidence(
     *,
     expected_track_id: str | None = None,
 ) -> TrackProbeEvidence:
-    evidence = _decode(TrackProbeEvidence, raw)
+    evidence = decode_record(TrackProbeEvidence, raw)
     if expected_track_id is not None and evidence.track_id != expected_track_id:
         raise ValueError("stored evidence does not match the requested track")
     return evidence
 
 
 def encode_upstream_version_fact(fact: UpstreamVersionFact) -> str:
-    return _codec(UpstreamVersionFact).dump_json(fact).decode()
+    return json_adapter(UpstreamVersionFact).dump_json(fact).decode()
 
 
 def decode_upstream_version_fact(
@@ -934,7 +939,7 @@ def decode_upstream_version_fact(
     *,
     expected_name: str | None = None,
 ) -> UpstreamVersionFact:
-    fact = _decode(UpstreamVersionFact, raw)
+    fact = decode_record(UpstreamVersionFact, raw)
     if expected_name is not None and fact.name != expected_name:
         raise ValueError("stored fact does not match the requested package")
     return fact

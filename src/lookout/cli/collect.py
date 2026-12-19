@@ -21,11 +21,11 @@ from pathlib import Path
 from lookout.cli._common import add_catalog_arguments
 from lookout.config import CatalogManager, ConfigError, ResolvedCatalog, SecretToken, StreamConfig
 from lookout.domains.obs_build.collector import (
+    ObsClient,
     ObsCollectError,
     ObsCollectionSummary,
     ObsTransport,
     ObsTransportError,
-    UrllibObsClient,
     collect_stream_obs,
 )
 from lookout.domains.requires.collector import (
@@ -179,7 +179,7 @@ def _collect_obs(
     writer: sqlite3.Connection,
     catalog: ResolvedCatalog,
     report: StreamCollectReport,
-    obs_client_factory: Callable[[str], ObsTransport],
+    obs_client_factory: Callable[[str], AbstractContextManager[ObsTransport]],
     *,
     status_only: bool,
 ) -> StreamCollectReport:
@@ -189,8 +189,8 @@ def _collect_obs(
     obs = None
     obs_error = None
     try:
-        client = obs_client_factory(catalog.streams[sid].obs_api_url)
-        obs = collect_stream_obs(writer, catalog, sid, client, status_only=status_only)
+        with obs_client_factory(catalog.streams[sid].obs_api_url) as client:
+            obs = collect_stream_obs(writer, catalog, sid, client, status_only=status_only)
         if obs.awaiting_metadata:
             obs_error = "no usable OBS metadata; run a full collection first"
         elif (
@@ -333,7 +333,7 @@ def collect_once(
     streams: Sequence[str] | None = None,
     obs_status_only: bool = False,
     sandbox_factory: Callable[[], AbstractContextManager[SandboxPool]] = SandboxPool,
-    obs_client_factory: Callable[[str], ObsTransport] = UrllibObsClient,
+    obs_client_factory: Callable[[str], AbstractContextManager[ObsTransport]] = ObsClient.open,
     version_runner_factory: Callable[[], TrackRunner] = NvcheckerRunner,
 ) -> CollectRunReport:
     """Run the complete pipeline or poll only OBS statuses."""

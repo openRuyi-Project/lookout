@@ -10,6 +10,7 @@ import pytest
 
 from lookout.config import BuildTarget, DependencyConfig
 from lookout.domains.upstream_requirements.models import (
+    UpstreamReleaseRequirements,
     build_target_pep508_env,
     decode_release_requirements,
     decode_upstream_requirements_fact,
@@ -81,9 +82,12 @@ def test_parse_pypi_release_metadata_handles_empty_direct_url_and_duplicates() -
     assert len(merged.clauses) == 3
     by_dep = {c.dependency: c for c in merged.clauses}
     assert by_dep["pypi.torch"].specifier == "<3.0,>=2.0"
-    assert decode_release_requirements(
-        encode_release_requirements(merged), expected_name="demo", expected_version="2.0"
-    ) == merged
+    assert (
+        decode_release_requirements(
+            encode_release_requirements(merged), expected_name="demo", expected_version="2.0"
+        )
+        == merged
+    )
 
 
 @pytest.mark.parametrize(
@@ -93,28 +97,31 @@ def test_parse_pypi_release_metadata_handles_empty_direct_url_and_duplicates() -
         (">=2.0", ">=3.0", "blocked"),
         (">=3.0", ">=3.0", "existing_gap"),
         (">=3.0", ">=2.0", "clears_gap"),
+        # Missing declarations cannot prove that a gap is new or that it disappeared.
+        (None, ">=3.0", "unknown"),
+        (">=3.0", None, "unknown"),
+        (">=2.0", None, "unknown"),
+        (None, None, "unknown"),
     ],
 )
 def test_upgrade_impact_state_matrix_and_target_scoped_markers(
-    cur_req: str,
-    tgt_req: str,
+    cur_req: str | None,
+    tgt_req: str | None,
     expected_state: str,
 ) -> None:
     deps = DependencyConfig(
         packages={"python": "python", "pypi.torch": "python-torch"},
         pep508_environment=_BASE_ENV,
     )
-    cur_rel = parse_pypi_release_metadata("demo", "1.0", {"requires_dist": [f"torch{cur_req}"]})
-    tgt_rel = parse_pypi_release_metadata(
-        "demo",
-        "2.0",
-        {
-            "requires_dist": [
-                f"torch{tgt_req}",
-                'x86dep>=9.0; platform_machine == "x86_64"',
-            ]
-        },
-    )
+
+    def release(version: str, spec: str | None) -> UpstreamReleaseRequirements | None:
+        if spec is None:
+            return None
+        requires = [f"torch{spec}"]
+        if version == "2.0":
+            requires.append('x86dep>=9.0; platform_machine == "x86_64"')
+        return parse_pypi_release_metadata("demo", version, {"requires_dist": requires})
+
     fact = evaluate_upstream_requirements(
         "python-demo",
         "c1",
@@ -122,14 +129,19 @@ def test_upgrade_impact_state_matrix_and_target_scoped_markers(
         upstream_name="demo",
         current_version="1.0",
         target_version="2.0",
-        current_release=cur_rel,
-        target_release=tgt_rel,
+        current_release=release("1.0", cur_req),
+        target_release=release("2.0", tgt_req),
         stream_targets=_TARGETS,
         dependencies=deps,
         stream_packages={"python": "3.12.7", "python-torch": "2.4.0", "python-x86dep": "9.1.0"},
         pypi_owners={"x86dep": ("python-x86dep",)},
     )
     assert fact.fact_state == expected_state
+    assert fact.current.status == ("ok" if cur_req else "error")
+    assert fact.upgrade.status == ("ok" if tgt_req else "error")
+    if tgt_req:
+        x86_targets = {tid for dep, tid in fact.upgrade.pairs("satisfied") if dep == "pypi.x86dep"}
+        assert x86_targets == {"x86_64"}
     encoded = encode_upstream_requirements_fact(fact)
     assert decode_upstream_requirements_fact(encoded, expected_name="python-demo") == fact
     assert describe_upstream_requirements_state(expected_state).text

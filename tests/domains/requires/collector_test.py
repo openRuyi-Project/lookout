@@ -82,13 +82,14 @@ def _spec_fact(
     name: str,
     commit: str,
     statuses: Mapping[str, tuple[str, str | None]],
+    version: str = "1.0",
 ) -> SpecFact:
     targets = {
         tid: TargetSpecSummary(
             target_id=tid,
             architecture="x86_64" if tid == "x86_64" else "riscv64",
             status=st,  # type: ignore[arg-type]
-            version="1.0" if st == "ok" else None,
+            version=version if st == "ok" else None,
             release="1" if st == "ok" else None,
             error=err,
         )
@@ -99,7 +100,7 @@ def _spec_fact(
         spec_sha256="a" * 64,
         spec_commit=commit,
         name=name,
-        version="1.0",
+        version=version,
         release="1",
         summary=name,
         license="MIT",
@@ -121,162 +122,88 @@ def _spec_fact(
 def test_provider_downgrade_and_recovery_update_target_isolated_projections(tmp_path: Path) -> None:
     db_path = tmp_path / "requires.sqlite3"
     catalog = _make_catalog()
-    ok_all = {"rva23": ("ok", None), "rva20": ("ok", None), "x86_64": ("not_applicable", None)}
 
-    with closing(open_writer(db_path, now=100)) as writer:
-        sync_catalog_streams(writer, catalog, now=100)
-        commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    "creek",
-                    "liba",
-                    spec_commit="c1",
-                    packaged_version="2.0",
-                    capabilities=(
-                        CapabilitySpec("cap", "provides", "rva23", "= 2"),
-                        CapabilitySpec("cap", "provides", "rva20", "= 2"),
-                    ),
-                ),
-                PackageSourceWrite(
-                    "creek",
-                    "app",
-                    spec_commit="a1",
-                    packaged_version="1.0",
-                    capabilities=(
-                        CapabilitySpec("cap", "requires_run", "rva23", ">= 2"),
-                        CapabilitySpec("cap", "requires_run", "rva20", ">= 2"),
-                    ),
-                ),
+    def provider(commit: str, rva20: int) -> PackageSourceWrite:
+        # The two targets share a CPU, not a capability set.
+        return PackageSourceWrite(
+            "creek",
+            "liba",
+            spec_commit=commit,
+            packaged_version=f"{rva20}.0",
+            capabilities=(
+                CapabilitySpec("cap", "provides", "rva23", "= 2"),
+                CapabilitySpec("cap", "provides", "rva20", f"= {rva20}"),
             ),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="liba",
-                    domain=SPEC_DOMAIN_ID,
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(_spec_fact("liba", "c1", ok_all)),
-                    input_fingerprint="spec-liba-1",
-                    stale_after_sec=3600,
-                    next_due_at=900,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="app",
-                    domain=SPEC_DOMAIN_ID,
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(_spec_fact("app", "a1", ok_all)),
-                    input_fingerprint="spec-app-1",
-                    stale_after_sec=3600,
-                    next_due_at=900,
-                ),
-            ),
-            now=100,
         )
 
-        first = collect_stream_requires(writer, catalog, "creek", now=110)
-        assert first.satisfied_packages == 1
-        assert first.inactive_packages == 1
-        assert first.updated_packages == 2
+    def evidence(source: PackageSourceWrite) -> ObservationWrite:
+        assert source.spec_commit and source.packaged_version
+        targets = {"rva23": ("ok", None), "rva20": ("ok", None), "x86_64": ("not_applicable", None)}
+        fact = _spec_fact(source.name, source.spec_commit, targets, source.packaged_version)
+        return ObservationWrite.fresh(
+            stream_id="creek",
+            name=source.name,
+            domain=SPEC_DOMAIN_ID,
+            fact_state="ok",
+            fact_json=encode_spec_fact(fact),
+            input_fingerprint=f"spec-{source.name}-{source.spec_commit}",
+            stale_after_sec=3600,
+            next_due_at=900,
+        )
 
+    app = PackageSourceWrite(
+        "creek",
+        "app",
+        spec_commit="a1",
+        packaged_version="1.0",
+        capabilities=tuple(
+            CapabilitySpec("cap", "requires_run", t, ">= 2") for t in ("rva23", "rva20")
+        ),
+    )
+    with closing(open_writer(db_path, now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        initial = (provider("c1", 2), app)
+        commit_package_batch(
+            writer, sources=initial, observations=tuple(map(evidence, initial)), now=100
+        )
+        first = collect_stream_requires(writer, catalog, "creek", now=110)
+        assert first.satisfied_packages == first.inactive_packages == 1
+        assert first.updated_packages == 2
         steady = collect_stream_requires(writer, catalog, "creek", now=115)
         assert steady.skipped_fresh_packages == 2
         assert steady.commit_result is None
 
-        # Downgrade liba ONLY on rva20 (both rva23 and rva20 are riscv64).
-        downgrade = commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    "creek",
-                    "liba",
-                    spec_commit="c2",
-                    packaged_version="1.0",
-                    capabilities=(
-                        CapabilitySpec("cap", "provides", "rva23", "= 2"),
-                        CapabilitySpec("cap", "provides", "rva20", "= 1"),
-                    ),
-                ),
-            ),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="liba",
-                    domain=SPEC_DOMAIN_ID,
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(_spec_fact("liba", "c2", ok_all)),
-                    input_fingerprint="spec-liba-2",
-                    stale_after_sec=3600,
-                    next_due_at=900,
-                ),
-            ),
-            now=200,
-        )
-        assert downgrade.invalidated_downstream_count == 1
-
-        second = collect_stream_requires(writer, catalog, "creek", now=205)
-        assert second.unmet_packages == 1
-        assert second.satisfied_packages == 0
-
-        conflict_page = query_packages(
-            writer,
-            stream_id="creek",
-            filters=FilterQuery.from_select_params(("requires=conflict",)),
-            now=205,
-        )
-        assert [row.name for row in conflict_page.items] == ["app"]
-        raw_fact = writer.execute(
-            "SELECT f.fact_json FROM observation_facts AS f "
-            "JOIN packages AS p ON p.pkg_id = f.pkg_id "
-            "WHERE p.stream_id = 'creek' AND p.name = 'app' AND f.domain = ?",
-            (REQUIRES_DOMAIN_ID,),
-        ).fetchone()[0]
-        decoded = decode_requires_fact(raw_fact, expected_name="app")
-        assert decoded.fact_state == "conflict"
-        assert decoded.targets["rva23"].status == "satisfied"
-        assert decoded.targets["rva20"].status == "conflict"
-        assert decoded.targets["rva20"].unmet[0].candidate_providers == ("liba (= 1)",)
-
-    # Restore liba on rva20 -> app recovers automatically to satisfied.
-    with closing(open_writer(db_path, now=300)) as writer:
-        commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    "creek",
-                    "liba",
-                    spec_commit="c3",
-                    packaged_version="2.0",
-                    capabilities=(
-                        CapabilitySpec("cap", "provides", "rva23", "= 2"),
-                        CapabilitySpec("cap", "provides", "rva20", "= 2"),
-                    ),
-                ),
-            ),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="liba",
-                    domain=SPEC_DOMAIN_ID,
-                    fact_state="ok",
-                    fact_json=encode_spec_fact(_spec_fact("liba", "c3", ok_all)),
-                    input_fingerprint="spec-liba-3",
-                    stale_after_sec=3600,
-                    next_due_at=900,
-                ),
-            ),
-            now=300,
-        )
-        recovered = collect_stream_requires(writer, catalog, "creek", now=305)
-        assert recovered.satisfied_packages == 1
-        assert recovered.unmet_packages == 0
-        sat_page = query_packages(
-            writer,
-            stream_id="creek",
-            filters=FilterQuery.from_select_params(("requires=satisfied",)),
-            now=305,
-        )
-        assert [row.name for row in sat_page.items] == ["app"]
+    for ts, change, expected in (
+        (200, provider("c2", 1), "conflict"),
+        (300, provider("c3", 2), "satisfied"),
+    ):
+        with closing(open_writer(db_path, now=ts)) as writer:
+            result = commit_package_batch(
+                writer, sources=(change,), observations=(evidence(change),), now=ts
+            )
+            assert result.invalidated_downstream_count == 1
+            report = collect_stream_requires(writer, catalog, "creek", now=ts + 5)
+            assert report.unmet_packages == int(expected == "conflict")
+            assert report.satisfied_packages == int(expected == "satisfied")
+            page = query_packages(
+                writer,
+                stream_id="creek",
+                filters=FilterQuery.from_select_params((f"requires={expected}",)),
+                now=ts + 5,
+            )
+            assert [row.name for row in page.items] == ["app"]
+            raw = writer.execute(
+                "SELECT f.fact_json FROM observation_facts AS f JOIN packages AS p USING(pkg_id)"
+                " WHERE p.stream_id='creek' AND p.name='app' AND f.domain=?",
+                (REQUIRES_DOMAIN_ID,),
+            ).fetchone()[0]
+            fact = decode_requires_fact(raw, expected_name="app")
+            assert fact.fact_state == fact.targets["rva20"].status == expected
+            assert fact.targets["rva23"].status == "satisfied"
+            if expected == "conflict":
+                assert fact.targets["rva20"].unmet[0].candidate_providers == ("liba (= 1)",)
+            else:
+                assert not fact.targets["rva20"].unmet
 
 
 def test_policy_toggle_zero_edge_reactivation_and_failed_spec_boundaries(tmp_path: Path) -> None:
@@ -396,98 +323,60 @@ def test_policy_toggle_zero_edge_reactivation_and_failed_spec_boundaries(tmp_pat
 
 
 def test_queued_fanout_micro_batches_reevaluate_and_recover_consumers(tmp_path: Path) -> None:
-    db_path = tmp_path / "fanout.sqlite3"
     catalog = _make_catalog()
     consumer_count = 150
     schedule = RequiresScheduleConfig(batch_size=40)
 
-    with closing(open_writer(db_path, now=100)) as writer:
-        sync_catalog_streams(writer, catalog, now=100)
-        commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    "creek",
-                    "liba",
-                    spec_commit="v2",
-                    packaged_version="2.0",
-                    capabilities=(CapabilitySpec("cap", "provides", "rva23", "= 2"),),
-                ),
-                *(
-                    PackageSourceWrite(
-                        "creek",
-                        f"app-{idx:03d}",
-                        spec_commit="a1",
-                        packaged_version="1.0",
-                        capabilities=(
-                            (
-                                CapabilitySpec("cap", "requires_run", "rva23", ">= 2"),
-                                CapabilitySpec("cap", "requires_run", "rva23", "< 3"),
-                            )
-                            if idx % 5 == 0
-                            else (CapabilitySpec("cap", "requires_run", "rva23", ">= 2"),)
-                        ),
-                    )
-                    for idx in range(consumer_count)
-                ),
-            ),
-            now=100,
+    def provider(commit: str, version: int) -> PackageSourceWrite:
+        return PackageSourceWrite(
+            "creek",
+            "liba",
+            spec_commit=commit,
+            packaged_version=f"{version}.0",
+            capabilities=(CapabilitySpec("cap", "provides", "rva23", f"= {version}"),),
         )
 
+    def app(index: int) -> PackageSourceWrite:
+        # Two constraints on one capability still represent one downstream package.
+        constraints = (">= 2", "< 3") if index % 5 == 0 else (">= 2",)
+        return PackageSourceWrite(
+            "creek",
+            f"app-{index:03d}",
+            spec_commit="a1",
+            packaged_version="1.0",
+            capabilities=tuple(
+                CapabilitySpec("cap", "requires_run", "rva23", c) for c in constraints
+            ),
+        )
+
+    with closing(open_writer(tmp_path / "fanout.sqlite3", now=100)) as writer:
+        sync_catalog_streams(writer, catalog, now=100)
+        commit_package_batch(
+            writer, sources=(provider("v2", 2), *map(app, range(consumer_count))), now=100
+        )
         initial = collect_stream_requires(writer, catalog, "creek", schedule=schedule, now=110)
         assert initial.total_packages == consumer_count + 1
         assert initial.satisfied_packages == consumer_count
         assert initial.inactive_packages == 1
         assert initial.unmet_packages == 0
 
-        # Provider downgrades to cap = 1 (> FANOUT_INLINE_LIMIT -> queued in dirty_capabilities).
-        downgrade = commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    "creek",
-                    "liba",
-                    spec_commit="v1",
-                    packaged_version="1.0",
-                    capabilities=(CapabilitySpec("cap", "provides", "rva23", "= 1"),),
-                ),
-            ),
-            now=200,
-        )
-        assert downgrade.queued_dirty_count == 1
-        assert read_meta_state(writer).dirty_count == 1
-
-        after_break = collect_stream_requires(writer, catalog, "creek", schedule=schedule, now=205)
-        assert read_meta_state(writer).dirty_count == 0
-        assert after_break.unmet_packages == consumer_count
-        assert after_break.satisfied_packages == 0
-        facets_broken = query_packages(
-            writer, stream_id="creek", filters=EMPTY_FILTERS, per_page=1, now=205
-        ).facet_counts["requires"]
-        assert dict(facets_broken) == {"not_applicable": 1, "conflict": consumer_count}
-
-        # Provider restores cap = 2 -> all consumers recover to satisfied.
-        commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    "creek",
-                    "liba",
-                    spec_commit="v2-fixed",
-                    packaged_version="2.0",
-                    capabilities=(CapabilitySpec("cap", "provides", "rva23", "= 2"),),
-                ),
-            ),
-            now=300,
-        )
-        after_fix = collect_stream_requires(writer, catalog, "creek", schedule=schedule, now=305)
-        assert read_meta_state(writer).dirty_count == 0
-        assert after_fix.satisfied_packages == consumer_count
-        assert after_fix.unmet_packages == 0
-        facets_fixed = query_packages(
-            writer, stream_id="creek", filters=EMPTY_FILTERS, per_page=1, now=305
-        ).facet_counts["requires"]
-        assert dict(facets_fixed) == {"not_applicable": 1, "satisfied": consumer_count}
+        for ts, change, expected in (
+            (200, provider("v1", 1), "conflict"),
+            (300, provider("v2-fixed", 2), "satisfied"),
+        ):
+            result = commit_package_batch(writer, sources=(change,), now=ts)
+            assert result.queued_dirty_count == read_meta_state(writer).dirty_count == 1
+            report = collect_stream_requires(
+                writer, catalog, "creek", schedule=schedule, now=ts + 5
+            )
+            assert read_meta_state(writer).dirty_count == 0
+            count = consumer_count if expected == "satisfied" else 0
+            assert report.satisfied_packages == count
+            assert report.unmet_packages == consumer_count - count
+            page = query_packages(
+                writer, stream_id="creek", filters=EMPTY_FILTERS, per_page=1, now=ts + 5
+            )
+            assert page.facet_counts["requires"] == {"not_applicable": 1, expected: consumer_count}
 
 
 def test_retained_edges_are_not_current_target_evidence(tmp_path: Path) -> None:

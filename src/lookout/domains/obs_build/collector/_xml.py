@@ -13,7 +13,6 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import unquote, urlsplit
-from xml.parsers import expat
 
 from lookout.config.streams import BuildTarget
 from lookout.domains.obs_build._evidence import (
@@ -81,6 +80,26 @@ def _is_valid_status_code(value: str | None) -> bool:
     return not any(ch.isspace() for ch in value)
 
 
+class _ObsTreeBuilder(ET.TreeBuilder):
+    _depth = 0
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ObsParseError("OBS XML DTD and entity declarations are forbidden")
+
+    def start(self, tag: str, attrs: dict[str, str], /) -> ET.Element:
+        self._depth += 1
+        if self._depth > MAX_OBS_XML_DEPTH:
+            raise ObsParseError("OBS XML nesting depth limit exceeded")
+        # Plain OBS selectors would silently drop a namespaced inventory or status block.
+        if tag.startswith("{"):
+            raise ObsParseError("namespaced OBS XML elements are not supported")
+        return super().start(tag, attrs)
+
+    def end(self, tag: str, /) -> ET.Element:
+        self._depth -= 1
+        return super().end(tag)
+
+
 def parse_obs_xml(
     data: bytes,
     expected_root: str,
@@ -93,44 +112,11 @@ def parse_obs_xml(
     if not data:
         raise ObsParseError("OBS XML response is empty")
 
-    builder = ET.TreeBuilder()
-    parser = expat.ParserCreate()
-    parser.buffer_text = True
-    depth = 0
-
-    def _forbid_declaration(*_args: object) -> None:
-        raise ObsParseError("OBS XML DTD and entity declarations are forbidden")
-
-    def _forbid_external_entity(*_args: object) -> int:
-        return 0
-
-    def _start_element(name: str, attrs: dict[str, str]) -> None:
-        nonlocal depth
-        depth += 1
-        if depth > MAX_OBS_XML_DEPTH:
-            raise ObsParseError("OBS XML nesting depth limit exceeded")
-        builder.start(name, attrs)
-
-    def _end_element(name: str) -> None:
-        nonlocal depth
-        builder.end(name)
-        depth -= 1
-
-    parser.StartDoctypeDeclHandler = _forbid_declaration
-    parser.EntityDeclHandler = _forbid_declaration
-    parser.UnparsedEntityDeclHandler = _forbid_declaration
-    parser.NotationDeclHandler = _forbid_declaration
-    parser.ExternalEntityRefHandler = _forbid_external_entity
-    parser.StartElementHandler = _start_element
-    parser.EndElementHandler = _end_element
-    parser.CharacterDataHandler = builder.data
-
     try:
-        parser.Parse(data, True)
-        root = builder.close()
+        root = ET.fromstring(data, parser=ET.XMLParser(target=_ObsTreeBuilder()))
     except ObsParseError:
         raise
-    except (expat.ExpatError, ET.ParseError, UnicodeError) as err:
+    except (ET.ParseError, LookupError, ValueError) as err:
         raise ObsParseError("malformed OBS XML payload") from err
 
     if root.tag != expected_root:

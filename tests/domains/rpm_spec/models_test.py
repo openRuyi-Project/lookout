@@ -17,6 +17,7 @@ from lookout.domains.rpm_spec.models import (
     SpecFact,
     SpecFileRef,
     TargetSpecSummary,
+    current_source_identity,
     decode_spec_fact,
     detect_bundling_signals,
     encode_spec_fact,
@@ -145,9 +146,11 @@ def test_spec_fact_json_roundtrip_and_derived_properties() -> None:
     assert "cve_ids" not in raw_dict
     assert "has_bundled_vendor" not in raw_dict
     assert "target_id" not in raw_dict["targets"]["rva23"]
+    assert "disabled_by" not in raw_dict["targets"]["rva23"]
 
     decoded = decode_spec_fact(encoded)
     assert decoded == fact
+    assert encode_spec_fact(decoded) == encoded
     assert decoded.cve_ids == ("CVE-2026-1111", "CVE-2026-2222")
     assert decoded.has_bundled_vendor is False
     assert list(decoded.targets.keys()) == ["rva23", "x86_64"]
@@ -169,6 +172,30 @@ def test_spec_fact_json_roundtrip_and_derived_properties() -> None:
     redecoded = decode_spec_fact(unavailable_json)
     assert redecoded.changelog is None
     assert redecoded.targets["x86_64"].status == "not_applicable"
+
+
+def test_source_projection_checks_refs_but_does_not_validate_unrelated_fields() -> None:
+    fact = _sample_spec_fact()
+    raw = json.loads(encode_spec_fact(fact))
+    raw["targets"]["rva23"]["status"] = "invalid"
+    payload = json.dumps(raw)
+    source = current_source_identity(
+        payload, name=fact.name, spec_commit=fact.spec_commit, packaged_version=fact.version
+    )
+    assert source and source.sources == fact.sources
+    with pytest.raises(ValueError, match="invalid target status"):
+        decode_spec_fact(payload)
+
+    for number, location in ((False, "file"), (-1, "file"), (0, "")):
+        raw["sources"] = [{"number": number, "location": location}]
+        with pytest.raises(StorageError, match="invalid SPEC source identity") as error:
+            current_source_identity(
+                json.dumps(raw),
+                name=fact.name,
+                spec_commit=fact.spec_commit,
+                packaged_version=fact.version,
+            )
+        assert error.value.__context__ is None
 
 
 def test_target_identity_mismatch_and_nonfinite_json_are_rejected() -> None:

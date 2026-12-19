@@ -36,6 +36,7 @@ from lookout.domains.rpm_spec.models import (
     encode_spec_fact,
 )
 from lookout.domains.upstream_requirements.collector import (
+    UpstreamRequirementsScheduleConfig,
     collect_upstream_requirements,
 )
 from lookout.domains.upstream_requirements.models import (
@@ -559,6 +560,22 @@ def test_dependency_expiry_limits_only_its_consumers(
         assert len(client.calls) == 2
 
 
+def test_mismatched_spec_name_never_authorizes_pypi_requests(tmp_path: Path) -> None:
+    cat = _catalog(dep_packages={"python": "python"})
+    with closing(open_writer(tmp_path / "mismatch.db")) as writer:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", demo_latest="2.0", head="h"
+        )
+        writer.execute(
+            "UPDATE observation_facts SET fact_json=json_set(fact_json, '$.name', 'other') "
+            "WHERE domain='rpm_spec' AND json_extract(fact_json, '$.name')='python-demo'"
+        )
+        client = _FakePyPiClient({})
+        report = collect_upstream_requirements(writer, cat, client, now=200)
+        assert not client.calls and report["creek"].tracked_packages == 0
+
+
 def test_same_track_id_cannot_authorize_a_different_project(tmp_path: Path) -> None:
     cat = _catalog(dep_packages={"python": "python"})
     with closing(open_writer(tmp_path / "track.db")) as writer:
@@ -573,6 +590,35 @@ def test_same_track_id_cannot_authorize_a_different_project(tmp_path: Path) -> N
         client = _FakePyPiClient({current: {"requires_python": ">=3.9"}})
         collect_upstream_requirements(writer, changed, client, now=200)
         assert client.calls == [current]
+
+
+def test_unchanged_release_can_replace_or_lose_its_validator(tmp_path: Path) -> None:
+    cat = _catalog(dep_packages={"python": "python"})
+    schedule = UpstreamRequirementsScheduleConfig(poll_interval_sec=1)
+    sent: list[str | None] = []
+    responses = iter([(200, '"A"'), (304, 'W/"A"'), (304, None), (200, None), (200, '"B"')])
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.headers.get("if-none-match"))
+        code, tag = next(responses)
+        body = b'{"info":{"name":"demo","version":"1.0"}}' if code == 200 else b""
+        headers = {"ETag": tag} if tag is not None else {}
+        return httpx2.Response(code, headers=headers, stream=httpx2.ByteStream(body))
+
+    with (
+        closing(open_writer(tmp_path / "etag.db")) as writer,
+        httpx2.Client(transport=httpx2.MockTransport(respond)) as client,
+    ):
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", demo_latest=None, head="h"
+        )
+        expected = ('"A"', 'W/"A"', 'W/"A"', None, '"B"')
+        for ts, tag in enumerate(expected, 200):
+            collect_upstream_requirements(writer, cat, client, now=ts, schedule=schedule)
+            row = writer.execute("SELECT observed_at, checked_at, etag FROM upstream_evidence")
+            assert tuple(row.fetchone()) == (200, ts, tag)
+        assert sent == [None, *expected[:-1]]
 
 
 def test_release_refresh_is_staggered_conditional_and_separate_from_retries(

@@ -62,7 +62,7 @@ def test_preflight_obs_requires_all_target_coordinates(
     def payload(_client: object, _path: str) -> bytes:
         return f'<project name="{stream.obs_project}">{"".join(targets)}</project>'.encode()
 
-    monkeypatch.setattr(pre.UrllibObsClient, "get_bytes", payload)
+    monkeypatch.setattr(pre.ObsClient, "get_bytes", payload)
     assert pre.probe_obs_api(stream).status == "ok"
     targets.pop()
     assert pre.probe_obs_api(stream).status == "fail"

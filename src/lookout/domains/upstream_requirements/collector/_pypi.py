@@ -7,7 +7,7 @@
 """Bounded HTTPS client for PyPI exact-release JSON metadata."""
 
 import json
-import re
+import time
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import quote
@@ -16,6 +16,12 @@ from lookout.domains.upstream_requirements.models import (
     UpstreamReleaseRequirements,
     parse_pypi_release_metadata,
     public_pypi_version,
+)
+from lookout.kernel.http import (
+    InvalidResponse,
+    open_client,
+    read_conditional,
+    request_headers,
 )
 
 if TYPE_CHECKING:
@@ -38,39 +44,17 @@ class ReleaseFetchOutcome:
 
 def open_pypi_client() -> httpx2.Client:
     """One sequential connection pool per nonempty batch."""
-    import httpx2
-
-    return httpx2.Client(
-        timeout=DEFAULT_TIMEOUT_SEC,
-        trust_env=False,
-        limits=httpx2.Limits(max_connections=1, max_keepalive_connections=1),
-        headers={"User-Agent": "openRuyi-Lookout/0.1 (+https://lookout.openruyi.cn)"},
-    )
-
-
-class _ResponseError(Exception):
-    """Safe to publish without request or response contents."""
+    return open_client(DEFAULT_TIMEOUT_SEC)
 
 
 def _download(client: httpx2.Client, url: str, etag: str | None) -> tuple[bytes | None, str | None]:
-    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
-    if etag:
-        headers["If-None-Match"] = etag
+    headers = request_headers("application/json", etag=etag)
+    deadline = time.monotonic() + DEFAULT_TIMEOUT_SEC
     with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
-        if response.status_code == 304 and etag:
-            return None, etag
-        if response.status_code != 200:
-            raise _ResponseError(f"PyPI HTTP {response.status_code}")
-        # Bound the actual bytes consumed, including responses without Content-Length.
-        if response.headers.get("content-encoding", "identity").lower() != "identity":
-            raise _ResponseError("Unexpected PyPI content encoding")
-        data = bytearray()
-        for chunk in response.iter_raw():
-            if len(data) + len(chunk) > MAX_PYPI_RESPONSE_BYTES:
-                raise _ResponseError("PyPI response exceeded maximum allowed size")
-            data.extend(chunk)
-        tag = response.headers.get("etag", "")
-        return bytes(data), tag if re.fullmatch(r'(?:W/)?"[!#-~]*"', tag) else None
+        return read_conditional(
+            response, MAX_PYPI_RESPONSE_BYTES,
+            deadline=deadline, sent_etag=headers.get("If-None-Match"),
+        )
 
 
 def pypi_release_url(canonical_name: str, version: str) -> str:
@@ -102,10 +86,10 @@ def fetch_pypi_release_requirements(
         if raw is None:
             return ReleaseFetchOutcome(release=previous, etag=tag)
         payload = json.loads(raw.decode("utf-8"))
-    except httpx2.HTTPError, OSError:
+    except httpx2.HTTPError, httpx2.InvalidURL, OSError:
         return ReleaseFetchOutcome(error="PyPI request failed")
-    except _ResponseError as err:
-        return ReleaseFetchOutcome(error=str(err))
+    except InvalidResponse as err:
+        return ReleaseFetchOutcome(error=f"PyPI {err}")
     except ValueError, RecursionError:
         return ReleaseFetchOutcome(error="PyPI returned malformed JSON")
 
@@ -132,7 +116,7 @@ def _release_profile(info: dict[str, object], urls: object) -> str | None:
             return None
         row = cast(dict[str, object], item)
         files.append({"filename": row.get("filename"), "yanked": row.get("yanked")})
-    fields = ("name", "version", "license", "license_expression")
+    fields = ("name", "version", "license", "license_expression", "yanked")
     return json.dumps(
         {"info": {k: info.get(k) for k in fields}, "urls": files}, separators=(",", ":")
     )

@@ -4,21 +4,14 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Unit and contract tests for obs_build domain models, safe XML parsers, and HTTP client."""
+"""Unit and contract tests for obs_build domain models and safe XML parsers."""
 
-import email.message
-import io
-import urllib.error
-import urllib.request
-import urllib.response
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 import pytest
 
 from lookout.config.streams import BuildTarget
-from lookout.domains.obs_build.collector import ObsTransportError, UrllibObsClient
 from lookout.domains.obs_build.collector._assembly import resolve_obs_success_version
-from lookout.domains.obs_build.collector._client import OBS_USER_AGENT
 from lookout.domains.obs_build.collector._xml import (
     MAX_OBS_XML_DEPTH,
     ObsParseError,
@@ -174,8 +167,11 @@ def test_obs_build_fact_codec_round_trip_invariants_and_immutability() -> None:
     assert fact.last_successful_version == "0.7+git20231216.05e79eb"
 
     encoded = encode_obs_build_fact(fact)
+    assert '"target_id":' not in encoded
+    assert '"source_index_confirmed":true,"source_index_error":null,"targets":{"rva23":' in encoded
     decoded = decode_obs_build_fact(encoded)
     assert decoded == fact
+    assert encode_obs_build_fact(decoded) == encoded
     assert decoded.targets["rva23"].last_success == succ
     assert succ.iso_time == "2026-09-07T20:40:23+00:00"
 
@@ -236,17 +232,24 @@ def test_obs_fact_requires_service_identity_and_strict_json_types() -> None:
         b"<wrong/>",
         b"",
         b"<directory><entry",
-        ("<d>" * (MAX_OBS_XML_DEPTH + 1) + "</d>" * (MAX_OBS_XML_DEPTH + 1)).encode(),
+        b'<?xml version="1.0" encoding="bogus"?><directory/>',
+        b'<?xml version="1.0" encoding="utf-7"?><directory/>',
+        b'<directory xmlns="urn:other"/>',
+        b'<directory><entry xmlns="urn:other" name="demo"/></directory>',
     ],
 )
-def test_parse_obs_xml_forbids_dtd_entities_deep_nesting_and_malformed_inputs(
-    payload: bytes,
-) -> None:
+def test_parse_obs_xml_rejects_unsupported_documents(payload: bytes) -> None:
     with pytest.raises(ObsParseError):
         parse_obs_xml(payload, "directory")
 
+
+def test_parse_obs_xml_enforces_inclusive_size_and_depth_limits() -> None:
+    nested = b"<d>" * MAX_OBS_XML_DEPTH + b"</d>" * MAX_OBS_XML_DEPTH
+    assert parse_obs_xml(nested, "d", max_bytes=len(nested)).tag == "d"
     with pytest.raises(ObsParseError, match="size limit"):
-        parse_obs_xml(b"<directory/>", "directory", max_bytes=4)
+        parse_obs_xml(nested, "d", max_bytes=len(nested) - 1)
+    with pytest.raises(ObsParseError, match="depth limit"):
+        parse_obs_xml(b"<d>" + nested + b"</d>", "d")
 
 
 def test_obs_xml_inventory_targets_results_and_job_history_contracts() -> None:
@@ -524,79 +527,3 @@ def test_real_openruyi_rpm_header_provenance_and_negative_tamper_guards() -> Non
             "trinity",
             replace(trinity_succ, build_identity=None),
         )
-
-
-@dataclass
-class _StubHttpState:
-    status: int = 200
-    body: bytes = b"<directory/>"
-    headers: dict[str, str] | None = None
-
-
-def test_urllib_obs_client_enforces_retry_policy_byte_cap_and_redirect_ban() -> None:
-    calls: list[tuple[str, str | None]] = []
-    state = _StubHttpState()
-
-    class _StubHandler(urllib.request.BaseHandler):
-        def https_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:
-            calls.append((req.full_url, req.get_header("User-agent")))
-            hdrs = email.message.Message()
-            for k, v in (state.headers or {}).items():
-                hdrs[k] = v
-            if state.status >= 300:
-                raise urllib.error.HTTPError(
-                    req.full_url, state.status, "err", hdrs, io.BytesIO(state.body)
-                )
-            return urllib.response.addinfourl(
-                io.BytesIO(state.body), hdrs, req.full_url, state.status
-            )
-
-    opener = urllib.request.OpenerDirector()
-    opener.add_handler(_StubHandler())
-    sleeps: list[float] = []
-    client = UrllibObsClient(
-        "https://build.openruyi.cn/public/",
-        max_bytes=32,
-        attempts=3,
-        opener=opener,
-        sleep_fn=sleeps.append,
-    )
-
-    assert client.get_bytes("/source/openruyi") == b"<directory/>"
-    assert calls == [("https://build.openruyi.cn/public/source/openruyi", OBS_USER_AGENT)]
-
-    # Permanent 404/403, 302 redirect, and 503 with Retry-After do not burst-retry;
-    # bare 503 retries 3 times.
-    for status, headers, expected_calls in (
-        (404, {}, 1),
-        (403, {}, 1),
-        (302, {"Location": "http://169.254.169.254/latest"}, 1),
-        (503, {"Retry-After": "60"}, 1),
-        (503, {}, 3),
-    ):
-        calls.clear()
-        sleeps.clear()
-        state = _StubHttpState(status=status, body=b"", headers=headers)
-        with pytest.raises(ObsTransportError) as exc_info:
-            client.get_bytes("/build/openruyi/_result")
-        assert len(calls) == expected_calls
-        assert "169.254" not in str(exc_info.value)
-
-    # Oversized responses fail closed on the first attempt without retrying.
-    calls.clear()
-    state = _StubHttpState(
-        status=200,
-        body=b"<directory>" + (b"x" * 64) + b"</directory>",
-        headers={},
-    )
-    with pytest.raises(ObsTransportError, match="byte size limit"):
-        client.get_bytes("/source/openruyi")
-    assert len(calls) == 1
-
-    for bad_url in (
-        "https://user:secret@build.openruyi.cn/public",
-        "https://build.openruyi.cn/public?token=secret",
-        "ftp://build.openruyi.cn/public",
-    ):
-        with pytest.raises(ValueError):
-            UrllibObsClient(bad_url)

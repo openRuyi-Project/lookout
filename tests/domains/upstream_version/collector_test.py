@@ -465,6 +465,52 @@ def test_catalog_change_during_probe_cannot_publish_old_results(
         assert not runner.calls
 
 
+def test_same_commit_inventory_change_invalidates_comparison_not_probe(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
+) -> None:
+    runner = FakeTrackRunner()
+    runner.responses["openssl"] = "3.1"
+    head = "a" * 40
+    with closing(open_writer(tmp_path / "inventory.db")) as db:
+        sync_catalog_streams(db, fixture_catalog)
+        _seed_stream_specs(db, fixture_catalog, "creek", head, [("openssl", "3.0", None)], now=10)
+        collect_upstream_versions(db, fixture_catalog, runner, now=20)
+        first = _read_version_fact(db, "creek", "openssl")
+        assert first and first.fact_state == "outdated"
+        # The same Git head does not authorize comparing against the previous RPM version.
+        for ts, version, expected in [(21, "3.2", "unknown"), (23, "3.0", "outdated")]:
+            source = PackageSourceWrite(
+                "creek", "openssl", spec_commit=head, packaged_version=version
+            )
+            commit_package_batch(db, sources=[source], now=ts)
+            collect_upstream_versions(db, fixture_catalog, runner, now=ts + 1)
+            fact = _read_version_fact(db, "creek", "openssl")
+            assert fact and fact.fact_state == expected and fact.latest_version == "3.1"
+            assert len(runner.calls) == 1
+
+
+@pytest.mark.parametrize("field", ["name", "spec_commit", "version"])
+def test_mismatched_spec_preserves_upstream_version_without_comparing(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path, field: str
+) -> None:
+    runner = FakeTrackRunner()
+    runner.responses["openssl"] = "3.1"
+    with closing(open_writer(tmp_path / "stale.db")) as db:
+        sync_catalog_streams(db, fixture_catalog)
+        _seed_stream_specs(
+            db, fixture_catalog, "creek", "a" * 40, [("openssl", "3.0", None)], now=10
+        )
+        db.execute(
+            "UPDATE observation_facts SET fact_json=json_set(fact_json, ?, 'other') "
+            "WHERE domain='rpm_spec'",
+            (f"$.{field}",),
+        )
+        collect_upstream_versions(db, fixture_catalog, runner, now=20)
+        fact = _read_version_fact(db, "creek", "openssl")
+        assert fact and fact.fact_state == "unknown" and fact.latest_version == "3.1"
+        assert fact.spec_commit is None and fact.packaged_version is None
+
+
 def test_invalid_track_results_are_isolated(
     fixture_catalog: ResolvedCatalog, tmp_path: Path
 ) -> None:

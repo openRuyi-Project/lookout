@@ -8,15 +8,13 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from functools import cache, lru_cache
-from typing import TYPE_CHECKING, Final, Literal, get_args
+from functools import lru_cache
+from typing import Final, Literal, get_args
 
 from lookout.config import BuildTarget
+from lookout.domains.contract import decode_record, json_adapter
 from lookout.domains.rpm_spec.models import SpecTargetStatus, is_usable_rpm_version
 from lookout.domains.upstream_version.models import rpm_version_key
-
-if TYPE_CHECKING:
-    from pydantic import TypeAdapter
 
 REQUIRES_DOMAIN_ID: Final[str] = "requires"
 MAX_RECORDED_ISSUES_PER_TARGET: Final[int] = 64
@@ -433,16 +431,9 @@ def evaluate_package_requires(
     )
 
 
-@cache
-def _requires_codec() -> TypeAdapter[RequiresFact]:
-    from pydantic import TypeAdapter
-
-    return TypeAdapter(RequiresFact)
-
-
 def encode_requires_fact(fact: RequiresFact) -> str:
     """Serialize RequiresFact to compact deterministic JSON."""
-    return _requires_codec().dump_json(fact).decode()
+    return json_adapter(RequiresFact).dump_json(fact).decode()
 
 
 def decode_requires_fact(
@@ -451,12 +442,7 @@ def decode_requires_fact(
     expected_name: str | None = None,
 ) -> RequiresFact:
     """Validate and decode stored RequiresFact JSON, enforcing package identity."""
-    try:
-        fact = _requires_codec().validate_json(raw, strict=True, extra="forbid")
-    except ValueError:
-        pass
-    else:
-        if expected_name is not None and fact.name != expected_name:
-            raise ValueError("stored RequiresFact does not match the requested package")
-        return fact
-    raise ValueError("invalid RequiresFact JSON")
+    fact = decode_record(RequiresFact, raw)
+    if expected_name is not None and fact.name != expected_name:
+        raise ValueError("stored RequiresFact does not match the requested package")
+    return fact

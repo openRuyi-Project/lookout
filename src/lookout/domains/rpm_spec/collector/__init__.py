@@ -12,6 +12,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import starmap
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -652,13 +653,12 @@ def _collect_target_artifacts(
     sources_union: set[tuple[int, str]] = set()
     for tid, out in succeeded.items():
         subpackages_union.update(out.subpackages)
-        for src_file in out.sources:
-            sources_union.add((src_file.number, src_file.location))
+        sources_union.update((src_file.number, src_file.location) for src_file in out.sources)
         all_caps.extend(
             CapabilitySpec(rc.capability_name, rc.relation, tid, rc.version_constraint)
             for rc in out.capabilities
         )
-    ordered_sources = tuple(SpecFileRef(num, loc) for num, loc in sorted(sources_union))
+    ordered_sources = tuple(starmap(SpecFileRef, sorted(sources_union)))
     return tuple(all_caps), tuple(sorted(subpackages_union)), ordered_sources
 
 

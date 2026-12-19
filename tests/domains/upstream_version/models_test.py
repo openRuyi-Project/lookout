@@ -7,14 +7,14 @@
 """Unit and property tests for version comparison, Source0 provenance, TOML dump, and plugins."""
 
 import asyncio
-import importlib
 import json
 import sys
 import tomllib
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, cast
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -29,6 +29,7 @@ from lookout.domains.upstream_version.collector._nvchecker import (
 )
 from lookout.domains.upstream_version.models import (
     TrackProbeEvidence,
+    UpstreamVersionFact,
     decode_track_probe_evidence,
     decode_upstream_version_fact,
     encode_track_probe_evidence,
@@ -77,17 +78,7 @@ def _make_spec(
     )
 
 
-def _same_toml_values(left: object, right: object) -> bool:
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict) and isinstance(right, dict):
-        ld = cast(dict[str, object], left)
-        rd = cast(dict[str, object], right)
-        return ld.keys() == rd.keys() and all(_same_toml_values(ld[k], rd[k]) for k in ld)
-    return left == right
-
-
-def test_tomlkit_render_roundtrips_shipped_and_legacy_tracks(
+def test_nvchecker_output_preserves_track_types_and_overrides_file_paths(
     shipped_catalog: ResolvedCatalog,
 ) -> None:
     assert len(shipped_catalog.tracks) >= 5716
@@ -105,10 +96,13 @@ def test_tomlkit_render_roundtrips_shipped_and_legacy_tracks(
     cfg = parsed.pop("__config__")
     assert "oldver" not in cfg and "newver" not in cfg
     assert cfg["keyfile"] == "/tmp/lookout-keys.toml"
-    expected_shipped = {
-        tid: {"source": t.source, **t.options} for tid, t in shipped_catalog.tracks.items()
-    }
-    assert _same_toml_values(parsed, expected_shipped)
+    assert parsed.keys() == shipped_catalog.tracks.keys()
+    for tid, track in shipped_catalog.tracks.items():
+        expected = {"source": track.source, **track.options}
+        # Python dict equality would accept 1 in place of true.
+        assert parsed[tid] == expected, tid
+        for key, value in expected.items():
+            assert type(parsed[tid][key]) is type(value), (tid, key)
 
     key_doc = tomllib.loads(render_github_keyfile_toml(SecretToken("ghp_example_secret")))
     assert key_doc == {"keys": {"github.com": "ghp_example_secret"}}
@@ -118,19 +112,25 @@ _RPM_VER_STRATEGY = st.from_regex(r"[0-9A-Za-z._+~^]{1,24}", fullmatch=True)
 
 
 @settings(max_examples=200)
+@given(a=_RPM_VER_STRATEGY, b=_RPM_VER_STRATEGY, c=_RPM_VER_STRATEGY)
+def test_rpm_vercmp_order_laws(a: str, b: str, c: str) -> None:
+    assert rpm_vercmp(a, a) == 0
+    ab = rpm_vercmp(a, b)
+    assert ab == -rpm_vercmp(b, a)
+    if ab <= 0 and rpm_vercmp(b, c) <= 0:
+        assert rpm_vercmp(a, c) <= 0
+
+
+@pytest.fixture(scope="module")
+def native_rpm() -> Any:
+    return pytest.importorskip("rpm", reason="differential check requires native python3-rpm")
+
+
+@settings(max_examples=200)
 @given(left=_RPM_VER_STRATEGY, right=_RPM_VER_STRATEGY)
-def test_rpm_vercmp_algebraic_and_native_librpm_equivalence(left: str, right: str) -> None:
-    assert rpm_vercmp(left, left) == 0
-    ab = rpm_vercmp(left, right)
-    ba = rpm_vercmp(right, left)
-    assert ab == -ba
-    try:
-        rpm_mod: Any = importlib.import_module("rpm")
-    except ModuleNotFoundError:
-        return
-    native = int(rpm_mod.labelCompare(("0", left, "0"), ("0", right, "0")))
-    expected = -1 if native < 0 else (1 if native > 0 else 0)
-    assert ab == expected
+def test_rpm_vercmp_matches_librpm(native_rpm: Any, left: str, right: str) -> None:
+    result = native_rpm.labelCompare(("0", left, "0"), ("0", right, "0"))
+    assert rpm_vercmp(left, right) == (result > 0) - (result < 0)
 
 
 @pytest.mark.parametrize(
@@ -247,6 +247,25 @@ def test_contradictory_source0_must_not_fall_back_to_rpm(archive_name: str) -> N
     assert fact.fact_state == "unknown"
     assert fact.source_release is None
     assert fact.latest_version == "1.1.0"
+
+
+def test_candidate_binds_the_project_and_spec_but_not_the_display_label() -> None:
+    track = VersionTrack("widget", "pypi", {"pypi": "widget"})
+    policy = PackagePolicy("widget", comparison_track="widget")
+    fact = evaluate_package_version(
+        "widget", policy, track, _make_spec(),
+        TrackProbeEvidence("widget", "pypi", track.fingerprint, "2.0"), spec_usable=True,
+    )
+
+    def candidate(record: UpstreamVersionFact) -> tuple[str, str] | None:
+        return record.release_candidate(
+            policy, track, spec_commit=_PACKAGING_SPEC_COMMIT, packaged_version="1.0.0"
+        )
+
+    assert candidate(replace(fact, track_label="mainline")) == ("PyPI:widget", "2.0")
+    assert candidate(replace(fact, upstream_id="PyPI:other")) is None
+    assert candidate(replace(fact, spec_commit="a" * 40)) is None
+    assert candidate(replace(fact, comparison_track_fingerprint="old")) is None
 
 
 def test_search_id_is_not_a_transport_credential() -> None:

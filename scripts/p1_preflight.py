@@ -26,7 +26,7 @@ from urllib.parse import quote
 from httpx2 import Response
 
 from lookout.config import CatalogManager, ConfigError, StreamConfig, VersionTrack
-from lookout.domains.obs_build.collector import ObsTransportError, UrllibObsClient
+from lookout.domains.obs_build.collector import ObsClient, ObsTransportError
 from lookout.domains.obs_build.collector._xml import ObsParseError, validate_obs_project_targets
 from lookout.domains.rpm_spec.collector._git import SpecCollectError, resolve_remote_head
 from lookout.domains.upstream_requirements.collector._pypi import (
@@ -161,8 +161,8 @@ def probe_git_remote(stream: StreamConfig) -> str:
 
 @_probe
 def probe_obs_api(stream: StreamConfig) -> str:
-    client = UrllibObsClient(stream.obs_api_url, timeout_sec=15.0, attempts=1)
-    payload = client.get_bytes(f"/source/{quote(stream.obs_project, safe='')}/_meta")
+    with ObsClient.open(stream.obs_api_url, timeout_sec=15.0, attempts=1) as client:
+        payload = client.get_bytes(f"/source/{quote(stream.obs_project, safe='')}/_meta")
     try:
         validate_obs_project_targets(payload, stream.obs_project, stream.targets.values())
     except ObsParseError:

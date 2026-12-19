@@ -37,9 +37,9 @@ from lookout.domains.obs_build.collector._checkpoints import (
     resolve_project_metadata,
 )
 from lookout.domains.obs_build.collector._client import (
+    ObsClient,
     ObsTransport,
     ObsTransportError,
-    UrllibObsClient,
 )
 from lookout.domains.obs_build.collector._xml import (
     ObsBuildResultList,
@@ -512,6 +512,6 @@ __all__ = [
     "ObsScheduleConfig",
     "ObsTransport",
     "ObsTransportError",
-    "UrllibObsClient",
+    "ObsClient",
     "collect_stream_obs",
 ]

@@ -9,17 +9,14 @@
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from functools import cache
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast, get_args
 from urllib.parse import urlsplit
 
-from lookout.kernel.db import parse_finite_json_float, reject_nonfinite_json
-
-if TYPE_CHECKING:
-    from pydantic import TypeAdapter
+from lookout.domains.contract import json_adapter
+from lookout.kernel.db import StorageError, parse_finite_json_float, reject_nonfinite_json
 
 PACKAGE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
 SPEC_DOMAIN_ID: Final[str] = "rpm_spec"
@@ -41,9 +38,7 @@ LOCKFILE_NAMES: Final[frozenset[str]] = frozenset(
     }
 )
 
-_CHECK_STATES: Final[frozenset[str]] = frozenset(
-    {"absent", "empty", "comments", "nonempty", "unresolved"}
-)
+_CHECK_STATES: Final[frozenset[str]] = frozenset(get_args(CheckSectionState.__value__))
 _CVE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![A-Za-z0-9])(CVE-\d{4}-\d{4,})(?![A-Za-z0-9])",
     re.IGNORECASE,
@@ -249,39 +244,20 @@ class SpecFact:
         return bool(self.lockfiles or self.vendor_artifacts or self.bundled_provides)
 
 
-def _file_ref_to_dict(ref: SpecFileRef) -> dict[str, object]:
-    return {"number": ref.number, "location": ref.location}
+@dataclass(frozen=True, slots=True)
+class SourceIdentity:
+    """Consensus release and every Source0 candidate, without target or history payloads."""
 
+    name: str
+    spec_commit: str
+    version: str | None
+    sources: tuple[SpecFileRef, ...]
 
-def _target_to_dict(item: TargetSpecSummary) -> dict[str, object]:
-    result: dict[str, object] = {
-        "architecture": item.architecture,
-        "status": item.status,
-        "version": item.version,
-        "release": item.release,
-        "buildsystem": item.buildsystem,
-        "check_state": item.check_state,
-        "check_excerpt": item.check_excerpt,
-        "patches": [_file_ref_to_dict(p) for p in item.patches],
-        "subpackages": list(item.subpackages),
-        "provides_count": item.provides_count,
-        "requires_build_count": item.requires_build_count,
-        "requires_run_count": item.requires_run_count,
-        "error": item.error,
-    }
-    if action := item.disabled_by:
-        result["disabled_by"] = {"line": action.line, "option": action.option}
-    return result
-
-
-def _changelog_to_dict(entry: SpecChangelogEntry) -> dict[str, object]:
-    return {
-        "commit": entry.commit,
-        "date": entry.date,
-        "author": entry.author,
-        "subject": entry.subject,
-        "signed_off_by": list(entry.signed_off_by),
-    }
+    def __post_init__(self) -> None:
+        if not self.name or not self.spec_commit:
+            raise ValueError("empty SPEC identity")
+        if any(ref.number < 0 or not ref.location for ref in self.sources):
+            raise ValueError("invalid SPEC source")
 
 
 class _TargetOutcome(TypedDict):
@@ -298,46 +274,41 @@ class SpecOutcomes(TypedDict):
     targets: dict[str, _TargetOutcome]
 
 
-@cache
-def _outcomes_codec() -> TypeAdapter[SpecOutcomes]:
-    from pydantic import TypeAdapter
-
-    return TypeAdapter(SpecOutcomes)
-
-
 def decode_spec_outcomes(raw: str) -> SpecOutcomes:
     """Read target outcomes without constructing file lists or Git history."""
-    return _outcomes_codec().validate_json(raw, strict=True)
+    return json_adapter(SpecOutcomes).validate_json(raw, strict=True)
+
+
+def current_source_identity(
+    raw: str | None, *, name: str, spec_commit: str | None, packaged_version: str | None
+) -> SourceIdentity | None:
+    """A retained SPEC fact is not evidence about a replacement package or release."""
+    if raw is None:
+        return None
+    try:
+        source: SourceIdentity = json_adapter(SourceIdentity).validate_json(raw, strict=True)
+    except ValueError:
+        pass
+    else:
+        expected = (name, spec_commit, packaged_version)
+        return source if (source.name, source.spec_commit, source.version) == expected else None
+    # Leave the validation exception behind: it may contain the original source payload.
+    raise StorageError(f"invalid SPEC source identity for {name!r}")
 
 
 def encode_spec_fact(fact: SpecFact) -> str:
-    """Serialize SpecFact to compact JSON preserving target order and FTS subpackages."""
-    payload = {
-        "spec_path": fact.spec_path,
-        "spec_sha256": fact.spec_sha256,
-        "spec_commit": fact.spec_commit,
-        "name": fact.name,
-        "version": fact.version,
-        "release": fact.release,
-        "summary": fact.summary,
-        "license": fact.license,
-        "url": fact.url,
-        "description": fact.description,
-        "buildsystem": fact.buildsystem,
-        "go_module": fact.go_module,
-        "sources": [_file_ref_to_dict(s) for s in fact.sources],
-        "subpackages": list(fact.subpackages),
-        "patch_cves": list(fact.patch_cves),
-        "changelog_cves": list(fact.changelog_cves),
-        "lockfiles": list(fact.lockfiles),
-        "vendor_artifacts": list(fact.vendor_artifacts),
-        "bundled_provides": list(fact.bundled_provides),
-        "targets": {tid: _target_to_dict(summary) for tid, summary in fact.targets.items()},
-        "changelog": (
-            None if fact.changelog is None else [_changelog_to_dict(c) for c in fact.changelog]
-        ),
+    """Serialize in declaration order, keeping explicit nulls except absent edit evidence."""
+    omit = {
+        tid: {"target_id"} if item.disabled_by else {"target_id", "disabled_by"}
+        for tid, item in fact.targets.items()
     }
-    return json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    return (
+        json_adapter(SpecFact)
+        .dump_json(
+            replace(fact, targets=dict(fact.targets)), exclude={"targets": omit}, warnings="error"
+        )
+        .decode()
+    )
 
 
 def _req_str(obj: Mapping[str, Any], key: str) -> str:
