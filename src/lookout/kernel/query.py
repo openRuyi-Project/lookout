@@ -691,6 +691,15 @@ class PackageQuery:
         if isinstance(self.per_page, bool) or not 1 <= self.per_page <= MAX_PER_PAGE:
             raise QueryError(f"per_page must be an integer in 1..{MAX_PER_PAGE}")
 
+    def search_scope_sql(self) -> tuple[str, list[object]]:
+        """Restrict packages AS p by stream and text, never by disjunctive facets or page."""
+        if not self.q:
+            return "p.stream_id = ?", [self.stream_id]
+        ctes, params, _ = _compile_candidates(
+            self.q, self.stream_id, names=None, columns_sql="p.pkg_id", materialize=False
+        )
+        return f"p.pkg_id IN (WITH {', '.join(ctes)} SELECT pkg_id FROM base_cand)", params
+
     def worklist(self, conn: sqlite3.Connection, now: int) -> tuple[ProjectedPackageRow, ...]:
         """Use the listing predicate once; never hold WAL pages while streaming to a client."""
         if not conn.in_transaction:

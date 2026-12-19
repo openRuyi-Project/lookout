@@ -35,6 +35,8 @@ from lookout.kernel import (
     read_meta_state,
     sync_catalog_streams,
 )
+from lookout.kernel.db import SQL_CHUNK_SIZE
+from lookout.kernel.dependency import probe_downstream_dependents
 
 
 @pytest.mark.parametrize(
@@ -289,6 +291,37 @@ def test_degree_counts_distinct_other_consumers_on_matching_targets(
     inventory = SpecInventory("creek", shipped_catalog, None, "h1", remaining)
     commit_package_batch(writer, publication=inventory, now=230)
     assert _degrees(writer) == {"openssl": 0, "x86-tool": 0}
+
+
+def test_downstream_probe_deduplicates_across_batches_before_limiting(
+    writer: sqlite3.Connection,
+) -> None:
+    changed = {("creek", f"lib-{i}", "rva23") for i in range(SQL_CHUNK_SIZE)}
+    # The first consumer repeats in every batch; only the final edge adds another.
+    common = tuple(CapabilitySpec(name, "requires_run", tid) for _, name, tid in changed)
+    last = common[-1]
+    sources = (
+        PackageSourceWrite("creek", "common", capabilities=common),
+        PackageSourceWrite(
+            "creek", "tail", capabilities=(last, replace(last, relation="requires_build"))
+        ),
+        PackageSourceWrite("2027", "other-stream", capabilities=(last,)),
+        PackageSourceWrite(
+            "creek", "other-target", capabilities=(replace(last, target_id="rva20"),)
+        ),
+        PackageSourceWrite("creek", "provider", capabilities=(replace(last, relation="provides"),)),
+    )
+    ids = commit_package_batch(writer, sources=sources, now=120).package_ids
+    expected = {ids[("creek", "common")], ids[("creek", "tail")]}
+    statements: list[str] = []
+    writer.set_trace_callback(statements.append)
+    try:
+        assert probe_downstream_dependents(writer, changed, 2) == expected
+    finally:
+        writer.set_trace_callback(None)
+    assert len(statements) < len(changed)
+    assert probe_downstream_dependents(writer, changed, 1) == expected
+    assert len(probe_downstream_dependents(writer, changed, 0)) == 1
 
 
 def test_provider_change_schedules_downstream_requires_inline_and_via_nonstarving_cursor(

@@ -102,12 +102,27 @@ def probe_downstream_dependents(
     limit: int,
 ) -> set[int]:
     """Discover up to limit + 1 distinct consumer packages without filtering unrelated writes."""
-    downstream: set[int] = set()
     fetch_cap = limit + 1
-    for stream_id, cap_name, target_id in changed_provides:
-        for pid in _scan_consumer_slice(
-            conn, stream_id, cap_name, target_id, after_pkg_id=0, limit=fetch_cap
-        ):
+    if len(changed_provides) == 1:
+        edge = next(iter(changed_provides))
+        return set(_scan_consumer_slice(conn, *edge, after_pkg_id=0, limit=fetch_cap))
+
+    downstream: set[int] = set()
+    # Each batch needs the full cap: its first consumers may all repeat earlier batches.
+    for edges in batched(changed_provides, (SQL_CHUNK_SIZE - 1) // 3, strict=False):
+        rows = conn.execute(
+            f"""
+            WITH changed(stream_id, capability_name, target_id) AS (
+                VALUES {",".join("(?,?,?)" for _ in edges)}
+            )
+            SELECT DISTINCT c.pkg_id FROM changed CROSS JOIN package_capabilities AS c
+            USING (stream_id, capability_name, target_id)
+            WHERE c.relation IN ('requires_build', 'requires_run') AND c.pkg_id > 0
+            LIMIT ?
+            """,
+            (*chain.from_iterable(edges), fetch_cap),
+        )
+        for (pid,) in rows:
             downstream.add(pid)
             if len(downstream) > limit:
                 return downstream
