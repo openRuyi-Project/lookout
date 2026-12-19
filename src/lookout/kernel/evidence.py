@@ -11,6 +11,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from itertools import batched
+from types import EllipsisType
 from typing import Final, Literal
 
 from lookout.kernel.db import (
@@ -86,7 +87,7 @@ class UpstreamEvidenceWrite:
     next_due_at: int
     kind: UpstreamWriteKind
     evidence_json: str | None = None
-    etag: str | None = None
+    etag: str | None | EllipsisType = ...
     error: str | None = None
     retain_prior_evidence: bool = True
 
@@ -98,7 +99,8 @@ class UpstreamEvidenceWrite:
         )
         if self.stale_after_sec <= 0:
             raise StorageError("upstream_evidence.stale_after_sec must be positive")
-        object.__setattr__(self, "etag", clean_optional_text(self.etag, "etag"))
+        if self.etag is not ...:
+            object.__setattr__(self, "etag", clean_optional_text(self.etag, "etag"))
         shape = (self.evidence_json is not None, self.error is not None)
         expected = {"fresh": (True, False), "revalidated": (False, False), "failed": (False, True)}
         if self.kind not in expected or shape != expected[self.kind]:
@@ -144,9 +146,9 @@ class UpstreamEvidenceWrite:
         input_fingerprint: str,
         stale_after_sec: int,
         next_due_at: int,
-        etag: str | None = None,
+        etag: str | None | EllipsisType = ...,
     ) -> UpstreamEvidenceWrite:
-        """Build an HTTP 304 / unchanged revalidation write preserving observed_at."""
+        """Preserve observed_at. Omit etag to keep the validator, pass None to clear it."""
         return cls(
             domain,
             subject_key,
@@ -424,6 +426,7 @@ def apply_upstream_write(
     ts: int,
 ) -> None:
     """Apply one UpstreamEvidenceWrite inside an active write transaction."""
+    etag = None if write.etag is ... else write.etag
     if write.kind == "fresh":
         conn.execute(
             _UPSERT_UPSTREAM_SQL,
@@ -439,7 +442,7 @@ def apply_upstream_write(
                 ts,
                 0,
                 write.next_due_at,
-                write.etag,
+                etag,
                 None,
                 write.evidence_json,
             ),
@@ -452,7 +455,7 @@ def apply_upstream_write(
             UPDATE upstream_evidence
             SET check_state = 'ok', checked_at = ?, stale_after_sec = ?, stale_at = ?,
                 last_attempt_at = ?, failure_count = 0, next_due_at = ?,
-                etag = COALESCE(?, etag), last_error = NULL
+                etag = CASE WHEN ? THEN etag ELSE ? END, last_error = NULL
             WHERE domain = ? AND subject_key = ?
               AND observed_at IS NOT NULL AND evidence_json IS NOT NULL AND input_fingerprint = ?
             """,
@@ -462,7 +465,8 @@ def apply_upstream_write(
                 ts + write.stale_after_sec,
                 ts,
                 write.next_due_at,
-                write.etag,
+                write.etag is ...,
+                etag,
                 write.domain,
                 write.subject_key,
                 write.input_fingerprint,

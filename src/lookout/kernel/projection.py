@@ -14,7 +14,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from itertools import batched, chain
 from types import MappingProxyType
-from typing import Any, Final, NamedTuple, cast
+from typing import Any, ClassVar, Final, NamedTuple, cast
 
 from lookout.config import ResolvedCatalog
 from lookout.kernel.db import (
@@ -105,6 +105,15 @@ class StalePublicationError(StorageError):
     """The snapshot no longer authorizes this batch. Replan against the current stream."""
 
 
+class _Writes(NamedTuple):
+    """The same four sequences are checked before the lock and applied inside it."""
+
+    sources: Sequence[PackageSourceWrite]
+    builds: Sequence[PackageBuildWrite]
+    observations: Sequence[ObservationWrite]
+    upstream: Sequence[UpstreamEvidenceWrite]
+
+
 @dataclass(frozen=True, slots=True)
 class SpecInventory:
     """One complete Git inventory. None means the stream has no recorded HEAD yet."""
@@ -124,18 +133,12 @@ class SpecInventory:
         if any(name != require_token(name, "package.name") for name in self.names):
             raise StorageError("noncanonical name in SPEC inventory")
 
-    def check_scope(
-        self,
-        sources: Sequence[PackageSourceWrite],
-        builds: Sequence[PackageBuildWrite],
-        observations: Sequence[ObservationWrite],
-        upstream: Sequence[UpstreamEvidenceWrite],
-    ) -> None:
-        if builds or upstream:
+    def check_scope(self, writes: _Writes) -> None:
+        if writes.builds or writes.upstream:
             raise StorageError("SPEC inventory only accepts source and rpm_spec writes")
-        if any(w.name not in self.names for w in chain(sources, observations)):
+        if any(w.name not in self.names for w in chain(writes.sources, writes.observations)):
             raise StorageError("package outside declared SPEC inventory")
-        if any(w.domain != "rpm_spec" for w in observations):
+        if any(w.domain != "rpm_spec" for w in writes.observations):
             raise StorageError("publication only accepts rpm_spec evidence")
 
 
@@ -146,42 +149,45 @@ class ObsPoll:
     stream_id: str
     catalog: ResolvedCatalog
 
-    def check_scope(
-        self,
-        sources: Sequence[PackageSourceWrite],
-        builds: Sequence[PackageBuildWrite],
-        observations: Sequence[ObservationWrite],
-        upstream: Sequence[UpstreamEvidenceWrite],
-    ) -> None:
-        if sources:
+    def check_scope(self, writes: _Writes) -> None:
+        if writes.sources:
             raise StorageError("OBS poll cannot change sources")
-        if any(w.domain != "obs_build" for w in chain(observations, upstream)):
+        if any(w.domain != "obs_build" for w in chain(writes.observations, writes.upstream)):
             raise StorageError("publication only accepts obs_build evidence")
-        snapshots = {b.name for b in builds if b.replace_all_targets}
-        if len(snapshots) != len(builds):
+        snapshots = {b.name for b in writes.builds if b.replace_all_targets}
+        if len(snapshots) != len(writes.builds):
             raise StorageError("OBS poll requires full target snapshots")
-        if any(w.kind == "fresh" and w.name not in snapshots for w in observations):
+        if any(w.kind == "fresh" and w.name not in snapshots for w in writes.observations):
             raise StorageError("fresh OBS fact without target snapshot")
 
 
 @dataclass(frozen=True, slots=True)
-class VersionPoll:
-    """One probe batch shared by packages from the same inventory snapshot."""
+class _SharedPoll:
+    """A shared probe may only publish its own domain across the selected snapshots."""
 
     revision: int
     stream_ids: frozenset[str]
+    domain: ClassVar[str]
 
-    def check_scope(
-        self,
-        sources: Sequence[PackageSourceWrite],
-        builds: Sequence[PackageBuildWrite],
-        observations: Sequence[ObservationWrite],
-        upstream: Sequence[UpstreamEvidenceWrite],
-    ) -> None:
-        if sources or builds or any(w.stream_id not in self.stream_ids for w in observations):
-            raise StorageError("version poll outside selected inventories")
-        if any(w.domain != "upstream_version" for w in chain(observations, upstream)):
-            raise StorageError("version poll only accepts upstream_version evidence")
+    def check_scope(self, writes: _Writes) -> None:
+        if (
+            writes.sources
+            or writes.builds
+            or any(w.stream_id not in self.stream_ids for w in writes.observations)
+        ):
+            raise StorageError(f"{self.domain} poll outside selected inventories")
+        if any(w.domain != self.domain for w in chain(writes.observations, writes.upstream)):
+            raise StorageError(f"publication only accepts {self.domain} evidence")
+
+
+@dataclass(frozen=True, slots=True)
+class VersionPoll(_SharedPoll):
+    domain = "upstream_version"
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamRequirementsPoll(_SharedPoll):
+    domain = "upstream_requirements"
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,37 +197,11 @@ class RequiresEval:
     stream_id: str
     revision: int
 
-    def check_scope(
-        self,
-        sources: Sequence[PackageSourceWrite],
-        builds: Sequence[PackageBuildWrite],
-        observations: Sequence[ObservationWrite],
-        upstream: Sequence[UpstreamEvidenceWrite],
-    ) -> None:
-        if sources or builds or upstream:
+    def check_scope(self, writes: _Writes) -> None:
+        if writes.sources or writes.builds or writes.upstream:
             raise StorageError("requires evaluation only accepts package observations")
-        if any(w.domain != "requires" for w in observations):
+        if any(w.domain != "requires" for w in writes.observations):
             raise StorageError("publication only accepts requires evidence")
-
-
-@dataclass(frozen=True, slots=True)
-class UpstreamRequirementsPoll:
-    """One upstream-requirements batch sharing cached release metadata at one revision."""
-
-    revision: int
-    stream_ids: frozenset[str]
-
-    def check_scope(
-        self,
-        sources: Sequence[PackageSourceWrite],
-        builds: Sequence[PackageBuildWrite],
-        observations: Sequence[ObservationWrite],
-        upstream: Sequence[UpstreamEvidenceWrite],
-    ) -> None:
-        if sources or builds or any(w.stream_id not in self.stream_ids for w in observations):
-            raise StorageError("upstream requirements poll outside selected inventories")
-        if any(w.domain != "upstream_requirements" for w in chain(observations, upstream)):
-            raise StorageError("publication only accepts upstream_requirements evidence")
 
 
 MONITOR_DOMAINS = frozenset(
@@ -244,16 +224,14 @@ class MonitorPoll:
     stream_id: str
     revision: int
 
-    def check_scope(
-        self,
-        sources: Sequence[PackageSourceWrite],
-        builds: Sequence[PackageBuildWrite],
-        observations: Sequence[ObservationWrite],
-        upstream: Sequence[UpstreamEvidenceWrite],
-    ) -> None:
-        if sources or builds or any(w.domain != "monitor_http" for w in upstream):
+    def check_scope(self, writes: _Writes) -> None:
+        if (
+            writes.sources
+            or writes.builds
+            or any(w.domain != "monitor_http" for w in writes.upstream)
+        ):
             raise StorageError("monitor poll outside release evidence")
-        if any(w.domain not in MONITOR_DOMAINS for w in observations):
+        if any(w.domain not in MONITOR_DOMAINS for w in writes.observations):
             raise StorageError("monitor poll outside release checks")
 
 
@@ -757,10 +735,7 @@ def _needs_full_package_cascade(
 def _apply_live_writes(
     conn: sqlite3.Connection,
     *,
-    sources: Sequence[PackageSourceWrite],
-    builds: Sequence[PackageBuildWrite],
-    observations: Sequence[ObservationWrite],
-    upstream_evidence: Sequence[UpstreamEvidenceWrite],
+    writes: _Writes,
     publication: _Publication | None,
     obs_gates: _ObsGates,
     ts: int,
@@ -772,12 +747,12 @@ def _apply_live_writes(
     paired_spec_pkgs: set[int] = set()
     effects = SourceMutationEffects(set(), set(), set(), set(), set())
 
-    for ev_write in upstream_evidence:
+    for ev_write in writes.upstream:
         apply_upstream_write(conn, ev_write, ts)
     if isinstance(publication, SpecInventory):
         prune_removed_packages(conn, publication.stream_id, publication.names, effects)
 
-    for src_write in sources:
+    for src_write in writes.sources:
         pkg_id = apply_package_source_write(conn, src_write, effects, known_packages)
         source_ids[(src_write.stream_id, src_write.name)] = pkg_id
         dirty_projection_pkgs.add(pkg_id)
@@ -785,10 +760,10 @@ def _apply_live_writes(
             paired_spec_pkgs.add(pkg_id)
 
     obs_pkg_ids, live_obs, dropped = _resolve_batch_targets(
-        conn, observations, obs_gates, known_packages
+        conn, writes.observations, obs_gates, known_packages
     )
     active_builds = {
-        pid: b for b in builds if (pid := obs_pkg_ids.get((b.stream_id, b.name))) is not None
+        pid: b for b in writes.builds if (pid := obs_pkg_ids.get((b.stream_id, b.name))) is not None
     }
     snapshots = read_package_builds(conn, active_builds)
     for pid, build in active_builds.items():
@@ -816,24 +791,19 @@ def _apply_live_writes(
     return source_ids, dirty_projection_pkgs, dirty_fts_pkgs, effects, dropped
 
 
-def _check_batch(
-    publication: _Publication | None,
-    sources: Sequence[PackageSourceWrite],
-    builds: Sequence[PackageBuildWrite],
-    observations: Sequence[ObservationWrite],
-    upstream: Sequence[UpstreamEvidenceWrite],
-) -> None:
-    require_unique(((w.stream_id, w.name) for w in sources), "source")
-    require_unique(((w.stream_id, w.name) for w in builds), "build")
-    require_unique(((w.stream_id, w.name, w.domain) for w in observations), "observation")
-    check_upstream_keys(upstream)
+def _check_batch(publication: _Publication | None, writes: _Writes) -> None:
+    require_unique(((w.stream_id, w.name) for w in writes.sources), "source")
+    require_unique(((w.stream_id, w.name) for w in writes.builds), "build")
+    require_unique(((w.stream_id, w.name, w.domain) for w in writes.observations), "observation")
+    check_upstream_keys(writes.upstream)
     if publication is None:
         return
-    if not isinstance(publication, (VersionPoll, UpstreamRequirementsPoll)) and any(
-        w.stream_id != publication.stream_id for w in chain(sources, builds, observations)
+    if not isinstance(publication, _SharedPoll) and any(
+        w.stream_id != publication.stream_id
+        for w in chain(writes.sources, writes.builds, writes.observations)
     ):
         raise StorageError("cross-stream publication")
-    publication.check_scope(sources, builds, observations, upstream)
+    publication.check_scope(writes)
 
 
 def read_synced_head(
@@ -873,7 +843,7 @@ def read_published_head(
 
 
 def _begin_publication(conn: sqlite3.Connection, publication: _Publication, ts: int) -> None:
-    if isinstance(publication, (VersionPoll, RequiresEval, UpstreamRequirementsPoll, MonitorPoll)):
+    if isinstance(publication, (_SharedPoll, RequiresEval, MonitorPoll)):
         if read_meta_state(conn).revision != publication.revision:
             raise StalePublicationError("database changed during collection; rerun the pass")
         return
@@ -904,20 +874,19 @@ def commit_package_batch(
     """Publish one collector snapshot or apply local writes without inventory authority."""
     if fanout_limit < 0:
         raise StorageError("fanout_limit must be non-negative")
-    _check_batch(publication, sources, builds, observations, upstream_evidence)
-    has_non_obs = bool(
+    writes = _Writes(sources, builds, observations, upstream_evidence)
+    _check_batch(publication, writes)
+    # Only OBS and local observations can finish without checking a publication watermark.
+    must_publish = bool(
         sources
         or upstream_evidence
-        or isinstance(
-            publication,
-            (SpecInventory, VersionPoll, RequiresEval, UpstreamRequirementsPoll, MonitorPoll),
-        )
+        or (publication is not None and not isinstance(publication, ObsPoll))
     )
-    if not (has_non_obs or builds or observations):
+    if not (must_publish or builds or observations):
         return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, 0)
 
     obs_gates = _collect_obs_preconditions(builds, observations)
-    if not has_non_obs:
+    if not must_publish:
         stale_dropped = _probe_all_stale_drop_count(conn, observations, obs_gates)
         if stale_dropped is not None:
             return ProjectionCommitResult(MappingProxyType({}), 0, 0, 0, stale_dropped)
@@ -927,14 +896,7 @@ def commit_package_batch(
         if publication is not None:
             _begin_publication(conn, publication, ts)
         source_ids, dirty_proj, dirty_fts, effects, dropped = _apply_live_writes(
-            conn,
-            sources=sources,
-            builds=builds,
-            observations=observations,
-            upstream_evidence=upstream_evidence,
-            publication=publication,
-            obs_gates=obs_gates,
-            ts=ts,
+            conn, writes=writes, publication=publication, obs_gates=obs_gates, ts=ts
         )
         inline_count, rev_computed = materialize_packages(
             conn,

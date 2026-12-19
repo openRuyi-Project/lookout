@@ -54,11 +54,22 @@ record. Discard a stale publication without replaying it. Isolate an upstream fa
 to the affected package or target when its identity is known. A valid but insufficient
 body of evidence yields an unknown answer, not a negative answer.
 
-For example, if a package builds for two targets and only x86_64 changes state,
-only consumers of the affected capabilities on x86_64 need earlier checks. A
-source-only change with the same checked target states does not wake either group.
+For example, a change to a SPEC capability on x86_64 invalidates consumers on
+that target. An OBS build state change alone does not invalidate static dependencies.
 If the entire stream was retired during the request, publish nothing, even if its
 historical row still exists. See [publication scope](storage.md#publication-scope).
+
+### Outbound requests
+
+OBS, PyPI and release monitors use synchronous HTTP pools without redirects.
+The shared reader accepts only identity encoding and bounds the bytes actually
+read. Each collector owns its deadlines, retries and cache policy. OBS uses the
+host proxy for the endpoint scheme and honors bypass rules, not `ALL_PROXY`.
+PyPI and monitor clients ignore environment proxies.
+
+For conditional GETs, keep strong or weak ASCII ETags with up to 256 characters
+inside the quotes, including the empty tag `""`. This is a local storage limit.
+Without a usable validator, request the resource unconditionally.
 
 ## Import Boundary Rules
 
@@ -74,8 +85,40 @@ A package path includes its submodules (for example, `lookout.web` matches `look
 ## Verification
 
 `scripts/check_boundaries.py` parses direct imports with Python `ast` without executing code.
-It exits `0` when clean, `1` on violations (printed to `stderr`), and `2` if `--src-root` is invalid.
+It exits `0` when clean, `1` on violations (printed to `stderr`), and `2` for
+an invalid source root or a relative import beyond its package.
 
 ```sh
 python scripts/check_boundaries.py
 ```
+
+### Test contracts
+
+Use the project environment and set `PYTHONPATH="$PWD/src:$PWD"` at the root of
+the checkout under test. Check `lookout.__file__` before comparing checkouts.
+A tool environment may contain an editable install of a different checkout.
+
+| Scope | Command | What it checks |
+| --- | --- | --- |
+| Local changes | `python -m pytest -q` | Business examples, generated properties, API boundaries, storage and snapshot isolation |
+| Before merge | `python -m pytest -q -m exhaustive tests/kernel/evidence_test.py` | All 512 histories of three events with two input identities, each on a fresh SQLite database |
+| API campaign | `uv run --group contracts python -m pytest -q tests/web/openapi_sweep.py` | Schemathesis exercises the OpenAPI document against a temporary in-process ASGI app. No running server is needed. |
+
+Run the local checks on an unprivileged Linux host with native RPM bindings,
+Landlock and libseccomp before release. A skipped native comparison does not
+establish equivalence to librpm. Keep live-provider tests and high-fanout
+measurements outside the deterministic local suite.
+
+- Specify known incidents as named examples. The sequence success, transient
+  failure, then 304 must clear the error without changing when the evidence was
+  observed. Do not rely on random generation to rediscover it.
+- Enumerate small state spaces. Generate longer histories or vary one input
+  while holding the rest fixed. Equal final capability sets do not permit old
+  edges to reappear during an intermediate SPEC update.
+- Derive expected results independently. A facet count must agree with both
+  the fixture's package sets and the effect of selecting that counter. A test
+  that only iterates returned counts cannot detect a missing group.
+- Keep product boundaries separate from wire validity. The API declares
+  `page >= 1` and `1 <= per_page <= 200`. The search limit applies to the
+  stripped query, not the raw string. A valid JSON response can still show
+  different packages from the same revision of the worklist.

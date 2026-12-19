@@ -6,10 +6,13 @@
 
 """Contract, Hypothesis property, and WAL snapshot tests for lookout.kernel.query."""
 
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from lookout.config import ResolvedCatalog
@@ -36,197 +39,153 @@ from lookout.kernel import (
 )
 
 
+def _fact(
+    name: str, domain: str, state: str, payload: str, fp: str, ttl: int, *, due: int | None = None
+) -> ObservationWrite:
+    return ObservationWrite.fresh(
+        stream_id="creek",
+        name=name,
+        domain=domain,
+        fact_state=state,
+        fact_json=payload,
+        input_fingerprint=fp,
+        stale_after_sec=ttl,
+        next_due_at=200 + ttl if due is None else due,
+    )
+
+
 def _seed_diverse_fixture(db_path: Path, catalog: ResolvedCatalog) -> None:
-    writer = open_writer(db_path, now=100)
-    try:
-        sync_catalog_streams(writer, catalog, now=110)
-        commit_package_batch(
-            writer,
-            sources=(
-                PackageSourceWrite(
-                    stream_id="creek",
-                    name="OpenSSL",
-                    buildsystem="cmake",
-                    packaged_version="3.5.1",
-                    capabilities=(CapabilitySpec("libcrypto.so.3", "provides", "rva23"),),
-                ),
-                PackageSourceWrite(
-                    stream_id="creek",
-                    name="rust-openssl",
-                    buildsystem="cargo",
-                    packaged_version="0.10.70",
-                    capabilities=(CapabilitySpec("libcrypto.so.3", "requires_run", "rva23"),),
-                ),
-                PackageSourceWrite(
-                    stream_id="creek",
-                    name="golang",
-                    buildsystem="custom",
-                    packaged_version="1.24.1",
-                    capabilities=(
-                        CapabilitySpec("go-compiler", "provides", "rva23"),
-                        CapabilitySpec("libcrypto.so.3", "requires_build", "rva23"),
-                    ),
-                ),
-                PackageSourceWrite(
-                    stream_id="creek",
-                    name="jq",
-                    buildsystem="autotools",
-                    packaged_version="1.7.1",
-                    capabilities=(CapabilitySpec("go-compiler", "requires_build", "rva23"),),
-                ),
-                PackageSourceWrite(
-                    stream_id="creek",
-                    name="%percent-pkg",
-                    buildsystem="meson",
-                    packaged_version="0.1.0",
-                ),
-                PackageSourceWrite(
-                    stream_id="creek",
-                    name="\ud7ff-boundary",
-                    buildsystem="meson",
-                    packaged_version="0.1.0",
-                ),
-                PackageSourceWrite(
-                    stream_id="2027",
-                    name="OpenSSL",
-                    buildsystem="cmake",
-                    packaged_version="3.0.16",
-                ),
-            ),
-            builds=(
-                PackageBuildWrite(
-                    stream_id="creek",
-                    name="OpenSSL",
-                    target_builds={"rva23": "succeeded", "rva20": "failed"},
-                ),
-                PackageBuildWrite(
-                    stream_id="creek",
-                    name="rust-openssl",
-                    target_builds={"rva23": "failed", "rva20": "failed"},
-                ),
-                PackageBuildWrite(
-                    stream_id="creek",
-                    name="golang",
-                    target_builds={"rva23": "succeeded", "rva20": "succeeded"},
-                ),
-                PackageBuildWrite(
-                    stream_id="creek",
-                    name="jq",
-                    target_builds={"rva23": "succeeded"},
-                ),
-                PackageBuildWrite(
-                    stream_id="2027",
-                    name="OpenSSL",
-                    target_builds={"rva23": "failed"},
-                ),
-            ),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="OpenSSL",
-                    domain="rpm_spec",
-                    fact_state="ok",
-                    fact_json='{"subpackages":["openssl-devel","openssl-libs"]}',
-                    input_fingerprint="spec-1",
-                    stale_after_sec=1000,
-                    next_due_at=1200,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="OpenSSL",
-                    domain="security",
-                    fact_state="vulnerable",
-                    fact_json='{"advisory_ids":["CVE-2026-4242"]}',
-                    input_fingerprint="sec-1",
-                    stale_after_sec=400,
-                    next_due_at=600,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="OpenSSL",
-                    domain="upstream_version",
-                    fact_state="outdated",
-                    fact_json='{"latest_version":"3.5.2","upstream_id":"github:openssl/openssl"}',
-                    input_fingerprint="ver-1",
-                    stale_after_sec=900,
-                    next_due_at=1100,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="rust-openssl",
-                    domain="security",
-                    fact_state="vulnerable",
-                    fact_json='{"advisory_ids":["RUSTSEC-2026-0009"]}',
-                    input_fingerprint="sec-2",
-                    stale_after_sec=800,
-                    next_due_at=1000,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="golang",
-                    domain="security",
-                    fact_state="patched_in_spec",
-                    fact_json='{"advisory_ids":[]}',
-                    input_fingerprint="sec-3",
-                    stale_after_sec=1200,
-                    next_due_at=1400,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="golang",
-                    domain="upstream_version",
-                    fact_state="up_to_date",
-                    fact_json='{"latest_version":"1.24.1","upstream_id":"go:golang"}',
-                    input_fingerprint="ver-3",
-                    stale_after_sec=1200,
-                    next_due_at=1400,
-                ),
-                ObservationWrite.failed(
-                    stream_id="creek",
-                    name="jq",
-                    domain="upstream_version",
-                    input_fingerprint="ver-jq",
-                    stale_after_sec=600,
-                    next_due_at=500,
-                    error="upstream_timeout",
-                ),
-                ObservationWrite.inactive(
-                    stream_id="creek",
-                    name="%percent-pkg",
-                    domain="eol",
-                    state="not_applicable",
-                    input_fingerprint="eol-na",
-                    next_due_at=9000,
-                ),
-                ObservationWrite.inactive(
-                    stream_id="creek",
-                    name="%percent-pkg",
-                    domain="upstream_version",
-                    state="untracked",
-                    input_fingerprint="ver-untracked",
-                    next_due_at=9000,
-                ),
-            ),
-            now=200,
+    crypto = CapabilitySpec("libcrypto.so.3", "provides", "rva23")
+    go = CapabilitySpec("go-compiler", "provides", "rva23")
+    sources = [
+        PackageSourceWrite(
+            "creek",
+            "OpenSSL",
+            buildsystem="cmake",
+            packaged_version="3.5.1",
+            capabilities=(crypto,),
+        ),
+        PackageSourceWrite(
+            "creek",
+            "rust-openssl",
+            buildsystem="cargo",
+            packaged_version="0.10.70",
+            capabilities=(CapabilitySpec(crypto.capability_name, "requires_run", "rva23"),),
+        ),
+        PackageSourceWrite(
+            "creek",
+            "golang",
+            buildsystem="custom",
+            packaged_version="1.24.1",
+            capabilities=(go, CapabilitySpec(crypto.capability_name, "requires_build", "rva23")),
+        ),
+        PackageSourceWrite(
+            "creek",
+            "jq",
+            buildsystem="autotools",
+            packaged_version="1.7.1",
+            capabilities=(CapabilitySpec(go.capability_name, "requires_build", "rva23"),),
+        ),
+        PackageSourceWrite("creek", "%percent-pkg", buildsystem="meson", packaged_version="0.1.0"),
+        PackageSourceWrite(
+            "creek", "\ud7ff-boundary", buildsystem="meson", packaged_version="0.1.0"
+        ),
+        PackageSourceWrite("2027", "OpenSSL", buildsystem="cmake", packaged_version="3.0.16"),
+    ]
+    builds = [
+        PackageBuildWrite("creek", "OpenSSL", {"rva23": "succeeded", "rva20": "failed"}),
+        PackageBuildWrite("creek", "rust-openssl", {"rva23": "failed", "rva20": "failed"}),
+        PackageBuildWrite("creek", "golang", {"rva23": "succeeded", "rva20": "succeeded"}),
+        PackageBuildWrite("creek", "jq", {"rva23": "succeeded"}),
+        PackageBuildWrite("2027", "OpenSSL", {"rva23": "failed"}),
+    ]
+    facts = [
+        _fact(
+            "OpenSSL",
+            "rpm_spec",
+            "ok",
+            '{"subpackages":["openssl-devel","openssl-libs"]}',
+            "spec-1",
+            1000,
+        ),
+        _fact(
+            "OpenSSL", "security", "vulnerable", '{"advisory_ids":["CVE-2026-4242"]}', "sec-1", 400
+        ),
+        _fact(
+            "OpenSSL",
+            "upstream_version",
+            "outdated",
+            '{"latest_version":"3.5.2","upstream_id":"github:openssl/openssl"}',
+            "ver-1",
+            900,
+        ),
+        _fact(
+            "rust-openssl",
+            "security",
+            "vulnerable",
+            '{"advisory_ids":["RUSTSEC-2026-0009"]}',
+            "sec-2",
+            800,
+        ),
+        _fact("golang", "security", "patched_in_spec", '{"advisory_ids":[]}', "sec-3", 1200),
+        _fact(
+            "golang",
+            "upstream_version",
+            "up_to_date",
+            '{"latest_version":"1.24.1","upstream_id":"go:golang"}',
+            "ver-3",
+            1200,
+        ),
+        ObservationWrite.failed(
+            stream_id="creek",
+            name="jq",
+            domain="upstream_version",
+            input_fingerprint="ver-jq",
+            stale_after_sec=600,
+            next_due_at=500,
+            error="upstream_timeout",
+        ),
+        ObservationWrite.inactive(
+            stream_id="creek",
+            name="%percent-pkg",
+            domain="eol",
+            state="not_applicable",
+            input_fingerprint="eol-na",
+            next_due_at=9000,
+        ),
+        ObservationWrite.inactive(
+            stream_id="creek",
+            name="%percent-pkg",
+            domain="upstream_version",
+            state="untracked",
+            input_fingerprint="ver-untracked",
+            next_due_at=9000,
+        ),
+    ]
+    with closing(open_writer(db_path, now=100)) as db:
+        sync_catalog_streams(db, catalog, now=110)
+        commit_package_batch(db, sources=sources, builds=builds, observations=facts, now=200)
+        # OpenSSL is degraded at 250 but keeps its original expiry at 600.
+        failure = ObservationWrite.failed(
+            stream_id="creek",
+            name="OpenSSL",
+            domain="security",
+            input_fingerprint="sec-1",
+            stale_after_sec=400,
+            next_due_at=350,
+            error="osv_503",
         )
-        # Degrade OpenSSL security check at t=250 while retaining its t=200 evidence (stale_at=600).
-        commit_package_batch(
-            writer,
-            observations=(
-                ObservationWrite.failed(
-                    stream_id="creek",
-                    name="OpenSSL",
-                    domain="security",
-                    input_fingerprint="sec-1",
-                    stale_after_sec=400,
-                    next_due_at=350,
-                    error="osv_503",
-                ),
-            ),
-            now=250,
-        )
-    finally:
-        writer.close()
+        commit_package_batch(db, observations=[failure], now=250)
+
+
+@pytest.fixture(scope="module")
+def query_db(
+    tmp_path_factory: pytest.TempPathFactory, shipped_catalog: ResolvedCatalog
+) -> Iterator[sqlite3.Connection]:
+    path = tmp_path_factory.mktemp("matrix") / "test.db"
+    _seed_diverse_fixture(path, shipped_catalog)
+    with closing(open_reader(path)) as db:
+        yield db
 
 
 def test_filter_query_normalizes_aliases_enforces_128_node_bound_and_freezes_mappings() -> None:
@@ -289,53 +248,39 @@ def test_filter_query_normalizes_aliases_enforces_128_node_bound_and_freezes_map
             normalize_facet_name(bad_facet)
 
 
-def test_trigram_search_short_prefix_ranges_and_literal_injection_safety(
-    tmp_path: Path,
-    shipped_catalog: ResolvedCatalog,
-) -> None:
-    db_path = tmp_path / "search.sqlite3"
-    _seed_diverse_fixture(db_path, shipped_catalog)
-    reader = open_reader(db_path)
-    try:
-        # len >= 3 uses FTS5 trigram case-insensitive substring matching across all indexed fields.
-        ssl_res = query_packages(reader, stream_id="creek", q="SSL", now=300)
-        assert [item.name for item in ssl_res.items] == ["OpenSSL", "rust-openssl"]
+_NAMES = ("%percent-pkg", "golang", "jq", "OpenSSL", "rust-openssl", "\ud7ff-boundary")
+# Prefix below three characters, otherwise literal substring across indexed fields.
+_SEARCH = {
+    "": _NAMES,
+    "GO": ("golang",),
+    "jq": ("jq",),
+    "SSL": ("OpenSSL", "rust-openssl"),
+    "openssl": ("OpenSSL", "rust-openssl"),
+    "openssl-devel": ("OpenSSL",),
+    "4242": ("OpenSSL",),
+    "%": ("%percent-pkg",),
+    "_": (),
+    "\ud7ff": ("\ud7ff-boundary",),
+    "nonexistent": (),
+    '"""': (),
+    'foo"bar': (),
+    "ssl*": (),
+    "'; DROP TABLE packages; --": (),
+}
 
-        subpkg_res = query_packages(reader, stream_id="creek", q="openssl-devel", now=300)
-        assert [item.name for item in subpkg_res.items] == ["OpenSSL"]
 
-        cve_res = query_packages(reader, stream_id="creek", q="4242", now=300)
-        assert [item.name for item in cve_res.items] == ["OpenSSL"]
+@pytest.mark.parametrize("query, names", _SEARCH.items())
+def test_literal_search(query_db: sqlite3.Connection, query: str, names: tuple[str, ...]) -> None:
+    result = query_packages(query_db, stream_id="creek", q=query, now=300)
+    assert result.total == len(names)
+    assert tuple(item.name for item in result.items) == names
 
-        # len 1..2 uses idx_proj_stream_sort casefolded prefix range without matching 'cargo'.
-        go_res = query_packages(reader, stream_id="creek", q="GO", now=300)
-        assert [item.name for item in go_res.items] == ["golang"]
 
-        jq_res = query_packages(reader, stream_id="creek", q="jq", now=300)
-        assert [item.name for item in jq_res.items] == ["jq"]
-
-        # SQL LIKE wildcards, UTF-16 surrogate boundary U+D7FF, quotes, and SQL injection strings
-        # act strictly as literal queries without wildcard expansion or syntax errors.
-        pct_res = query_packages(reader, stream_id="creek", q="%", now=300)
-        assert [item.name for item in pct_res.items] == ["%percent-pkg"]
-
-        underscore_res = query_packages(reader, stream_id="creek", q="_", now=300)
-        assert underscore_res.total == 0
-
-        d7ff_res = query_packages(reader, stream_id="creek", q="\ud7ff", now=300)
-        assert [item.name for item in d7ff_res.items] == ["\ud7ff-boundary"]
-
-        for adversarial_q in ('"""', 'foo"bar', "ssl*", "'; DROP TABLE packages; --"):
-            res = query_packages(reader, stream_id="creek", q=adversarial_q, now=300)
-            assert res.total == 0
-
-        # Stream 2027 remains strictly isolated from creek.
-        lts_res = query_packages(reader, stream_id="2027", q="ssl", now=300)
-        assert [item.name for item in lts_res.items] == ["OpenSSL"]
-        assert lts_res.facet_counts["build:rva23"] == {"failed": 1}
-        assert "build:rva20" not in lts_res.facet_counts
-    finally:
-        reader.close()
+def test_search_isolated_by_stream(query_db: sqlite3.Connection) -> None:
+    lts = query_packages(query_db, stream_id="2027", q="ssl", now=300)
+    assert [item.name for item in lts.items] == ["OpenSSL"]
+    assert lts.facet_counts["build:rva23"] == {"failed": 1}
+    assert "build:rva20" not in lts.facet_counts
 
 
 def test_max_target_filters_preserve_alternative_counts_and_search(
@@ -344,8 +289,7 @@ def test_max_target_filters_preserve_alternative_counts_and_search(
     db_path = tmp_path / "targets.sqlite3"
     _seed_diverse_fixture(db_path, shipped_catalog)
     extra = {f"t{i}": "succeeded" for i in range(MAX_TARGET_FACETS - 2)}
-    writer = open_writer(db_path, now=300)
-    try:
+    with closing(open_writer(db_path, now=300)) as writer:
         commit_package_batch(
             writer,
             builds=(
@@ -354,116 +298,110 @@ def test_max_target_filters_preserve_alternative_counts_and_search(
             ),
             now=300,
         )
-        filters = FilterQuery.from_select_params([
-            *(f"build:{tid}=succeeded" for tid in extra),
-            "build:t0=failed", "build:rva20=failed", "build:rva23=failed",
-        ])
+        filters = FilterQuery.from_select_params(
+            [
+                *(f"build:{tid}=succeeded" for tid in extra),
+                "build:t0=failed",
+                "build:rva20=failed",
+                "build:rva23=failed",
+            ]
+        )
         for search in ("", "ssl"):
             result = query_packages(writer, stream_id="creek", filters=filters, q=search, now=300)
             assert [item.name for item in result.items] == ["rust-openssl"]
             assert result.total == 1
             assert result.facet_counts["build:rva23"] == {"succeeded": 1, "failed": 1}
             assert result.facet_counts["build:t0"] == {"succeeded": 0, "failed": 1}
-    finally:
-        writer.close()
 
 
-def test_zero_write_dynamic_staleness_impact_sort_pagination_and_wal_snapshot(
-    tmp_path: Path,
-    shipped_catalog: ResolvedCatalog,
+def test_only_active_healthy_packages_are_ok(query_db: sqlite3.Connection) -> None:
+    # At t=300, only golang and rust-openssl hold active healthy observations;
+    # unobserved and all-inactive packages never enter check:ok.
+    ok_at_300 = query_packages(
+        query_db,
+        stream_id="creek",
+        filters=FilterQuery.from_select_params(["check:ok"]),
+        now=300,
+    )
+    assert [item.name for item in ok_at_300.items] == ["golang", "rust-openssl"]
+    assert all(item.has_active_observation for item in ok_at_300.items)
+
+    unfiltered_300 = query_packages(query_db, stream_id="creek", now=300)
+    by_name = {item.name: item for item in unfiltered_300.items}
+    assert by_name["%percent-pkg"].has_active_observation is False
+    assert by_name["\ud7ff-boundary"].has_active_observation is False
+    assert unfiltered_300.facet_counts["check"] == {"error": 2, "ok": 2, "stale": 0}
+
+
+def test_500_target_facets_with_and_without_search(query_db: sqlite3.Connection) -> None:
+    many_target_facets = ("build:rva23", *(f"build:extra-{i:03d}" for i in range(499)))
+    many_home = query_packages(query_db, stream_id="creek", facets=many_target_facets, now=300)
+    assert len(many_home.facet_counts) == 500
+    assert many_home.facet_counts["build:rva23"] == {"failed": 1, "succeeded": 3}
+    many_ssl = query_packages(
+        query_db, stream_id="creek", q="ssl", facets=many_target_facets, now=300
+    )
+    assert len(many_ssl.facet_counts) == 500
+    assert many_ssl.facet_counts["build:rva23"] == {"failed": 1, "succeeded": 1}
+
+
+@pytest.mark.parametrize(
+    ("now", "names", "ok"),
+    [
+        (300, [], 2),
+        (600, ["OpenSSL"], 2),
+        (1050, ["OpenSSL", "rust-openssl"], 1),
+    ],
+)
+def test_error_and_stale_can_overlap_without_writes(
+    query_db: sqlite3.Connection, now: int, names: list[str], ok: int
 ) -> None:
-    db_path = tmp_path / "stale_wal.sqlite3"
+    before = read_meta_state(query_db)
+    result = query_packages(
+        query_db,
+        stream_id="creek",
+        filters=FilterQuery.from_select_params(["check:stale"]),
+        now=now,
+    )
+    assert result.total == len(names)
+    assert [item.name for item in result.items] == names
+    assert all(item.is_stale for item in result.items)
+    assert [item.name for item in result.items if item.has_check_error] == names[:1]
+    assert result.facet_counts["check"] == {"error": 2, "ok": ok, "stale": len(names)}
+    assert read_meta_state(query_db) == before
+
+
+def test_impact_paging_and_facet_subset(query_db: sqlite3.Connection) -> None:
+    # Impact sorting orders by reverse_dep_count DESC, then casefolded name.
+    impact = query_packages(
+        query_db, stream_id="creek", sort="impact", page=9, per_page=2, facets=(), now=300
+    )
+    # Total is 6 -> pages=3 -> page=9 clamps cleanly to page=3.
+    assert (impact.total, impact.pages, impact.page) == (6, 3, 3)
+    assert impact.facet_counts == {}
+
+    first_impact = query_packages(
+        query_db,
+        stream_id="creek",
+        sort="impact",
+        per_page=3,
+        facets=("security", "build:rva23"),
+        now=300,
+    )
+    assert [(r.name, r.reverse_dep_count) for r in first_impact.items] == [
+        ("OpenSSL", 2),
+        ("golang", 1),
+        ("%percent-pkg", 0),
+    ]
+    assert set(first_impact.facet_counts.keys()) == {"build:rva23", "security"}
+
+
+def test_listing_pinned_until_wal_reader_releases(
+    tmp_path: Path, shipped_catalog: ResolvedCatalog
+) -> None:
+    db_path = tmp_path / "wal.db"
     _seed_diverse_fixture(db_path, shipped_catalog)
-    reader = open_reader(db_path)
-    writer = open_writer(db_path, now=300)
-    try:
-        # At t=300, only golang and rust-openssl hold active healthy observations;
-        # unobserved and all-inactive packages never enter check:ok.
-        ok_at_300 = query_packages(
-            reader,
-            stream_id="creek",
-            filters=FilterQuery.from_select_params(["check:ok"]),
-            now=300,
-        )
-        assert [item.name for item in ok_at_300.items] == ["golang", "rust-openssl"]
-        assert all(item.has_active_observation for item in ok_at_300.items)
-
-        unfiltered_300 = query_packages(reader, stream_id="creek", now=300)
-        by_name = {item.name: item for item in unfiltered_300.items}
-        assert by_name["%percent-pkg"].has_active_observation is False
-        assert by_name["\ud7ff-boundary"].has_active_observation is False
-        assert unfiltered_300.facet_counts["check"] == {"error": 2, "ok": 2, "stale": 0}
-
-        # Data-driven IN (...) target counting handles 500 explicit target facets on both
-        # unfiltered homepage and search without hitting SQLite's compound-SELECT limit.
-        many_target_facets = ("build:rva23", *(f"build:extra-{i:03d}" for i in range(499)))
-        many_home = query_packages(reader, stream_id="creek", facets=many_target_facets, now=300)
-        assert len(many_home.facet_counts) == 500
-        assert many_home.facet_counts["build:rva23"] == {"failed": 1, "succeeded": 3}
-        many_ssl = query_packages(
-            reader, stream_id="creek", q="ssl", facets=many_target_facets, now=300
-        )
-        assert len(many_ssl.facet_counts) == 500
-        assert many_ssl.facet_counts["build:rva23"] == {"failed": 1, "succeeded": 1}
-
-        # At t=300, no observation has reached stale_at (earliest OpenSSL security stale_at=600).
-        fresh_check = query_packages(
-            reader,
-            stream_id="creek",
-            filters=FilterQuery.from_select_params(["check:stale"]),
-            now=300,
-        )
-        assert fresh_check.total == 0
-        assert fresh_check.items == ()
-        assert fresh_check.facet_counts["check"] == {"error": 2, "ok": 2, "stale": 0}
-
-        # Advance clock to t=600 with ZERO database writes: OpenSSL becomes simultaneously
-        # stale (min_stale_at=600 <= 600) AND error (degraded osv_503).
-        at_600 = query_packages(
-            reader,
-            stream_id="creek",
-            filters=FilterQuery.from_select_params(["check:stale"]),
-            now=600,
-        )
-        assert [item.name for item in at_600.items] == ["OpenSSL"]
-        assert at_600.items[0].is_stale is True
-        assert at_600.items[0].has_check_error is True
-        assert at_600.facet_counts["check"] == {"error": 2, "ok": 2, "stale": 1}
-
-        # Advance clock to t=1050: rust-openssl (min_stale_at=1000) also crosses into stale.
-        at_1050 = query_packages(
-            reader,
-            stream_id="creek",
-            filters=FilterQuery.from_select_params(["check:stale"]),
-            now=1050,
-        )
-        assert [item.name for item in at_1050.items] == ["OpenSSL", "rust-openssl"]
-        assert at_1050.facet_counts["check"] == {"error": 2, "ok": 1, "stale": 2}
-
-        # Impact sorting orders by reverse_dep_count DESC, then casefolded name.
-        impact = query_packages(
-            reader, stream_id="creek", sort="impact", page=9, per_page=2, facets=(), now=300
-        )
-        # Total is 6 -> pages=3 -> page=9 clamps cleanly to page=3.
-        assert (impact.total, impact.pages, impact.page) == (6, 3, 3)
-        assert impact.facet_counts == {}
-
-        first_impact = query_packages(
-            reader,
-            stream_id="creek",
-            sort="impact",
-            per_page=3,
-            facets=("security", "build:rva23"),
-            now=300,
-        )
-        assert [(r.name, r.reverse_dep_count) for r in first_impact.items] == [
-            ("OpenSSL", 2),
-            ("golang", 1),
-            ("%percent-pkg", 0),
-        ]
-        assert set(first_impact.facet_counts.keys()) == {"build:rva23", "security"}
-
-        # WAL point-in-time snapshot isolation across concurrent writer commit.
+    with closing(open_reader(db_path)) as reader, closing(open_writer(db_path, now=300)) as writer:
         with read_tx(reader):
             pinned_before = query_packages(reader, stream_id="creek", now=300)
             commit_package_batch(
@@ -479,95 +417,125 @@ def test_zero_write_dynamic_staleness_impact_sort_pagination_and_wal_snapshot(
         assert after_release.revision == pinned_before.revision + 1
         assert after_release.total == 7
 
-        # Input validation guards.
-        for bad_kwargs in (
-            {"stream_id": ""},
-            {"stream_id": "creek", "q": "x" * (MAX_SEARCH_LEN + 1)},
-            {"stream_id": "creek", "q": "bad\x00q"},
-            {"stream_id": "creek", "page": 0},
-            {"stream_id": "creek", "page": True},
-            {"stream_id": "creek", "per_page": 0},
-            {"stream_id": "creek", "per_page": MAX_PER_PAGE + 1},
-            {"stream_id": "creek", "per_page": False},
-            {"stream_id": "creek", "sort": "bogus"},  # type: ignore[dict-item]
-        ):
-            with pytest.raises(QueryError):
-                query_packages(reader, **bad_kwargs)  # type: ignore[arg-type]
-    finally:
-        reader.close()
-        writer.close()
+
+def test_reject_invalid_queries(query_db: sqlite3.Connection) -> None:
+    for bad_kwargs in (
+        {"stream_id": ""},
+        {"stream_id": "creek", "q": "x" * (MAX_SEARCH_LEN + 1)},
+        {"stream_id": "creek", "q": "bad\x00q"},
+        {"stream_id": "creek", "page": 0},
+        {"stream_id": "creek", "page": True},
+        {"stream_id": "creek", "per_page": 0},
+        {"stream_id": "creek", "per_page": MAX_PER_PAGE + 1},
+        {"stream_id": "creek", "per_page": False},
+        {"stream_id": "creek", "sort": "bogus"},  # type: ignore[dict-item]
+    ):
+        with pytest.raises(QueryError):
+            query_packages(query_db, **bad_kwargs)  # type: ignore[arg-type]
 
 
-_FACET_POOL: dict[str, tuple[str, ...]] = {
-    "security": ("clean", "patched_in_spec", "vulnerable", "untracked"),
-    "version": ("up_to_date", "outdated", "untracked"),
-    "buildsystem": ("cmake", "cargo", "autotools", "meson", "custom"),
-    "check": ("ok", "stale", "error"),
-    "build:rva23": ("succeeded", "failed"),
-    "build:rva20": ("succeeded", "failed"),
-}
+def _members(now: int) -> dict[str, dict[str, set[str]]]:
+    # Independent sets, not a second SQL query. An errored check can also be stale.
+    deadlines = {"OpenSSL": 600, "rust-openssl": 1000, "golang": 1400}
+    errors = {"OpenSSL", "jq"}
+    stale = {name for name, deadline in deadlines.items() if deadline <= now}
+    return {
+        "security": {
+            "vulnerable": {"OpenSSL", "rust-openssl"},
+            "patched_in_spec": {"golang"},
+            "untracked": {"%percent-pkg", "\ud7ff-boundary", "jq"},
+        },
+        "version": {
+            "outdated": {"OpenSSL"},
+            "up_to_date": {"golang"},
+            "unknown": {"jq"},
+            "untracked": {"rust-openssl", "%percent-pkg", "\ud7ff-boundary"},
+        },
+        "buildsystem": {
+            "cmake": {"OpenSSL"},
+            "cargo": {"rust-openssl"},
+            "custom": {"golang"},
+            "autotools": {"jq"},
+            "meson": {"%percent-pkg", "\ud7ff-boundary"},
+        },
+        "check": {"error": errors, "stale": stale, "ok": set(deadlines) - errors - stale},
+        "build:rva23": {"succeeded": {"OpenSSL", "golang", "jq"}, "failed": {"rust-openssl"}},
+        "build:rva20": {"succeeded": {"golang"}, "failed": {"OpenSSL", "rust-openssl"}},
+    }
 
 
 @st.composite
 def _filter_queries(draw: st.DrawFn) -> FilterQuery:
-    chosen_dims = draw(
-        st.lists(st.sampled_from(tuple(_FACET_POOL.keys())), max_size=5, unique=True)
+    # Include a legal option missing from the sample. A selected zero must not disappear.
+    pool = _members(300)
+    pool["security"]["clean"] = set()
+    chosen = draw(st.lists(st.sampled_from(tuple(pool)), unique=True))
+    return FilterQuery(
+        {
+            dim: tuple(
+                draw(
+                    st.lists(st.sampled_from(tuple(pool[dim])), min_size=1, max_size=2, unique=True)
+                )
+            )
+            for dim in chosen
+        }
     )
-    selections: dict[str, tuple[str, ...]] = {}
-    for dim in chosen_dims:
-        vals = draw(
-            st.lists(st.sampled_from(_FACET_POOL[dim]), min_size=1, max_size=2, unique=True)
-        )
-        selections[dim] = tuple(vals)
-    return FilterQuery(selections)
-
-
-@pytest.fixture(scope="module")
-def seeded_query_db(
-    tmp_path_factory: pytest.TempPathFactory,
-    shipped_catalog: ResolvedCatalog,
-) -> Path:
-    db_path = tmp_path_factory.mktemp("prop_query") / "prop.sqlite3"
-    _seed_diverse_fixture(db_path, shipped_catalog)
-    return db_path
 
 
 @settings(max_examples=40, deadline=None)
+@example(filters=EMPTY_FILTERS, q="", now=600)
+@example(filters=FilterQuery({"security": ("clean",)}), q="nonexistent", now=300)
 @given(
     filters=_filter_queries(),
-    q=st.sampled_from(("", "go", "jq", "ssl", "openssl", "4242", "nonexistent")),
-    now_ts=st.sampled_from((300, 600, 1050, 2000)),
+    q=st.sampled_from(tuple(_SEARCH)),
+    now=st.sampled_from((300, 599, 600, 1000, 1050, 1400, 2000)),
 )
-def test_property_disjunctive_facet_counts_match_exact_single_value_substitution(
-    seeded_query_db: Path,
+def test_facets_match_independent_sets_and_value_substitution(
+    query_db: sqlite3.Connection,
     filters: FilterQuery,
     q: str,
-    now_ts: int,
+    now: int,
 ) -> None:
-    reader = open_reader(seeded_query_db)
-    try:
-        res = query_packages(reader, stream_id="creek", q=q, filters=filters, now=now_ts)
-        assert res.total == len(res.items)
+    members = _members(now)
+    selected = filters.selections
 
-        # Universal disjunctive facet invariant:
-        # For every reported (facet, value -> count), replacing facet's selection with (val,)
-        # while keeping q, now_ts, and all OTHER selected facets intact yields total == count.
-        for facet, value_counts in res.facet_counts.items():
-            for val, reported_count in value_counts.items():
-                probed = query_packages(
-                    reader,
-                    stream_id="creek",
-                    q=q,
-                    filters=filters.with_facet(facet, (val,)),
-                    facets=(),
-                    now=now_ts,
-                )
-                assert probed.total == reported_count, (
-                    f"mismatch for facet={facet!r}, val={val!r}, q={q!r}, "
-                    f"filters={filters.selections}, now={now_ts}"
-                )
-    finally:
-        reader.close()
+    def matches(except_facet: str = "") -> set[str]:
+        names = set(_SEARCH[q])
+        for facet, values in selected.items():
+            if facet != except_facet:
+                names &= {name for v in values for name in members[facet].get(v, set())}
+        return names
+
+    result = query_packages(query_db, stream_id="creek", q=q, filters=filters, now=now)
+    expected_names = matches()
+    assert result.total == len(result.items) == len(expected_names)
+    assert {item.name for item in result.items} == expected_names
+    for facet, groups in members.items():
+        eligible = matches(facet)
+        expected = {
+            v: len(names & eligible)
+            for v, names in groups.items()
+            if names & eligible or facet == "check"
+        }
+        for value in selected.get(facet, ()):
+            expected.setdefault(value, 0)
+        if expected or not facet.startswith("build:"):
+            assert result.facet_counts[facet] == expected
+        else:
+            assert facet not in result.facet_counts
+
+    # Selecting any offered alternative must reproduce the advertised count.
+    for facet, counts in result.facet_counts.items():
+        for value, advertised in counts.items():
+            page = query_packages(
+                query_db,
+                stream_id="creek",
+                q=q,
+                filters=filters.with_facet(facet, (value,)),
+                facets=(),
+                now=now,
+            )
+            assert page.total == advertised, (facet, value)
 
 
 def test_disjunctive_facet_counts_match_closed_form_arithmetic(
@@ -575,8 +543,7 @@ def test_disjunctive_facet_counts_match_closed_form_arithmetic(
     shipped_catalog: ResolvedCatalog,
 ) -> None:
     db_path = tmp_path / "arithmetic.sqlite3"
-    writer = open_writer(db_path, now=100)
-    try:
+    with closing(open_writer(db_path, now=100)) as writer:
         sync_catalog_streams(writer, shipped_catalog, now=100)
         # 300 packages (i = 1..300):
         # - 'ssl' in name iff i % 5 == 0 -> 60 packages
@@ -592,38 +559,32 @@ def test_disjunctive_facet_counts_match_closed_form_arithmetic(
             for i in range(1, 301)
         )
         obs: list[ObservationWrite] = []
-        for i in range(1, 301):
-            pkg_name = f"libssl-{i:03d}" if i % 5 == 0 else f"pkg-{i:03d}"
+        for i, source in enumerate(sources, start=1):
             obs.append(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name=pkg_name,
-                    domain="obs_build",
-                    fact_state="failed" if i % 3 == 0 else "succeeded",
-                    fact_json="{}",
-                    input_fingerprint="b",
-                    stale_after_sec=100 if i % 10 == 0 else 800,
-                    next_due_at=1000,
+                _fact(
+                    source.name,
+                    "obs_build",
+                    "failed" if i % 3 == 0 else "succeeded",
+                    "{}",
+                    "b",
+                    100 if i % 10 == 0 else 800,
+                    due=1000,
                 )
             )
             obs.append(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name=pkg_name,
-                    domain="security",
-                    fact_state="vulnerable" if i % 4 == 0 else "clean",
-                    fact_json="{}",
-                    input_fingerprint="s",
-                    stale_after_sec=800,
-                    next_due_at=1000,
+                _fact(
+                    source.name,
+                    "security",
+                    "vulnerable" if i % 4 == 0 else "clean",
+                    "{}",
+                    "s",
+                    800,
+                    due=1000,
                 )
             )
         commit_package_batch(writer, sources=sources, observations=obs, now=100)
-    finally:
-        writer.close()
 
-    reader = open_reader(db_path)
-    try:
+    with closing(open_reader(db_path)) as reader:
         # 1. Unfiltered homepage (3B direct covering-index path) against closed-form counts.
         home = query_packages(reader, stream_id="creek", now=300)
         assert home.total == 300
@@ -643,8 +604,6 @@ def test_disjunctive_facet_counts_match_closed_form_arithmetic(
         assert filtered.total == 15
         assert filtered.facet_counts["security"] == {"clean": 15, "vulnerable": 5}
         assert filtered.facet_counts["build"] == {"failed": 15, "succeeded": 30}
-    finally:
-        reader.close()
 
 
 def test_successive_staleness_transitions_advance_dynamically_without_writes(
@@ -652,44 +611,18 @@ def test_successive_staleness_transitions_advance_dynamically_without_writes(
     shipped_catalog: ResolvedCatalog,
 ) -> None:
     db_path = tmp_path / "stale_steps.sqlite3"
-    writer = open_writer(db_path, now=80)
-    try:
+    with closing(open_writer(db_path, now=80)) as writer:
         sync_catalog_streams(writer, shipped_catalog, now=80)
+        expiry = {"pkg-early": 20, "pkg-late": 30}
         commit_package_batch(
             writer,
-            sources=(
-                PackageSourceWrite(stream_id="creek", name="pkg-early"),
-                PackageSourceWrite(stream_id="creek", name="pkg-late"),
-            ),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="pkg-early",
-                    domain="security",
-                    fact_state="clean",
-                    fact_json="{}",
-                    input_fingerprint="fp-1",
-                    stale_after_sec=20,
-                    next_due_at=999,
-                ),
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="pkg-late",
-                    domain="security",
-                    fact_state="clean",
-                    fact_json="{}",
-                    input_fingerprint="fp-2",
-                    stale_after_sec=30,
-                    next_due_at=999,
-                ),
-            ),
+            sources=[PackageSourceWrite("creek", n) for n in expiry],
+            observations=[
+                _fact(n, "security", "clean", "{}", n, ttl, due=999) for n, ttl in expiry.items()
+            ],
             now=90,
         )
-    finally:
-        writer.close()
-
-    reader = open_reader(db_path)
-    try:
+    with closing(open_reader(db_path)) as reader:
         base_meta = read_meta_state(reader)
         assert base_meta.next_stale_at == 110
         expected_steps: tuple[tuple[int, dict[str, int], set[str]], ...] = (
@@ -712,5 +645,3 @@ def test_successive_staleness_transitions_advance_dynamically_without_writes(
                 now=ts,
             )
             assert {item.name for item in only_stale.items} == expected_stale_names
-    finally:
-        reader.close()

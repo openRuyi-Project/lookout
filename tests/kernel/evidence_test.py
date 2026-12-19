@@ -8,10 +8,17 @@
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
+from itertools import product
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, TypedDict
 
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from lookout.config import ResolvedCatalog
 from lookout.kernel import (
@@ -24,7 +31,6 @@ from lookout.kernel import (
     commit_upstream_evidence,
     open_writer,
     read_meta_state,
-    sync_catalog_streams,
 )
 
 
@@ -45,7 +51,7 @@ def test_duplicate_upstream_subjects_are_rejected_before_publication(tmp_path: P
 
 
 def test_heartbeat_checks_for_a_fact_without_touching_its_payload(
-    tmp_path: Path, shipped_catalog: ResolvedCatalog
+    writer: sqlite3.Connection,
 ) -> None:
     def guard(action: int, table: str | None, column: str | None, *_: str | None) -> int:
         if table == "observation_facts" and (
@@ -72,513 +78,304 @@ def test_heartbeat_checks_for_a_fact_without_touching_its_payload(
         stale_after_sec=60,
         next_due_at=220,
     )
-    with closing(open_writer(tmp_path / "heartbeat.sqlite3")) as writer:
-        sync_catalog_streams(writer, shipped_catalog)
-        commit_package_batch(
-            writer,
-            sources=(PackageSourceWrite(stream_id="creek", name="openssl"),),
-            observations=(fresh,),
-            now=100,
+    commit_package_batch(
+        writer,
+        sources=(PackageSourceWrite(stream_id="creek", name="openssl"),),
+        observations=(fresh,),
+        now=100,
+    )
+    writer.set_authorizer(guard)
+    commit_package_batch(writer, observations=(renew,), now=160)
+    writer.set_authorizer(None)
+    row = writer.execute(
+        "SELECT observed_at, checked_at, stale_at, fact_json FROM observations"
+    ).fetchone()
+    assert tuple(row) == (100, 160, 220, fresh.fact_json)
+
+    writer.execute("DELETE FROM observation_facts")
+    before = read_meta_state(writer)
+    with pytest.raises(StorageError, match="cannot revalidate"):
+        commit_package_batch(writer, observations=(renew,), now=220)
+    assert read_meta_state(writer) == before
+
+
+# A response may only reuse evidence for the same input. Columns: absent, present.
+_OUTCOMES = {
+    "fresh": ("ok", "ok"),
+    "304": ("reject", "ok"),
+    "failure": ("error", "degraded"),
+    "evict": ("error", "error"),
+}
+_EVENTS = list(product(_OUTCOMES, ("A", "B")))
+type Event = tuple[str, str]
+
+
+class _ProbeKey(TypedDict):
+    domain: str
+    subject_key: str
+    input_fingerprint: str
+    stale_after_sec: int
+    next_due_at: int
+
+
+def _probe(action: str, fp: str, now: int) -> UpstreamEvidenceWrite:
+    key = _ProbeKey(
+        domain="upstream_version",
+        subject_key="github:openssl/openssl",
+        input_fingerprint=fp,
+        stale_after_sec=3600,
+        next_due_at=now + 300,
+    )
+    if action == "fresh":
+        return UpstreamEvidenceWrite.fresh(
+            **key, evidence_json=f'{{"tags":["v{now}"]}}', etag=f'"etag-{now}"'
         )
-        writer.set_authorizer(guard)
-        commit_package_batch(writer, observations=(renew,), now=160)
-        writer.set_authorizer(None)
-        row = writer.execute(
-            "SELECT observed_at, checked_at, stale_at, fact_json FROM observations"
-        ).fetchone()
-        assert tuple(row) == (100, 160, 220, fresh.fact_json)
-
-        writer.execute("DELETE FROM observation_facts")
-        before = read_meta_state(writer)
-        with pytest.raises(StorageError, match="cannot revalidate"):
-            commit_package_batch(writer, observations=(renew,), now=220)
-        assert read_meta_state(writer) == before
+    if action == "304":
+        return UpstreamEvidenceWrite.revalidated(**key)
+    return UpstreamEvidenceWrite.failed(
+        **key,
+        error="http_502" if action == "failure" else "identity_mismatch",
+        retain_prior_evidence=action != "evict",
+    )
 
 
-def test_upstream_evidence_retains_last_known_good_only_for_matching_fingerprint(
-    tmp_path: Path,
+def _check_history(events: Sequence[Event]) -> None:
+    with TemporaryDirectory() as td, closing(open_writer(Path(td) / "test.db", now=100)) as db:
+
+        def snapshot() -> dict[str, Any]:
+            rows = db.execute("SELECT * FROM upstream_evidence").fetchall()
+            assert len(rows) <= 1
+            return dict(rows[0]) if rows else {}
+
+        commit_upstream_evidence(db, (), now=110)
+        assert read_meta_state(db).revision == 0
+        for now, (action, fp) in enumerate(events, start=1000):
+            before, meta = snapshot(), read_meta_state(db)
+            same = before.get("input_fingerprint") == fp
+            absent, present = _OUTCOMES[action]
+            expected = present if same and before["evidence_json"] is not None else absent
+            write = _probe(action, fp, now)
+            if expected == "reject":
+                with pytest.raises(StorageError, match="cannot revalidate"):
+                    commit_upstream_evidence(db, [write], now=now)
+                assert (snapshot(), read_meta_state(db)) == (before, meta)
+                continue
+
+            commit_upstream_evidence(db, [write], now=now)
+            row = snapshot()
+            assert read_meta_state(db).revision == meta.revision + 1
+            assert row["check_state"] == expected, events
+            assert (row["domain"], row["subject_key"]) == (
+                "upstream_version",
+                "github:openssl/openssl",
+            )
+            assert (row["input_fingerprint"], row["last_attempt_at"]) == (fp, now)
+            assert row["next_due_at"] == now + 300
+            assert row["last_error"] == write.error, events
+            previous_failures = before["failure_count"] if same else 0
+            assert row["failure_count"] == (0 if expected == "ok" else previous_failures + 1)
+
+            # A 304 renews the check, not the observation. Failure renews neither.
+            if expected == "error":
+                assert all(
+                    row[k] is None
+                    for k in ("observed_at", "checked_at", "stale_at", "etag", "evidence_json")
+                )
+                continue
+            checked = now if expected == "ok" else before["checked_at"]
+            observed = now if action == "fresh" else before["observed_at"]
+            assert (row["checked_at"], row["stale_at"]) == (checked, checked + 3600)
+            assert (row["observed_at"], row["etag"]) == (observed, f'"etag-{observed}"')
+            assert json.loads(row["evidence_json"]) == {"tags": [f"v{observed}"]}
+
+
+def test_304_recovers_from_outage_without_replacing_evidence() -> None:
+    _check_history([("fresh", "A"), ("failure", "A"), ("304", "A")])
+
+
+@settings(max_examples=40, deadline=None)
+@example(
+    [
+        ("fresh", "A"),
+        ("304", "A"),
+        ("failure", "A"),
+        ("304", "B"),
+        ("failure", "B"),
+        ("failure", "B"),
+        ("failure", "C"),
+        ("fresh", "C"),
+        ("evict", "C"),
+        ("failure", "C"),
+    ]
+)
+@given(st.lists(st.sampled_from(_EVENTS), min_size=1, max_size=12))
+def test_upstream_evidence_lifetime(events: list[Event]) -> None:
+    _check_history(events)
+
+
+@pytest.mark.exhaustive
+def test_all_three_step_histories() -> None:
+    for history in product(_EVENTS, repeat=3):
+        _check_history(history)
+
+
+def _security(
+    name: str, *, vulnerable: bool = False, commit: str | None = None, in_flight: bool = False
+) -> ObservationWrite:
+    return ObservationWrite.fresh(
+        stream_id="creek",
+        name=name,
+        domain="security",
+        fact_state="vulnerable" if vulnerable else "clean",
+        fact_json='{"advisory_ids":["CVE-2026-0001"]}' if vulnerable else "{}",
+        input_fingerprint=f"fp-{commit or name}",
+        stale_after_sec=900,
+        next_due_at=1300,
+        in_flight=in_flight,
+        expected_spec_commit=commit,
+    )
+
+
+def test_deleted_name_cannot_follow_a_recycled_rowid(
+    writer: sqlite3.Connection, shipped_catalog: ResolvedCatalog
 ) -> None:
-    writer = open_writer(tmp_path / "upstream.sqlite3", now=100)
-    try:
-        commit_upstream_evidence(writer, (), now=110)
-        assert read_meta_state(writer).revision == 0
-
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.fresh(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v1",
-                    evidence_json='{"tags":["3.5.1","3.0.16"]}',
-                    stale_after_sec=3600,
-                    next_due_at=4600,
-                    etag='"etag-1"',
-                ),
-            ),
-            now=1000,
-        )
-        assert read_meta_state(writer).revision == 1
-
-        # HTTP 304 revalidation advances checked_at and stale_at while preserving observed_at.
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.revalidated(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v1",
-                    stale_after_sec=3600,
-                    next_due_at=5600,
-                ),
-            ),
-            now=2000,
-        )
-        row = writer.execute(
-            "SELECT * FROM upstream_evidence "
-            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
-        ).fetchone()
-        assert row["check_state"] == "ok"
-        assert int(row["observed_at"]) == 1000
-        assert int(row["checked_at"]) == 2000
-        assert int(row["stale_at"]) == 5600
-        assert row["etag"] == '"etag-1"'
-
-        # Transient failure on matching input_fingerprint degrades health but retains evidence.
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.failed(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v1",
-                    stale_after_sec=3600,
-                    next_due_at=2300,
-                    error="http_502",
-                ),
-            ),
-            now=2100,
-        )
-        degraded = writer.execute(
-            "SELECT * FROM upstream_evidence "
-            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
-        ).fetchone()
-        assert degraded["check_state"] == "degraded"
-        assert int(degraded["failure_count"]) == 1
-        assert degraded["last_error"] == "http_502"
-        assert int(degraded["observed_at"]) == 1000
-        assert int(degraded["stale_at"]) == 5600
-        assert degraded["etag"] == '"etag-1"'
-        assert json.loads(degraded["evidence_json"]) == {"tags": ["3.5.1", "3.0.16"]}
-
-        # Revalidating against a mismatched fingerprint fails without mutating revision or rows.
-        rev_before = read_meta_state(writer).revision
-        with pytest.raises(StorageError, match="cannot revalidate"):
-            commit_upstream_evidence(
-                writer,
-                (
-                    UpstreamEvidenceWrite.revalidated(
-                        domain="upstream_version",
-                        subject_key="github:openssl/openssl",
-                        input_fingerprint="fp-v2",
-                        stale_after_sec=3600,
-                        next_due_at=6000,
-                    ),
-                ),
-                now=2200,
-            )
-        assert read_meta_state(writer).revision == rev_before
-
-        # Failure after input_fingerprint changed must NOT relabel old evidence or inherit backoff.
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.failed(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v2",
-                    stale_after_sec=3600,
-                    next_due_at=2600,
-                    error="http_504",
-                ),
-            ),
-            now=2400,
-        )
-        cleared = writer.execute(
-            "SELECT * FROM upstream_evidence "
-            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
-        ).fetchone()
-        assert cleared["check_state"] == "error"
-        assert cleared["input_fingerprint"] == "fp-v2"
-        assert int(cleared["failure_count"]) == 1
-        assert cleared["observed_at"] is None
-        assert cleared["stale_at"] is None
-        assert cleared["etag"] is None
-        assert cleared["evidence_json"] is None
-
-        # Repeating a failure on the same fp-v2 increments failure_count to 2, then switching
-        # to fp-v3 resets failure_count back to 1.
-        for fp, expected_failures, ts in (("fp-v2", 2, 2500), ("fp-v3", 1, 2600)):
-            commit_upstream_evidence(
-                writer,
-                (
-                    UpstreamEvidenceWrite.failed(
-                        domain="upstream_version",
-                        subject_key="github:openssl/openssl",
-                        input_fingerprint=fp,
-                        stale_after_sec=3600,
-                        next_due_at=ts + 300,
-                        error="http_504",
-                    ),
-                ),
-                now=ts,
-            )
-            cur_failures = writer.execute(
-                "SELECT failure_count FROM upstream_evidence "
-                "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
-            ).fetchone()[0]
-            assert int(cur_failures) == expected_failures
-
-        # Explicit cache eviction (retain_prior_evidence=False) clears evidence_json on matching
-        # input_fingerprint, and subsequent transient failures cannot resurrect it.
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.fresh(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v3",
-                    evidence_json='{"tags":["3.5.2"]}',
-                    stale_after_sec=3600,
-                    next_due_at=6200,
-                ),
-            ),
-            now=2700,
-        )
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.failed(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v3",
-                    stale_after_sec=3600,
-                    next_due_at=2900,
-                    error="identity_mismatch",
-                    retain_prior_evidence=False,
-                ),
-            ),
-            now=2800,
-        )
-        evicted = writer.execute(
-            "SELECT check_state, failure_count, evidence_json FROM upstream_evidence "
-            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
-        ).fetchone()
-        assert evicted["check_state"] == "error"
-        assert int(evicted["failure_count"]) == 1
-        assert evicted["evidence_json"] is None
-
-        commit_upstream_evidence(
-            writer,
-            (
-                UpstreamEvidenceWrite.failed(
-                    domain="upstream_version",
-                    subject_key="github:openssl/openssl",
-                    input_fingerprint="fp-v3",
-                    stale_after_sec=3600,
-                    next_due_at=3100,
-                    error="http_503",
-                ),
-            ),
-            now=2950,
-        )
-        after_outage = writer.execute(
-            "SELECT check_state, failure_count, evidence_json FROM upstream_evidence "
-            "WHERE domain = 'upstream_version' AND subject_key = 'github:openssl/openssl'"
-        ).fetchone()
-        assert after_outage["check_state"] == "error"
-        assert int(after_outage["failure_count"]) == 2
-        assert after_outage["evidence_json"] is None
-    finally:
-        writer.close()
+    first = commit_package_batch(
+        writer, sources=[PackageSourceWrite("creek", "x", spec_commit="c1")], now=200
+    )
+    second = commit_package_batch(
+        writer,
+        publication=SpecInventory("creek", shipped_catalog, None, "h1", frozenset({"y"})),
+        sources=[PackageSourceWrite("creek", "y", spec_commit="cy-1")],
+        now=210,
+    )
+    assert first.package_ids["creek", "x"] == second.package_ids["creek", "y"]
+    before = read_meta_state(writer)
+    late = _security("x", vulnerable=True, in_flight=True)
+    result = commit_package_batch(writer, observations=[late], now=220)
+    assert (result.dropped_stale_count, result.inline_projected_count) == (1, 0)
+    assert read_meta_state(writer) == before
+    with pytest.raises(StorageError, match="unknown package"):
+        commit_package_batch(writer, observations=[_security("x")], now=225)
+    assert read_meta_state(writer) == before
+    row = writer.execute("SELECT name, security_state FROM package_projection").fetchone()
+    assert tuple(row) == ("y", "untracked")
 
 
-def test_rowid_reuse_and_stale_in_flight_tasks_never_pollute_other_or_newer_packages(
-    tmp_path: Path,
-    shipped_catalog: ResolvedCatalog,
+def test_in_flight_results_follow_the_name_and_commit_not_package_lifetime(
+    writer: sqlite3.Connection, shipped_catalog: ResolvedCatalog
 ) -> None:
-    writer = open_writer(tmp_path / "inflight.sqlite3", now=100)
-    try:
-        sync_catalog_streams(writer, shipped_catalog, now=110)
+    source = PackageSourceWrite("creek", "y", spec_commit="cy-2")
+    commit_package_batch(writer, sources=[replace(source, spec_commit="cy-1")], now=200)
+    commit_package_batch(
+        writer, sources=[source], observations=[_security("y", commit="cy-2")], now=230
+    )
+    before = read_meta_state(writer)
+    stale = _security("y", vulnerable=True, commit="cy-1")
+    result = commit_package_batch(writer, observations=[stale], now=240)
+    assert result.dropped_stale_count == 1
+    assert read_meta_state(writer) == before
+    assert writer.execute("SELECT security_state FROM package_projection").fetchone()[0] == "clean"
 
-        # 1. Seed package 'x' (gets pkg_id = 1), then delete 'x' and add 'y' (reuses pkg_id = 1).
-        first = commit_package_batch(
-            writer,
-            sources=(PackageSourceWrite(stream_id="creek", name="x", spec_commit="c1"),),
-            now=200,
-        )
-        x_id = first.package_ids[("creek", "x")]
-
-        second = commit_package_batch(
-            writer,
-            publication=SpecInventory("creek", shipped_catalog, None, "h1", frozenset({"y"})),
-            sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-1"),),
-            now=210,
-        )
-        y_id = second.package_ids[("creek", "y")]
-        assert y_id == x_id
-
-        # 2. Late in-flight result for deleted 'x' drops cleanly without touching 'y' or revision.
-        rev_before_drop = read_meta_state(writer).revision
-        late_x = commit_package_batch(
-            writer,
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="x",
-                    domain="security",
-                    fact_state="vulnerable",
-                    fact_json='{"advisory_ids":["CVE-2026-0001"]}',
-                    input_fingerprint="fp-x",
-                    stale_after_sec=900,
-                    next_due_at=1200,
-                    in_flight=True,
-                ),
-            ),
-            now=220,
-        )
-        assert late_x.dropped_stale_count == 1
-        assert late_x.inline_projected_count == 0
-        assert read_meta_state(writer).revision == rev_before_drop
-
-        y_proj = writer.execute(
-            "SELECT name, security_state FROM package_projection WHERE pkg_id = ?",
-            (y_id,),
-        ).fetchone()
-        assert y_proj["name"] == "y"
-        assert y_proj["security_state"] == "untracked"
-
-        # 3. Direct non-in_flight reference to missing 'x' raises StorageError (invalid reference).
-        with pytest.raises(StorageError, match="unknown package"):
-            commit_package_batch(
-                writer,
-                observations=(
-                    ObservationWrite.fresh(
-                        stream_id="creek",
-                        name="x",
-                        domain="security",
-                        fact_state="clean",
-                        fact_json="{}",
-                        input_fingerprint="fp-x",
-                        stale_after_sec=900,
-                        next_due_at=1200,
-                    ),
-                ),
-                now=225,
-            )
-        assert read_meta_state(writer).revision == rev_before_drop
-
-        # 4. 'y' upgrades SPEC commit cy-1 -> cy-2 and records 'clean'; late cy-1 task is dropped.
-        commit_package_batch(
-            writer,
-            sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-2"),),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="y",
-                    domain="security",
-                    fact_state="clean",
-                    fact_json="{}",
-                    input_fingerprint="fp-cy-2",
-                    stale_after_sec=900,
-                    next_due_at=1300,
-                    expected_spec_commit="cy-2",
-                ),
-            ),
-            now=230,
-        )
-        rev_after_cy2 = read_meta_state(writer).revision
-
-        stale_cy1 = commit_package_batch(
-            writer,
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="y",
-                    domain="security",
-                    fact_state="vulnerable",
-                    fact_json='{"advisory_ids":["CVE-2026-9999"]}',
-                    input_fingerprint="fp-cy-1",
-                    stale_after_sec=900,
-                    next_due_at=1300,
-                    expected_spec_commit="cy-1",
-                ),
-            ),
-            now=240,
-        )
-        assert stale_cy1.dropped_stale_count == 1
-        assert read_meta_state(writer).revision == rev_after_cy2
-        assert (
-            writer.execute(
-                "SELECT security_state FROM package_projection WHERE name = 'y'"
-            ).fetchone()[0]
-            == "clean"
-        )
-
-        # 5. Re-creating 'y' at identical spec_commit='cy-2' still accepts matching cy-2 evidence.
-        commit_package_batch(
-            writer,
-            publication=SpecInventory("creek", shipped_catalog, "h1", "h2", frozenset()),
-            now=249,
-        )
-        assert writer.execute("SELECT 1 FROM packages WHERE name='y'").fetchone() is None
-        commit_package_batch(
-            writer,
-            publication=SpecInventory("creek", shipped_catalog, "h2", "h3", frozenset({"y"})),
-            sources=(PackageSourceWrite(stream_id="creek", name="y", spec_commit="cy-2"),),
-            now=250,
-        )
-        recreated_hit = commit_package_batch(
-            writer,
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="y",
-                    domain="license",
-                    fact_state="ok",
-                    fact_json="{}",
-                    input_fingerprint="fp-lic",
-                    stale_after_sec=3600,
-                    next_due_at=3900,
-                    expected_spec_commit="cy-2",
-                ),
-            ),
-            now=260,
-        )
-        assert recreated_hit.dropped_stale_count == 0
-        assert recreated_hit.inline_projected_count == 1
-        assert (
-            writer.execute(
-                "SELECT license_state FROM package_projection WHERE name = 'y'"
-            ).fetchone()[0]
-            == "ok"
-        )
-    finally:
-        writer.close()
+    commit_package_batch(
+        writer,
+        publication=SpecInventory("creek", shipped_catalog, None, "h2", frozenset()),
+        now=249,
+    )
+    assert writer.execute("SELECT 1 FROM packages").fetchone() is None
+    commit_package_batch(
+        writer,
+        publication=SpecInventory("creek", shipped_catalog, "h2", "h3", frozenset({"y"})),
+        sources=[source],
+        now=250,
+    )
+    hit = ObservationWrite.fresh(
+        stream_id="creek",
+        name="y",
+        domain="license",
+        fact_state="ok",
+        fact_json="{}",
+        input_fingerprint="fp-lic",
+        stale_after_sec=3600,
+        next_due_at=3900,
+        expected_spec_commit="cy-2",
+    )
+    result = commit_package_batch(writer, observations=[hit], now=260)
+    assert (result.dropped_stale_count, result.inline_projected_count) == (0, 1)
+    assert writer.execute("SELECT license_state FROM package_projection").fetchone()[0] == "ok"
 
 
-def test_observation_retain_prior_fact_separates_fact_and_attempt_fingerprints(
-    tmp_path: Path,
-    shipped_catalog: ResolvedCatalog,
+def test_fresh_observation_cannot_request_retention() -> None:
+    with pytest.raises(StorageError, match="retain_prior_fact"):
+        ObservationWrite(
+            stream_id="creek",
+            name="openssl",
+            domain="rpm_spec",
+            input_fingerprint="fp-1",
+            next_due_at=500,
+            kind="fresh",
+            fact_state="ok",
+            stale_after_sec=900,
+            fact_json="{}",
+            retain_prior_fact=True,
+        )
+
+
+def test_only_the_observed_input_can_renew_retained_spec_evidence(
+    writer: sqlite3.Connection,
 ) -> None:
-    writer = open_writer(tmp_path / "attempt_fp.sqlite3", now=100)
-    try:
-        sync_catalog_streams(writer, shipped_catalog, now=110)
-        with pytest.raises(StorageError, match="retain_prior_fact"):
-            ObservationWrite(
-                stream_id="creek",
-                name="openssl",
-                domain="rpm_spec",
-                input_fingerprint="fp-1",
-                next_due_at=500,
-                kind="fresh",
-                fact_state="ok",
-                stale_after_sec=900,
-                fact_json="{}",
-                retain_prior_fact=True,
-            )
+    fresh = ObservationWrite.fresh(
+        stream_id="creek",
+        name="openssl",
+        domain="rpm_spec",
+        fact_state="ok",
+        fact_json='{"subpackages":[]}',
+        input_fingerprint="fp-1",
+        stale_after_sec=900,
+        next_due_at=1000,
+    )
+    failure = ObservationWrite.failed(
+        stream_id="creek",
+        name="openssl",
+        domain="rpm_spec",
+        fallback_state="parse_error",
+        input_fingerprint="fp-4",
+        stale_after_sec=900,
+        next_due_at=700,
+        error="eval_failed",
+    )
 
-        commit_package_batch(
-            writer,
-            sources=(PackageSourceWrite(stream_id="creek", name="openssl", spec_commit="c1"),),
-            observations=(
-                ObservationWrite.fresh(
-                    stream_id="creek",
-                    name="openssl",
-                    domain="rpm_spec",
-                    fact_state="ok",
-                    fact_json='{"subpackages":[]}',
-                    input_fingerprint="fp-1",
-                    stale_after_sec=900,
-                    next_due_at=1000,
-                ),
-            ),
-            now=200,
-        )
-
-        # Retain prior fact across fp-1 -> fp-2 failure, then increment backoff on repeated fp-2.
-        for fp, ts, expected_failures in (("fp-2", 300, 1), ("fp-2", 310, 2), ("fp-3", 320, 1)):
-            commit_package_batch(
-                writer,
-                observations=(
-                    ObservationWrite.failed(
-                        stream_id="creek",
-                        name="openssl",
-                        domain="rpm_spec",
-                        fallback_state="parse_error",
-                        input_fingerprint=fp,
-                        stale_after_sec=900,
-                        next_due_at=ts + 300,
-                        error="eval_failed",
-                        retain_prior_fact=True,
-                    ),
-                ),
-                now=ts,
-            )
-            row = writer.execute(
-                "SELECT check_state, input_fingerprint, attempt_fingerprint, "
-                "failure_count, fact_json FROM observations WHERE domain = 'rpm_spec'"
-            ).fetchone()
-            assert row["check_state"] == "degraded"
-            assert row["input_fingerprint"] == "fp-1"
-            assert row["attempt_fingerprint"] == fp
-            assert int(row["failure_count"]) == expected_failures
-            assert row["fact_json"] == '{"subpackages":[]}'
-
-        # A failed attempt fingerprint cannot revalidate prior evidence produced by fp-1.
-        rev_before_reval = read_meta_state(writer).revision
-        with pytest.raises(StorageError, match="cannot revalidate"):
-            commit_package_batch(
-                writer,
-                observations=(
-                    ObservationWrite.revalidated(
-                        stream_id="creek",
-                        name="openssl",
-                        domain="rpm_spec",
-                        input_fingerprint="fp-3",
-                        stale_after_sec=900,
-                        next_due_at=900,
-                    ),
-                ),
-                now=330,
-            )
-        assert read_meta_state(writer).revision == rev_before_reval
-
-        # Default retain_prior_fact=False clears incompatible fact_json on fingerprint change.
-        commit_package_batch(
-            writer,
-            observations=(
-                ObservationWrite.failed(
-                    stream_id="creek",
-                    name="openssl",
-                    domain="rpm_spec",
-                    fallback_state="parse_error",
-                    input_fingerprint="fp-4",
-                    stale_after_sec=900,
-                    next_due_at=700,
-                    error="eval_failed",
-                ),
-            ),
-            now=400,
-        )
-        cleared = writer.execute(
+    def evidence() -> sqlite3.Row:
+        return writer.execute(
             "SELECT check_state, input_fingerprint, attempt_fingerprint, "
             "failure_count, fact_json FROM observations WHERE domain = 'rpm_spec'"
         ).fetchone()
-        assert cleared["check_state"] == "error"
-        assert cleared["input_fingerprint"] == "fp-4"
-        assert cleared["attempt_fingerprint"] == "fp-4"
-        assert int(cleared["failure_count"]) == 1
-        assert cleared["fact_json"] is None
-    finally:
-        writer.close()
+
+    commit_package_batch(
+        writer,
+        sources=[PackageSourceWrite("creek", "openssl", spec_commit="c1")],
+        observations=[fresh],
+        now=200,
+    )
+    # Backoff follows the attempt. Only the original observation owns the retained payload.
+    for fp, ts, failures in (("fp-2", 300, 1), ("fp-2", 310, 2), ("fp-3", 320, 1)):
+        attempt = replace(
+            failure, input_fingerprint=fp, next_due_at=ts + 300, retain_prior_fact=True
+        )
+        commit_package_batch(writer, observations=[attempt], now=ts)
+        assert tuple(evidence()) == ("degraded", "fp-1", fp, failures, fresh.fact_json)
+
+    renewal = ObservationWrite.revalidated(
+        stream_id="creek",
+        name="openssl",
+        domain="rpm_spec",
+        input_fingerprint="fp-3",
+        stale_after_sec=900,
+        next_due_at=900,
+    )
+    before = read_meta_state(writer), evidence()
+    with pytest.raises(StorageError, match="cannot revalidate"):
+        commit_package_batch(writer, observations=[renewal], now=330)
+    assert (read_meta_state(writer), evidence()) == before
+
+    commit_package_batch(writer, observations=[failure], now=400)
+    assert tuple(evidence()) == ("error", "fp-4", "fp-4", 1, None)

@@ -80,6 +80,22 @@ def test_cross_domain_non_model_import_triggers_r3(tmp_path: Path) -> None:
     assert violations[0].rule.startswith("R3:")
 
 
+def test_package_star_import_resolves_without_running_code(tmp_path: Path) -> None:
+    _write_module(tmp_path, "lookout/web/__init__.py", "from ..kernel.http import *\n")
+    _write_module(tmp_path, "lookout/kernel/http.py", "raise AssertionError\n")
+    assert [v.imported for v in check_source_tree(tmp_path)] == ["lookout.kernel.http"]
+
+
+def test_relative_import_beyond_root_fails_scan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _write_module(tmp_path, "lookout/web/routes.py", "from ...kernel import http\n")
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--src-root", str(tmp_path)])
+    assert exc_info.value.code == 2
+    assert "lookout.web.routes:1:" in capsys.readouterr().err
+
+
 def test_cli_returns_nonzero_and_reports_to_stderr_on_violation(
     repo_root: Path,
     tmp_path: Path,

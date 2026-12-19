@@ -11,6 +11,7 @@ import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import batched
 from types import MappingProxyType
 from typing import Final, Literal
 
@@ -432,11 +433,9 @@ def _target_build_branches(
         )
         return
 
-    explicit = _target_ids(facets)
     conj = " AND " if has_where else " WHERE "
-    for start in range(0, len(explicit), SQL_CHUNK_SIZE):
-        chunk = explicit[start : start + SQL_CHUNK_SIZE]
-        marks = ",".join("?" for _ in chunk)
+    for chunk in batched(_target_ids(facets), SQL_CHUNK_SIZE, strict=False):
+        marks = ",".join("?" * len(chunk))
         yield (
             f"SELECT 'build:' || b.target_id, b.build_state, COUNT(*) "
             f"{base_tail}{conj}b.target_id IN ({marks}) "

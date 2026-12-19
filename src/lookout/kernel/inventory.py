@@ -13,7 +13,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from itertools import batched
 from types import MappingProxyType
-from typing import Final, Literal
+from typing import Final, Literal, get_args
 
 from lookout.kernel.db import (
     SQL_CHUNK_SIZE,
@@ -27,9 +27,7 @@ from lookout.kernel.evidence import KnownPackageMap
 type CapabilityRelation = Literal["provides", "requires_build", "requires_run"]
 type _FullCapRow = tuple[str, str, str, str | None]
 
-_CAPABILITY_RELATIONS: Final[frozenset[str]] = frozenset(
-    {"provides", "requires_build", "requires_run"}
-)
+_CAPABILITY_RELATIONS: Final[frozenset[str]] = frozenset(get_args(CapabilityRelation.__value__))
 
 
 @dataclass(frozen=True, slots=True)

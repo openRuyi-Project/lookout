@@ -41,6 +41,7 @@ upstream = ["nvchecker==2.22", "jq>=1.8,<2"]
 lookout = "lookout.cli:main"
 
 [dependency-groups]
+contracts = ["schemathesis>=4.10,<5"]
 dev = [
     "djlint>=1.36",
     "hypothesis>=6.115",
@@ -64,7 +65,8 @@ lookout = ["py.typed"]
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers --strict-config --import-mode=importlib"
+markers = ["exhaustive: opt-in finite state sweeps with real storage"]
+addopts = "-ra --strict-markers --strict-config --import-mode=importlib -m 'not exhaustive'"
 xfail_strict = true
 
 [tool.pyright]

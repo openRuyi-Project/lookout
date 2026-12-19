@@ -9,11 +9,13 @@
 import os
 import tomllib
 from dataclasses import FrozenInstanceError, replace
+from itertools import permutations, product
 from pathlib import Path
 
 import pytest
 
 from lookout.config import ConfigError, ResolvedCatalog, load_catalog_dir
+from lookout.config.streams import parse_streams
 
 _MINIMAL_STREAMS = """
 [creek]
@@ -249,30 +251,41 @@ def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> Non
     assert cat_changed_track.tracks["openssl"].fingerprint != cat_a.tracks["openssl"].fingerprint
     assert cat_changed_track.catalog_digest != cat_a.catalog_digest
 
-    two_targets_a = (
+
+def test_target_columns_but_not_field_order_affect_stream_identity(tmp_path: Path) -> None:
+    streams = (
         _MINIMAL_STREAMS
-        + '\n[creek.targets.rva20]\nlabel = "RVA20"\n'
-        + 'repository = "rva20"\narchitecture = "riscv64"\n'
+        + """
+[creek.targets.rva20]
+label = "RVA20"
+repository = "rva20"
+architecture = "riscv64"
+
+[creek.targets.x86_64]
+label = "X86"
+repository = "standard"
+architecture = "x86_64"
+"""
     )
-    two_targets_reordered_fields = (
-        _MINIMAL_STREAMS
-        + '\n[creek.targets.rva20]\narchitecture = "riscv64"\n'
-        + 'repository = "rva20"\nlabel = "RVA20"\n'
-    )
-    two_targets_reordered_columns = _MINIMAL_STREAMS.replace(
-        '[creek.targets.rva23]\nlabel = "RVA23"\nrepository = "riscv64"\narchitecture = "riscv64"',
-        '[creek.targets.rva20]\nlabel = "RVA20"\nrepository = "rva20"\narchitecture = "riscv64"\n\n'
-        '[creek.targets.rva23]\nlabel = "RVA23"\nrepository = "riscv64"\narchitecture = "riscv64"',
-    )
-    cat_cols_a = load_catalog_dir(_write_catalog(tmp_path / "cols_a", streams=two_targets_a))
-    cat_fields_b = load_catalog_dir(
-        _write_catalog(tmp_path / "fields_b", streams=two_targets_reordered_fields)
-    )
-    cat_cols_b = load_catalog_dir(
-        _write_catalog(tmp_path / "cols_b", streams=two_targets_reordered_columns)
-    )
-    assert cat_cols_a.streams["creek"].fingerprint == cat_fields_b.streams["creek"].fingerprint
-    assert cat_cols_a.streams["creek"].fingerprint != cat_cols_b.streams["creek"].fingerprint
+    loaded = load_catalog_dir(_write_catalog(tmp_path, streams=streams)).streams["creek"]
+    assert tuple(loaded.targets) == ("rva23", "rva20", "x86_64")
+
+    # Exhaust all 6 column orders and 6³ field permutations without repeating file I/O.
+    creek = tomllib.loads(streams)["creek"]
+    targets = creek.pop("targets")
+    signatures: dict[tuple[str, ...], str] = {}
+    for order in permutations(targets):
+        variants = (permutations(targets[name].items()) for name in order)
+        for fields in product(*variants):
+            columns = dict(zip(order, map(dict, fields), strict=True))
+            raw = {"creek": {**creek, "targets": columns}}
+            stream = parse_streams(raw, "streams.toml")["creek"]
+            assert tuple(stream.targets) == order
+            reference = signatures.setdefault(order, stream.fingerprint)
+            assert stream.fingerprint == reference
+
+    assert signatures[tuple(loaded.targets)] == loaded.fingerprint
+    assert len(set(signatures.values())) == 6
 
 
 def test_dataclass_replace_recomputes_self_derived_fingerprints(

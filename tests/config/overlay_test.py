@@ -448,52 +448,41 @@ def test_invalid_overlays_are_rejected(overlay_raw: dict[str, Any], match: str) 
         _apply_host_overlay(base, overlay_raw)
 
 
-_PKG_ID_STRATEGY = st.from_regex(r"^[a-z][a-z0-9_-]{1,12}$", fullmatch=True)
+_PKG_NAMES = st.from_regex(r"[a-z][a-z0-9_-]{1,12}", fullmatch=True)
+_NOTES = st.text(alphabet="abc xyzå山0123", max_size=20)
 
 
 @settings(max_examples=50)
 @given(
-    pkg_names=st.lists(_PKG_ID_STRATEGY, min_size=2, max_size=8, unique=True),
-    disabled_flags=st.lists(st.booleans(), min_size=8, max_size=8),
-    notes_list=st.lists(st.text(alphabet="abcdef012345 ", max_size=20), min_size=8, max_size=8),
-    new_notes=st.text(alphabet="xyz987 ", max_size=20),
-    flip_compare=st.booleans(),
+    entries=st.dictionaries(_PKG_NAMES, st.tuples(st.booleans(), _NOTES), min_size=2, max_size=8),
+    new_notes=_NOTES,
 )
 def test_single_package_overlay_never_perturbs_sibling_packages(
-    pkg_names: list[str],
-    disabled_flags: list[bool],
-    notes_list: list[str],
-    new_notes: str,
-    flip_compare: bool,
+    entries: dict[str, tuple[bool, str]], new_notes: str
 ) -> None:
-    base_policies: dict[str, dict[str, Any]] = {}
-    extra_tracks: dict[str, dict[str, Any]] = {}
-    for idx, pkg in enumerate(pkg_names):
-        extra_tracks[pkg] = {"source": "pypi", "pypi": pkg}
-        entry: dict[str, Any] = {"notes": notes_list[idx]}
-        if disabled_flags[idx]:
-            entry["compare"] = False
-        base_policies[pkg] = entry
-
-    base = _build_base_bundle(base_policies, extra_tracks=extra_tracks)
-    target_pkg = pkg_names[0]
-    base_target = base.catalog.packages[target_pkg]
-
-    was_comparing = base_target.shared.comparison_track is not None
-    should_compare = (not was_comparing) if flip_compare else was_comparing
-    next_compare: str | bool = target_pkg if should_compare else False
-    merged, _ = _apply_host_overlay(
-        base,
-        {"packages": {target_pkg: {"compare": next_compare, "notes": new_notes}}},
+    base = _build_base_bundle(
+        {
+            pkg: {"notes": note} if enabled else {"notes": note, "compare": False}
+            for pkg, (enabled, note) in entries.items()
+        },
+        extra_tracks={pkg: {"source": "pypi", "pypi": pkg} for pkg in entries},
     )
+    name = next(iter(entries))
+    enabled, note = entries[name]
+    original = base.catalog.packages[name]
 
-    for pkg_name, base_policy in base.catalog.packages.items():
-        if pkg_name != target_pkg:
-            assert merged.packages[pkg_name] is base_policy
+    # Pair a cosmetic edit and a policy change against the exact same cached base.
+    for compare in (enabled, not enabled):
+        edit = {"compare": name if compare else False, "notes": new_notes}
+        merged, _ = _apply_host_overlay(base, {"packages": {name: edit}})
+        changed = merged.packages[name]
+        assert changed.shared.notes == new_notes
+        assert changed.shared.comparison_track == (name if compare else None)
+        assert (changed.fingerprint != original.fingerprint) == (compare != enabled)
+        assert (merged.catalog_digest != base.catalog.catalog_digest) == (compare != enabled)
+        assert merged.packages.keys() == base.catalog.packages.keys()
+        for sibling in entries.keys() - {name}:
+            assert merged.packages[sibling] is base.catalog.packages[sibling]
 
-    if flip_compare:
-        assert merged.packages[target_pkg].fingerprint != base_target.fingerprint
-        assert merged.catalog_digest != base.catalog.catalog_digest
-    else:
-        assert merged.packages[target_pkg].fingerprint == base_target.fingerprint
-        assert merged.catalog_digest == base.catalog.catalog_digest
+    assert original.shared.notes == note
+    assert original.shared.comparison_track == (name if enabled else None)

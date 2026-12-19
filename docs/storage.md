@@ -253,6 +253,13 @@ SPEC capabilities are declarations visible to the parser in a target macro envir
 They identify candidates for dependency evaluation. They do not include every dependency
 generated from installed files and do not establish repository availability.
 
+Version and PyPI collectors read only the SPEC package name, commit, version
+and source references. The first three must match the inventory snapshot.
+A different packaged version at the same commit invalidates the comparison,
+not the upstream probe. The first pass after this change recomputes affected
+comparisons from cached evidence. This projection does not validate targets
+or history. Use the full SPEC decoder when consuming those fields.
+
 ### OBS status and source evidence
 
 Use `lookout.domains.obs_build.view.read_source_matches(conn, stream, names, now=...)`
@@ -261,6 +268,14 @@ for current answers. It reads a batch in one SQLite snapshot. The stored
 A build fact requires both `obs_api_url` and `obs_project`. Old facts missing the
 service URL fail decoding. Never infer the origin from today's settings. If such
 records exist, [start a new database](#upgrading-a-development-database).
+
+OBS fingerprints include the encoded JSON bytes. Preserve field and target
+order and store each target ID only as its map key. A change to the encoded
+shape can invalidate a whole stream even when no build changed.
+
+OBS XML must use unqualified element names, no DTD, at most 32 levels and at
+most 16 MiB. Unsupported encodings and namespaces are parse errors, not empty
+inventories.
 
 * Status heartbeats renew only the status observation. A missing, stale or mismatched
   project, source index or status cannot certify a current match.
@@ -434,9 +449,12 @@ than the SPEC and candidate inputs used to derive them.
 
 Each nonempty batch shares one synchronous HTTPS client, outside the SQLite
 transactions. Requests do not follow redirects and accept only identity
-encoding, up to 2 MiB. When a cached declaration has an ETag, the next request
+encoding, up to 2 MiB. When a cached declaration has a [usable ETag](architecture.md#outbound-requests), the next request
 uses [If-None-Match](https://docs.pypi.org/api/#caching). A conditional 304
-refreshes the check, not the observation time. A failed check, including 404,
+refreshes the check, not the observation time. It retains the previous tag
+unless a usable replacement arrives. A 200 replaces the validator even if the
+parsed facts are equal. Without a usable tag, the next request is unconditional.
+A failed check, including 404,
 does not extend freshness or prove that a requirement disappeared. Retry after
 5 minutes, doubling up to one hour.
 

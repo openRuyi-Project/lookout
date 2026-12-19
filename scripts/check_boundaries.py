@@ -25,6 +25,7 @@ import ast
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from importlib.util import resolve_name
 from pathlib import Path
 
 _FORBIDDEN_READ_KERNEL_TARGETS = frozenset(
@@ -55,40 +56,26 @@ def module_name_for_path(src_root: Path, py_file: Path) -> str:
     return ".".join(rel_parts)
 
 
-def _resolve_import_from(
-    pkg_parts: list[str],
-    node: ast.ImportFrom,
-) -> list[tuple[int, str]]:
-    """Return line numbers and target names without loading modules."""
-    prefix = node.module or ""
-    if node.level:
-        ascend = node.level - 1
-        if ascend >= len(pkg_parts):
-            return []
-        package = ".".join(pkg_parts[: len(pkg_parts) - ascend])
-        prefix = f"{package}.{prefix}".removesuffix(".")
-
-    if any(alias.name == "*" for alias in node.names):
-        return [(node.lineno, prefix)] if prefix else []
-
-    return [(node.lineno, f"{prefix}.{alias.name}".removeprefix(".")) for alias in node.names]
-
-
 def resolve_imports(
     module_name: str,
     is_package: bool,
     tree: ast.AST,
 ) -> list[tuple[int, str]]:
-    """Extract `(lineno, resolved_target)` pairs for every import in `tree`."""
-    parts = module_name.split(".") if module_name else []
-    pkg_parts = parts if is_package else parts[:-1]
+    """Resolve import edges without importing or running the scanned modules."""
+    package = module_name if is_package else module_name.rpartition(".")[0]
 
     resolved: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             resolved.extend((node.lineno, alias.name) for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            resolved.extend(_resolve_import_from(pkg_parts, node))
+            try:
+                prefix = resolve_name("." * node.level + (node.module or ""), package)
+            except ImportError as err:
+                raise ImportError(f"{module_name}:{node.lineno}: {err}") from err
+            for alias in node.names:
+                target = prefix if alias.name == "*" else f"{prefix}.{alias.name}"
+                resolved.append((node.lineno, target))
     return resolved
 
 
@@ -173,7 +160,7 @@ def check_source_tree(src_root: Path) -> list[BoundaryViolation]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Return 0 for a clean scan, or 1 for violations. Exit with 2 for an invalid root."""
+    """Return 0 for a clean scan, 1 for violations, or 2 for invalid input."""
     parser = argparse.ArgumentParser(
         description="Check architectural import boundaries across the source tree.",
     )
@@ -187,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         violations = check_source_tree(args.src_root)
-    except NotADirectoryError as err:
+    except (NotADirectoryError, ImportError) as err:
         parser.error(str(err))
     if not violations:
         print("Architecture boundaries OK")

@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, cast, get_args
 
 from lookout.kernel._sandbox_linux import (
     MEMORY_LIMIT_BYTES,
@@ -60,10 +60,8 @@ _SHA256_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _RESERVED_TARGET_MACROS: Final[frozenset[str]] = frozenset(
     {"_target", "_target_cpu", "_target_os", "_arch"}
 )
-_CHECK_STATES: Final[frozenset[str]] = frozenset(
-    {"absent", "empty", "comments", "nonempty", "unresolved"}
-)
-_CAP_RELATIONS: Final[frozenset[str]] = frozenset({"provides", "requires_build", "requires_run"})
+_CHECK_STATES: Final[frozenset[str]] = frozenset(get_args(CheckSectionState.__value__))
+_CAP_RELATIONS: Final[frozenset[str]] = frozenset(get_args(RawCapRelation.__value__))
 _PROFILE_ERRORS: Final[frozenset[str]] = frozenset(
     {"native SPEC parse failed", "target architecture mismatch"}
 )

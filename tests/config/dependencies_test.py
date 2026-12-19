@@ -25,10 +25,10 @@ def test_parse_dependencies_validates_packages_and_pep508_keys() -> None:
         "dependencies.toml",
     )
     assert cfg.packages["pypi.torch"] == "python-torch"
-    assert cfg.pep508_environment["sys_platform"] == "linux"
+    assert cfg.pep508_environment == {"sys_platform": "linux", "os_name": "posix"}
 
-    with pytest.raises(ConfigError):
-        parse_dependencies({"environments": {"pep508": {"extra": ""}}}, "dependencies.toml")
+    with pytest.raises(ConfigError, match="unknown configuration keys: extra"):
+        parse_dependencies({"environments": {"pep508": {"extra": "dev"}}}, "dependencies.toml")
 
     with pytest.raises(ConfigError):
         parse_dependencies({"bogus": {}}, "dependencies.toml")

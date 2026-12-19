@@ -23,21 +23,6 @@ from lookout.config._common import (
 
 _TOP_KEYS: Final[frozenset[str]] = frozenset({"packages", "environments"})
 _ENV_KEYS: Final[frozenset[str]] = frozenset({"pep508"})
-_PEP508_ENV_VARS: Final[frozenset[str]] = frozenset(
-    {
-        "os_name",
-        "sys_platform",
-        "platform_machine",
-        "platform_python_implementation",
-        "platform_release",
-        "platform_system",
-        "platform_version",
-        "python_version",
-        "python_full_version",
-        "implementation_name",
-        "implementation_version",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +82,12 @@ def parse_dependencies(raw: Mapping[str, Any], source: Path | str) -> Dependency
         raw_envs = require_table(raw["environments"], f"{ctx}: environments")
         reject_unknown_keys(raw_envs, _ENV_KEYS, f"{ctx}: environments")
         if "pep508" in raw_envs:
+            from packaging.markers import Environment
+
+            # Only the vocabulary is shared. Host defaults are not target evidence.
+            keys = Environment.__required_keys__ | Environment.__optional_keys__
             raw_pep = require_table(raw_envs["pep508"], f"{ctx}: environments.pep508")
-            reject_unknown_keys(raw_pep, _PEP508_ENV_VARS, f"{ctx}: environments.pep508")
+            reject_unknown_keys(raw_pep, keys, f"{ctx}: environments.pep508")
             for env_key, env_val in raw_pep.items():
                 pep508[env_key] = require_trimmed_str(
                     env_val, f"{ctx}: environments.pep508.{env_key}"
