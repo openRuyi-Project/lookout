@@ -8,10 +8,10 @@
 Description=openRuyi Lookout NextGen bounded %i release checks
 
 [Timer]
-OnActiveSec=2min
-OnUnitInactiveSec=5min
-RandomizedDelaySec=45s
-AccuracySec=5s
+# Render an instance-specific minute slot before installing. No catch-up herd.
+OnCalendar=*-*-* *:@SLOT@:15 UTC
+RandomizedDelaySec=5s
+AccuracySec=1s
 Unit=lookout-ng-monitor@%i.service
 
 [Install]

@@ -24,6 +24,7 @@ etcd = {monitors = {eol = {product = "etcd", cycle_parts = 2}}}
 expat = {monitors = {security = {vendor = "libexpat_project", product = "libexpat"}}}
 ffmpeg = {monitors = {security = {vendor = "ffmpeg", product = "ffmpeg"}, eol = {product = "ffmpeg", cycle_parts = 2}}}
 firefox = {monitors = {security = {vendor = "mozilla", product = "firefox"}, eol = {product = "firefox", cycle_parts = 1}}}
+flex = {monitors = {security = {ecosystem = "GIT", name = "https://github.com/westes/flex", tag_prefix = "v"}}}
 fonts-fontawesome = {monitors = {eol = {product = "font-awesome", cycle_parts = 1}}}
 gcc16 = {track_label = "16.x"}
 git = {monitors = {security = {vendor = "git-scm", product = "git"}}}
@@ -78,6 +79,7 @@ kwayland6 = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 kwin = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 layer-shell-qt = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 libarchive = {monitors = {security = {vendor = "libarchive", product = "libarchive"}}}
+libdisplay-info = {monitors = {security = {ecosystem = "GIT", name = "https://gitlab.freedesktop.org/emersion/libdisplay-info"}}}
 libiberty = {track_label = "16.x"}
 libjpeg-turbo = {monitors = {security = {vendor = "libjpeg-turbo", product = "libjpeg-turbo"}}}
 libkscreen = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
@@ -87,11 +89,12 @@ libpng = {monitors = {security = {vendor = "libpng", product = "libpng"}}}
 libssh = {monitors = {security = {vendor = "libssh", product = "libssh"}}}
 libssh2 = {monitors = {security = {vendor = "libssh2", product = "libssh2"}}}
 libtiff = {monitors = {security = {vendor = "libtiff", product = "libtiff"}}}
+libvorbis = {monitors = {security = {ecosystem = "GIT", name = "https://github.com/xiph/vorbis", tag_prefix = "v"}}}
 libxml2 = {monitors = {security = {vendor = "xmlsoft", product = "libxml2"}}}
 linux = {monitors = {security = {vendor = "linux", product = "linux_kernel", part = "o"}, eol = {product = "linux", cycle_parts = 2}}}
 linux-headers = {monitors = {eol = {product = "linux", cycle_parts = 2}}}
 linux-lts = {monitors = {security = {vendor = "linux", product = "linux_kernel", part = "o"}, eol = {product = "linux", cycle_parts = 2}}}
-linux-lts-kmhv2 = {monitors = {eol = {product = "linux", cycle_parts = 2}, rpm_spec = {local_sources = ["series"]}}}
+linux-lts-kmhv2 = {monitors = {security = {vendor = "linux", product = "linux_kernel", part = "o"}, eol = {product = "linux", cycle_parts = 2}, rpm_spec = {local_sources = ["series"]}}}
 lua = {monitors = {security = {vendor = "lua", product = "lua"}, eol = {product = "lua", cycle_parts = 2}}}
 mariadb = {monitors = {security = {vendor = "mariadb", product = "mariadb"}, eol = {product = "mariadb", cycle_parts = 2}}}
 memcached = {monitors = {security = {vendor = "memcached", product = "memcached"}, eol = {product = "memcached", cycle_parts = 2}}}
@@ -100,12 +103,16 @@ mkosi = {compare = "mkosi@commits", watch = ["mkosi"]}
 moby = {monitors = {eol = {product = "docker-engine", cycle_parts = 1}}}
 nginx = {monitors = {security = {vendor = "f5", product = "nginx"}, eol = {product = "nginx", cycle_parts = 2}}}
 nodejs = {monitors = {security = {vendor = "nodejs", product = "node.js"}, eol = {product = "nodejs", cycle_parts = 1}}}
+olm = {monitors = {security = {ecosystem = "GIT", name = "https://gitlab.matrix.org/matrix-org/olm"}}}
 oniguruma = {monitors = {eol = {product = "oniguruma", cycle_parts = 1}}}
+openjpeg = {monitors = {security = {ecosystem = "GIT", name = "https://github.com/uclouvain/openjpeg", tag_prefix = "v"}}}
 openvpn = {monitors = {eol = {product = "openvpn", cycle_parts = 2}}}
 pam = {monitors = {rpm_spec = {local_sources = ["macros.pam"]}}}
 pcre2 = {monitors = {security = {vendor = "pcre", product = "pcre2"}}}
 perl = {monitors = {security = {vendor = "perl", product = "perl"}, eol = {product = "perl", cycle_parts = 2}}}
+perl-DateTime = {monitors = {upstream_requirements = {current = true}}}
 php = {monitors = {security = {vendor = "php", product = "php"}, eol = {product = "php", cycle_parts = 2}}}
+pipewire = {monitors = {security = {ecosystem = "GIT", name = "https://gitlab.freedesktop.org/pipewire/pipewire"}}}
 plasma-activities = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 plasma-activities-stats = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 plasma-desktop = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
@@ -120,6 +127,7 @@ plasma-workspace = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}
 plasma5support = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 podman = {monitors = {eol = {product = "podman", cycle_parts = 2}}}
 polkit-kde-agent-1 = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
+poppler = {monitors = {security = {ecosystem = "GIT", name = "https://gitlab.freedesktop.org/poppler/poppler", tag_prefix = "poppler-"}}}
 postfix = {monitors = {security = {vendor = "postfix", product = "postfix"}, eol = {product = "postfix", cycle_parts = 2}}}
 postgresql = {monitors = {security = {vendor = "postgresql", product = "postgresql"}, eol = {product = "postgresql", cycle_parts = 1}}}
 powerdevil = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
@@ -170,6 +178,7 @@ qt6-qtwebengine = {monitors = {eol = {product = "qt", cycle_parts = 2}}}
 qt6-qtwebsockets = {monitors = {eol = {product = "qt", cycle_parts = 2}}}
 qt6-qtwebview = {monitors = {eol = {product = "qt", cycle_parts = 2}}}
 rapidjson = {compare = false, watch = ["rapidjson"]}
+rsyslog = {monitors = {security = {vendor = "rsyslog", product = "rsyslog"}}}
 ruby = {monitors = {security = {vendor = "ruby-lang", product = "ruby"}, eol = {product = "ruby", cycle_parts = 2}}}
 rust = {monitors = {security = {vendor = "rust-lang", product = "rust"}, eol = {product = "rust", cycle_parts = 2}}}
 "rust-arwen-0.0.5" = {track_label = "0.0.5"}
@@ -186,8 +195,10 @@ sddm-kcm = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 shim = {compare = "shim@commits", watch = ["shim"]}
 sqlite = {monitors = {eol = {product = "sqlite", cycle_parts = 1}, security = {vendor = "sqlite", product = "sqlite"}}}
 systemsettings = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
-valkey = {monitors = {eol = {product = "valkey", cycle_parts = 2}}}
+universal-ctags = {monitors = {security = {ecosystem = "GIT", name = "https://github.com/universal-ctags/ctags", tag_prefix = "v"}}}
+valkey = {monitors = {security = {vendor = "lfprojects", product = "valkey"}, eol = {product = "valkey", cycle_parts = 2}}}
 xdg-desktop-portal-kde = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
+zchunk = {monitors = {security = {ecosystem = "GIT", name = "https://github.com/zchunk/zchunk"}}}
 zfs = {monitors = {eol = {product = "openzfs", cycle_parts = 2}}}
 
 [openssl]

@@ -450,6 +450,39 @@ def _signal(state: str, **overrides: Any) -> rec.Row:
     }
 
 
+_PR = ["https://github.com/demo/repo/pull/1", "PR #1 · changed path"]
+_ISSUE = ["https://github.com/demo/repo/issues/2", "Issue #2 · title"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "fact", "expected"),
+    [
+        (["PR"], _signal("active", details=_ISSUE), "different_github_kinds"),
+        (["Issue"], _signal("active", details=_PR + _ISSUE), "different_github_kinds"),
+        (["PR", "Issue"], _signal("active", details=_PR), "different_github_kinds"),
+        (["PR", "Issue"], _signal("active", details=_ISSUE + _PR + _PR), "both_signal"),
+        ([], _signal("active", details=_ISSUE), "ng_only_signal"),
+        (["PR"], _signal("active"), "missing_github_links"),
+        (["PR"], _signal("active", details=_PR + [_ISSUE[0]]), "missing_github_links"),
+        (["PR"], _signal("active", details=["invalid", "PR #1"]), "missing_github_links"),
+        (["PR"], _signal("active", details=_PR, is_stale=True), "ng_unavailable"),
+    ],
+)
+def test_github_compares_current_link_kinds(
+    evidence: Evidence, labels: list[str], fact: rec.Row, expected: str
+) -> None:
+    old, ng, _ = evidence
+    old.packages["demo"]["monitors"]["github"] = _legacy_check(*labels)
+    ng.monitoring["demo"] = {"github": fact}
+    report = rec.monitor_report(old, ng)
+    assert report["review"][0]["signals"]["github"]["outcome"] == expected
+    stats = report["domains"]["github"]
+    assert stats["both_signal"] == int(expected == "both_signal")
+    assert stats["both_clear"] == stats["legacy_only_signal"] == 0
+    assert stats["ng_only_signal"] == int(expected == "ng_only_signal")
+    assert stats["exclusions"] == ({} if expected.endswith("_signal") else {expected: 1})
+
+
 def test_monitor_comparison_is_bidirectional_and_ranks_kev_first(evidence: Evidence) -> None:
     old, ng, _ = evidence
     old.packages["demo"]["monitors"].update(

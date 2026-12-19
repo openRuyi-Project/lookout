@@ -22,7 +22,7 @@ from urllib.parse import quote, urlencode
 import httpx2
 
 from lookout.config import CatalogManager, ConfigError, StreamConfig
-from lookout.domains.monitoring.models import REVIEW_STATES
+from lookout.domains.monitoring.models import REVIEW_STATES, github_link
 from lookout.domains.upstream_version.models import (
     is_commit_hash,
     parse_semver,
@@ -527,9 +527,21 @@ def _untracked_release(monitor: Row, current: str | None) -> Row | None:
     return release if key == (archive.ecosystem, archive.name, archive.version) else None
 
 
-def _signal_basis(domain: str, monitors: Row, fact: Row) -> str:
+def _github_basis(labels: list[str], details: Sequence[object] | None) -> str:
+    # Legacy exports have counts by kind, not item IDs. NG emits (URL, description) pairs.
+    if not details or len(details) % 2:
+        return "missing_github_links"
+    kinds: set[str] = set()
+    for link in details[::2]:
+        if not isinstance(link, str) or not (kind := github_link(link)):
+            return "missing_github_links"
+        kinds.add("PR" if kind == "pull" else "Issue")
+    return "different_github_kinds" if labels and set(labels) != kinds else ""
+
+
+def _signal_basis(domain: str, monitors: Row, labels: list[str], fact: Row) -> str:
     if domain == "github":
-        return ""
+        return _github_basis(labels, fact.get("details"))
     old = _observed(monitors, "source").get("version")
     if not old or old != fact.get("packaged_version"):
         return "different_or_missing_spec"
@@ -602,7 +614,7 @@ def monitor_report(old: Snapshot, ng: Snapshot) -> Row:
             elif after not in ("signal", "clear"):
                 outcome = "ng_" + after
             else:
-                outcome = _signal_basis(domain, monitors, fact)
+                outcome = _signal_basis(domain, monitors, labels, fact)
             if outcome:
                 excluded[outcome] += 1
             else:

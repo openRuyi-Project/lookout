@@ -62,6 +62,7 @@ it is not a frozen repository. Preserve the image for exact rollback.
 ```sh
 cd "$HOME/lookout-ng"
 set -o pipefail
+test -z "$(git status --porcelain)" || { echo 'commit the reviewed tree before building' >&2; exit 1; }
 REV=$(git rev-parse --verify HEAD)
 BUILD=$(mktemp -d)
 trap 'rm -rf -- "$BUILD"' EXIT
@@ -82,6 +83,7 @@ podman build --build-arg "FEDORA_IMAGE=registry.fedoraproject.org/fedora@$BASE" 
   --build-arg "SOURCE_REVISION=$REV" -t "localhost/openruyi-lookout-ng:$REV" "$BUILD"
 IMAGE=$(podman image inspect --format '{{.Id}}' "localhost/openruyi-lookout-ng:$REV")
 [[ $IMAGE =~ ^[0-9a-f]{64}$ ]]
+test "$(podman image inspect --format '{{index .Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$REV"
 printf '%s %s\n' "$REV" "$IMAGE" > "$ROOT/build-$REV.txt"
 podman run --pull=never --rm --network=none "$IMAGE" cat /app/rpm-manifest.txt > "$INPUTS/$IMAGE.rpms"
 sha256sum "$INPUTS/runtime.lock" "$INPUTS/$IMAGE.rpms"
@@ -213,7 +215,7 @@ Review `only_in_legacy`, `only_in_ng`, `target_coord_mismatches`, `not_comparabl
 
 Reconciliation checks status against a single unfiltered `/api/v1/worklist?monitoring=true`, then checks detail revisions and publication. A mismatch discards the attempt; repeated drift aborts. A matching stream, inventory HEAD and packaged version allow a release comparison (`source_basis.same_inventory`); they do not prove identical package evaluations. Keep `spec_commit` differences. Git tracks compare repository, branch and packaged commit first, then `git_commit` and finally `git_relation` for equal tips. Zero comparable rows are **no evidence**, not agreement. Never advance the timer while reviewing a moving snapshot.
 
-Only after both passes, reconciliation, restore drill and explicit approval, install the Web auto-start drop-in and enable the **timers only**. [Quadlet generates transient services](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html); do not enable a generated service with systemctl.
+Only for the shadow trial, after both passes, reconciliation, restore drill and explicit approval, install the Web auto-start drop-in and enable the **timers only**. [Quadlet generates transient services](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html); do not enable a generated service with systemctl.
 
 ```sh
 mkdir -p "$Q/lookout-ng-web.container.d"
@@ -253,17 +255,74 @@ sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|@MONITOR_ROOT@|$ROOT/exp-monitors|g" \
   "$BUILD/deploy/optional/lookout-ng-monitor@.container" > "$BUILD/lookout-ng-monitor@.container"
 ```
 
-After review, install the rendered container template and the optional timer
-template in the user Quadlet and systemd directories, respectively. Verify the
-generated unit with Quadlet dry-run. Exercise the **service** manually first,
-e.g. `lookout-ng-monitor@registry.service`. Valid instances: registry, security,
-github, eol, license, ecosystems. Check request counts, warm replay, expired
+After review, install the rendered container template in the user Quadlet
+directory. Verify with Quadlet dry-run. Exercise each **service** manually
+first, e.g. `lookout-ng-monitor@registry.service`. Use the stream's published
+catalog, not a separate trial DB, when preparing a full shadow window.
+Check request counts, warm replay, expired
 inputs and writer contention. Exit 75 skips an occupied writer; 1 requires
 review, even when HTTP cache warm-up made progress. A completed scan must
 fit the cache lifetime and provider quota: if progress stalls, narrow the
 selection or adjust the measured budget, not the correctness checks.
 
-Only after explicit sign-off schedule the corresponding instance, e.g.
-`lookout-ng-monitor@registry.timer`. Stagger checks, verify OBS freshness and
-actual progress. Stop these timers with the full collector: no release
-check can renew the SPEC inventory. Never point a trial at the live data path.
+The default three timers do **not** renew optional checks. After approval
+for a specific DB, render a separate timer for each reviewed instance.
+Use the same image, data directory and effective catalog across these units.
+The example above points at a disposable **experiment**, not the shadow DB.
+Never mount the production data directory. Render to staging only:
+
+```sh
+for pair in eol:00/10 kev:01/10 security:02/10 registry:03/10 \
+            github:04/5 license:06/10 ecosystems:07/10; do
+  check=${pair%:*}
+  slot=${pair#*:}
+  systemd-analyze calendar "*-*-* *:$slot:15 UTC"
+  sed "s|@SLOT@|$slot|" "$BUILD/deploy/optional/lookout-ng-monitor@.timer" \
+    > "$BUILD/lookout-ng-monitor@$check.timer"
+done
+```
+
+Install the rendered instances (not the timer template) in the user systemd
+directory. Check the next firings before enabling any. These [calendar
+slots](https://man7.org/linux/man-pages/man7/systemd.time.7.html) repeat every
+ten minutes (five for GitHub so an interrupted scan can resume before the
+ten-minute issue cache expires), leave headroom around each 30-second HTTP
+budget and refresh EOL just after UTC midnight. They are not lock reservations. Review exit codes
+and completed JSON reports: exit 75 is a skipped tick even if systemd treats it
+as success. Stop optional timers and OBS if full collection stops. Do not
+extend evidence deadlines to hide missed refreshes.
+
+## 6. Measure the shadow window before cutover
+
+Record the actual image IDs of the running Web and writer units, full preflight,
+catalog digest, stream fingerprint and raw reports under one candidate directory.
+Restart the window after a change. Record a raw `/api/v1/status?stream=creek`
+JSON file every two minutes for at least 24 hours, in UTC timestamp order.
+Keep the first and last samples fresh. Review in a project environment on the
+**analysis** machine (not the service container):
+
+```sh
+PYTHONPATH="$PWD/src:$PWD" .venv/bin/python scripts/shadow_soak.py \
+  --preflight "$RUN_DIR/preflight-container-full.json" "$RUN_DIR"/status-*.json
+```
+
+Exit 2 means invalid input. Exit 1 lists blockers, including gaps over five
+minutes, changed rules, revision regression, missing domains, a domain with
+no renewed success, or stale/incomplete SPEC or OBS coverage. Any other stale
+observations must recover within 15 minutes of the last fresh sample. No
+package errors are accepted by default: pass `--max-error-packages N` only
+for a documented, reviewed baseline and verify the error identities separately.
+Check `min_active` against expected per-domain coverage; most release checks
+apply to subsets. Keep the original files: the gate cannot see between samples.
+
+Exit 0 is **only** the sampled health gate. Status cannot verify an image ID,
+individual findings, KEV freshness or scan completeness. Before routing traffic:
+
+* Inspect `/api/v1/kev?stream=creek` (current feed, version and check/expiry
+  times) and `/api/v1/security?stream=creek` (coverage counts and missing
+  records). Recheck known KEV positives, withdrawals and license changes.
+* Require a complete GitHub scan with no deferred packages. Review source
+  failures, explicit ecosystem checks and any exceptions, not just timer status.
+* Repeat same-window comparison and the isolated restore drill. Rehearse
+  switching back to the previous endpoint. Keep the previous instance intact
+  until a human signs off.
