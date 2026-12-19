@@ -10,7 +10,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from packaging.version import Version
@@ -21,7 +21,7 @@ from lookout.domains.upstream_version.models import (
     semver_sort_key,
 )
 
-from .models import Fetch, FetchError, FetchPool, Finding, Subject, monitor_disabled
+from .models import Fetch, FetchError, FetchPool, Finding, Subject, mapped_package, monitor_disabled
 
 _DOMAIN = "ecosystem_requires"
 _INVALID = (ValueError, TypeError, KeyError, IndexError, RecursionError)
@@ -242,10 +242,15 @@ class _Packages:
     distributions: Mapping[str, list[Subject]]
     fetch: Fetch
     used: dict[str, str] = field(default_factory=dict[str, str])
+    bindings: dict[str, str | None] = field(default_factory=dict[str, str | None])
+
+    def binding(self, s: Subject, key: str) -> str | None:
+        self.bindings[key] = mapped_package(key, s.mappings)
+        return self.bindings[key]
 
     def tool(self, s: Subject, tool: str) -> str | None:
-        name = s.mappings.get(tool, tool)
-        if version := s.versions.get(name):
+        name = self.binding(s, tool)
+        if name and (version := s.versions.get(name)):
             self.used[name] = version
             return version
         return None
@@ -254,12 +259,12 @@ class _Packages:
         if module == "perl":
             return self.tool(s, "perl")
         key = "cpanmodule." + module.lower().replace("::", ".")
-        owner = self.inventory.get(s.mappings[key]) if key in s.mappings else None
-        if key not in s.mappings:
+        if name := self.binding(s, key):
+            owner = self.inventory.get(name)
+        else:
             # A name match only selects where to look. The manifest must prove the module.
             candidates = self.distributions.get(module.replace("::", "-"), [])
-            if len(candidates) == 1:
-                owner = candidates[0]
+            owner = candidates[0] if len(candidates) == 1 else None
         if owner is None or owner.ecosystem != "CPAN" or not owner.project:
             return None
         self.used[owner.name] = owner.rpm_version or owner.version
@@ -352,6 +357,18 @@ def _compare(s: Subject, project: str, packages: _Packages) -> Finding:
     )
 
 
+def requirements_scope(s: Subject, *, explicit: bool) -> Literal["check", "skip", "inactive"]:
+    """An unscheduled current-only check cannot withdraw a sampled observation."""
+    if (
+        s.ecosystem not in {"Go", "CPAN"} or not s.version or not s.project
+        or monitor_disabled(_DOMAIN, s.disabled)
+    ):
+        return "inactive"
+    if explicit or s.candidate or "upstream_requirements" in s.monitors:
+        return "check"
+    return "skip"
+
+
 def _check(
     s: Subject, packages: _Packages, fetch_withdrawal: Fetch, explicit: bool
 ) -> tuple[Finding, ...]:
@@ -359,9 +376,7 @@ def _check(
     if not s.project:
         return ()
     withdrawal = s.ecosystem == "Go" and "yanked" not in s.disabled
-    requirements = (
-        s.candidate or explicit or "upstream_requirements" in s.monitors
-    ) and not monitor_disabled(_DOMAIN, s.disabled)
+    requirements = requirements_scope(s, explicit=explicit) == "check"
     if s.ecosystem == "Go" and s.go_module and s.go_module != s.project:
         return tuple(
             Finding(domain, "unknown", "SPEC and upstream Go module disagree")
@@ -377,5 +392,11 @@ def _check(
             result.append(Finding("yanked", "unknown", "Go withdrawal evidence unavailable"))
     if requirements:
         assessment = _compare(s, s.project, packages)
-        result.append(replace(assessment, providers=tuple(sorted(packages.used.items()))))
+        result.append(
+            replace(
+                assessment,
+                providers=tuple(sorted(packages.used.items())),
+                bindings=tuple(sorted(packages.bindings.items())) or None,
+            )
+        )
     return tuple(result)

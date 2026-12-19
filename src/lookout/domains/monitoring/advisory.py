@@ -20,6 +20,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 from lookout.domains.upstream_requirements.models import public_pypi_version
 from lookout.domains.upstream_version.models import is_commit_hash, parse_semver, semver_sort_key
 
+from .kev import KEV_URL, CveId, parse_catalog
 from .models import (
     AdvisoryEvidence,
     BudgetReached,
@@ -77,15 +78,42 @@ class _Batch(BaseModel):
     results: list[Any]
 
 
+_PUBLIC_REPO = re.compile(
+    r"https://(?:github[.]com|gitlab[.](?:freedesktop|matrix)[.]org)"
+    r"(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}){2}"
+)
+
+
+def _reviewed_tag(s: Subject, policy: Mapping[str, Any]) -> _Key | None:
+    repo, prefix = policy.get("name"), policy.get("tag_prefix", "")
+    if (
+        policy.keys() - {"ecosystem", "name", "tag_prefix"}
+        or not isinstance(repo, str) or not _PUBLIC_REPO.fullmatch(repo)
+        or not isinstance(prefix, str)
+        or not re.fullmatch(r"(?:[A-Za-z][A-Za-z_-]{0,30}-)?v?", prefix)
+        or not s.rpm_version or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){1,3}", s.rpm_version)
+    ):
+        return None
+    tag = prefix + s.rpm_version
+    if s.ecosystem == "GIT":
+        if (s.project, s.version) != (repo, tag):
+            return None
+    elif s.ecosystem or s.source_repository != repo:
+        return None
+    return "GIT", repo, tag
+
+
 def _subject_key(s: Subject, policy: Mapping[str, Any]) -> _Key | None:
+    if is_commit_hash(s.source_commit):
+        return ("commit", "", str(s.source_commit))
+    if policy.get("ecosystem") == "GIT":
+        return _reviewed_tag(s, policy)
     if policy and set(policy) != {"ecosystem", "name"}:
         return None
     eco, name = policy.get("ecosystem", s.ecosystem), policy.get("name", s.project)
-    if is_commit_hash(s.source_commit):
-        return ("commit", "", str(s.source_commit))
     if not isinstance(name, str) or not name or not isinstance(eco, str):
         return None
-    if eco == "GIT" and not policy:
+    if eco == "GIT":
         return eco, name, s.version
     version = (s.rpm_version or s.version) if policy else s.version
     if eco == "PyPI":
@@ -324,11 +352,8 @@ class _Node(BaseModel):
         )
 
 
-_CveId = Annotated[str, Field(pattern=r"^CVE-[0-9]{4}-[0-9]{4,}$")]
-
-
 class _Cve(BaseModel):
-    id: _CveId
+    id: CveId
     vulnStatus: str
     configurations: list[_Node] = Field(default_factory=lambda: list[_Node]())
     references: list[dict[str, Any]] = Field(default_factory=list[dict[str, Any]])
@@ -412,13 +437,16 @@ def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Fi
     for subject in subjects:
         if "security" in subject.disabled:
             continue
+        provider = subject.security_provider
+        if provider is None:
+            continue
         cfg = subject.monitors.get("security", {})
-        if "vendor" in cfg or "product" in cfg:
+        if provider == "NVD":
             read = pool.for_signals((subject.name, "security"))
             yield subject.name, _nvd(subject, cfg, read)
         elif key := _subject_key(subject, cfg):
             grouped[key].append(subject)
-        elif cfg or subject.ecosystem in ("crates.io", "PyPI", "Go", "npm"):
+        else:
             yield subject.name, Finding("security", "unknown", "No exact release or commit")
 
     def reader(keys: Iterable[_Key]) -> Fetch:
@@ -431,15 +459,6 @@ def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Fi
                 yield s.name, _finding(s, key, complete[key]) if key in complete else _ERROR
 
 
-class _KnownExploit(BaseModel):
-    cveID: _CveId
-
-
-class _Catalog(BaseModel):
-    count: int = Field(gt=0)
-    vulnerabilities: list[_KnownExploit]
-
-
 def prioritize(findings: dict[str, Finding], pool: FetchPool) -> dict[str, Finding]:
     """One public feed for the batch. A missing priority signal cannot erase a match."""
     candidates = {
@@ -449,18 +468,12 @@ def prioritize(findings: dict[str, Finding], pool: FetchPool) -> dict[str, Findi
     }
     if not any(candidates.values()):
         return findings
-    fetch = pool.for_signals(*((name, "security") for name, ids in candidates.items() if ids))
+    # The feed ranks leads. Its expiry does not invalidate the OSV/NVD evidence.
     try:
-        raw = fetch(
-            "https://raw.githubusercontent.com/cisagov/kev-data/main/"
-            "known_exploited_vulnerabilities.json"
-        )
-        catalog = _Catalog.model_validate_json(raw, strict=True)
+        catalog = parse_catalog(pool.for_signals()(KEV_URL))
     except ValueError, FetchError, BudgetReached:
         return findings
-    known = {item.cveID for item in catalog.vulnerabilities}
-    if len(known) != catalog.count:
-        return findings
+    known = {item.cve_id for item in catalog.vulnerabilities}
     return findings | {
         name: replace(findings[name], kev_ids=tuple(sorted(ids & known)))
         for name, ids in candidates.items()

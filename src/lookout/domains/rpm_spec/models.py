@@ -252,6 +252,7 @@ class SourceIdentity:
     spec_commit: str
     version: str | None
     sources: tuple[SpecFileRef, ...]
+    url: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name or not self.spec_commit:

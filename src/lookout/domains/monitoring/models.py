@@ -7,12 +7,20 @@
 
 """Verified current identity and evidence shared by independent release checks."""
 
+import hashlib
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeGuard
 
 from lookout.config import canonical_digest
+
+
+def resource_key(host: str, url: str, body: dict[str, Any] | None = None) -> str:
+    """HTTP evidence identity shared by the writer and offline reports."""
+    request = json.dumps([url, body], sort_keys=True).encode()
+    return f"{host}:{hashlib.sha256(request).hexdigest()}"
 
 
 class BudgetReached(RuntimeError):
@@ -53,6 +61,27 @@ class Subject:
     sources: tuple[str, ...] = ()
     source_commit: str | None = None
     source_repository: str | None = None
+
+    @property
+    def security_provider(self) -> str | None:
+        """Route a subject, not a claim that the provider has been queried."""
+        rule = self.monitors.get("security", {})
+        if "vendor" in rule or "product" in rule:
+            return "NVD"
+        automatic = self.ecosystem in ("GIT", "crates.io", "PyPI", "Go", "npm")
+        if rule or self.source_commit or automatic:
+            return "OSV"
+        return None
+
+
+_GITHUB = re.compile(
+    r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*/(pull|issues)/[1-9][0-9]*"
+)
+
+
+def github_link(value: str) -> str | None:
+    match = _GITHUB.fullmatch(value)
+    return match[1] if match else None
 
 
 _ADVISORY_URL = re.compile(
@@ -97,6 +126,22 @@ class Finding:
     advisories: tuple[AdvisoryEvidence, ...] | None = None
     # Local RPM versions justify the decision independently of the upstream manifest.
     providers: tuple[tuple[str, str], ...] = ()
+    # A remap can displace a provider without changing its installed version.
+    bindings: tuple[tuple[str, str | None], ...] | None = None
+
+    @property
+    def uses_spec(self) -> bool:
+        # The stream already pins its Git repository and branch. PRs follow package names.
+        return self.domain != "github"
+
+    def bindings_current(self, mappings: Mapping[str, str]) -> bool:
+        if not self.bindings:
+            return not self.providers  # Older evidence cannot prove which mapping it used.
+        return all(mapped_package(key, mappings) == name for key, name in self.bindings)
+
+
+def mapped_package(key: str, mappings: Mapping[str, str]) -> str | None:
+    return mappings.get(key, key if key in {"go", "perl"} else None)
 
 
 def rule_fingerprint(domain: str, monitors: Mapping[str, Mapping[str, Any]]) -> str | None:

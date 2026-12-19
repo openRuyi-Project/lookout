@@ -136,7 +136,11 @@ def test_perl_module_version_is_not_the_owner_distribution_version() -> None:
     assert set(result) == {target.name}
     assert result[target.name][0].state == "blocked"
     assert result[target.name][0].providers == (("owner", "99.1"), ("perl", "5.32.0"))
-    assert "current 2.4: error" in result[target.name][0].summary
+    verdict = result[target.name][0]
+    assert verdict.bindings_current(target.mappings)
+    assert not verdict.bindings_current({"cpanmodule.some.pkg": "other"})
+    assert not verdict.bindings_current({**target.mappings, "perl": "perl-next"})
+    assert "current 2.4: error" in verdict.summary
     fixture.records["X@2.4"] = _release(
         "X", "2.4", prereqs={"runtime": {"requires": {"Some::Pkg": "1.03"}}}
     )
@@ -167,6 +171,7 @@ def test_unverified_cpan_provider_does_not_mask_blocked_prerequisite() -> None:
     ]
     assert blocked.state == "blocked"
     assert blocked.providers == (("owner", "99.1"), ("perl-other", "1.0"))
+    assert not blocked.bindings_current({**target.mappings, "cpanmodule.other.mod": "new"})
     assert any("Other::Mod requires 1.0: unknown (unknown)" in d for d in blocked.details)
     fixture.records["Bundle@99.1"] = _release(
         "Bundle", "99.1", provides={"Some::Pkg": {"version": "1.020001"}}

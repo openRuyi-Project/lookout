@@ -310,14 +310,15 @@ def test_git_tag_key_and_kev_prioritization_are_independent_of_build_diagnosis()
     assert fetch.calls[0][1] == {
         "queries": [{"package": {"ecosystem": "GIT", "name": repo}, "version": "v1.2"}]
     }
-    rows = [{"cveID": _CVE}]
-    feed = Replay({"count": 1, "vulnerabilities": rows})
+    rows = [dict(cveID=_CVE, vendorProject="org", product="demo", dateAdded="2026-01-01")]
+    catalog = dict(catalogVersion="1", count=1, vulnerabilities=rows)
+    feed = Replay(catalog)
     ranked = advisory.prioritize(findings | {"copy": findings["app"]}, feed)
     assert len(feed.calls) == 1
     assert ranked["copy"].kev_ids == ranked["app"].kev_ids == (_CVE,)
     assert ranked["app"].state == "advisory"
     assert advisory.prioritize(findings, Replay(None)) == findings
-    assert advisory.prioritize(findings, Replay({"count": 2, "vulnerabilities": rows})) == findings
+    assert advisory.prioritize(findings, Replay(catalog | {"count": 2})) == findings
 
     assert advisory.prioritize(findings, Replay(BudgetReached()))["app"].kev_ids is None
     clean = _check([pkg], Replay({"results": [{}]}))

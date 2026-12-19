@@ -6,12 +6,14 @@
 
 """Read a single published inventory. A missing release track does not erase Source0."""
 
+import json
 import sqlite3
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from lookout.config import PackagePolicy, ResolvedCatalog, VersionTrack
 from lookout.domains.rpm_spec.models import (
+    SourceIdentity,
     SpecFact,
     TargetSpecSummary,
     decode_spec_fact,
@@ -26,7 +28,7 @@ from lookout.domains.upstream_version.models import (
 )
 from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
 
-from .models import Subject
+from .models import Subject, mapped_package
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +77,9 @@ def _source(row: sqlite3.Row) -> SpecFact | None:
     return None
 
 
-def _identify(base: Subject, spec: SpecFact, track: VersionTrack | None) -> tuple[Subject, str]:
+def identify_source(
+    base: Subject, spec: SpecFact | SourceIdentity, track: VersionTrack | None
+) -> tuple[Subject, str]:
     binding = track_registry_identity(track.source, track.options) if track else None
     release, conflict = resolve_source_release(spec, binding)
     if release:
@@ -86,7 +90,8 @@ def _identify(base: Subject, spec: SpecFact, track: VersionTrack | None) -> tupl
             version=release.version,
             source_url=release.url,
         ), ("source0_track_conflict" if conflict else "source0")
-    if conflict or sum(item.number == 0 for item in spec.sources) > 1:
+    primary_count = sum(item.number == 0 for item in spec.sources)
+    if conflict or primary_count > 1:
         return base, "conflict"
     if snapshot := source_snapshot(spec):
         return replace(
@@ -97,6 +102,13 @@ def _identify(base: Subject, spec: SpecFact, track: VersionTrack | None) -> tupl
     if tagged := source_tag(spec):
         repo, tag = tagged
         return replace(base, ecosystem="GIT", project=repo, version=tag), "source_tag"
+    # An unresolved Source0 must not be bypassed with a homepage-based tag guess.
+    rule = base.monitors.get("security", {})
+    if (
+        rule.get("ecosystem") == "GIT" and spec.url and spec.url == rule.get("name")
+        and not primary_count
+    ):
+        return replace(base, source_repository=spec.url), "reviewed_repository"
     return base, "no_registry"
 
 
@@ -129,7 +141,7 @@ def _entry(
             go_module=spec.go_module,
             sources=tuple(ref.location for ref in spec.sources),
         )
-        subject, origin = _identify(subject, spec, track)
+        subject, origin = identify_source(subject, spec, track)
         if (
             origin in {"track", "source0"}
             and track
@@ -150,6 +162,25 @@ def _entry(
     )
 
 
+def monitor_scope(
+    check: str, selected: frozenset[str], catalog: ResolvedCatalog
+) -> frozenset[str]:
+    """Extra providers are read-only inputs. An empty scope means the entire stream."""
+    if check == "ecosystems":  # CPAN may discover a provider in another distribution.
+        return frozenset()
+    if check == "registry" and selected:
+        rust = mapped_package("rust", catalog.dependencies.packages)
+        return selected | {rust} if rust else selected
+    return selected
+
+
+def package_selection(names: frozenset[str]) -> tuple[str, tuple[str, ...]]:
+    """Filter before decoding SPEC facts, without one SQL variable per package."""
+    if not names:
+        return "", ()
+    return "AND p.name IN (SELECT value FROM json_each(?))", (json.dumps(sorted(names)),)
+
+
 def load_inventory(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
@@ -157,10 +188,12 @@ def load_inventory(
     now: int,
     *,
     explain: str | None = None,
+    selected: frozenset[str] = frozenset(),
     gaps: bool = False,
     limit: int = 0,
 ) -> Inventory:
-    """Narrow only offline reports; evaluators may depend on unselected providers."""
+    """Read all providers unless the caller supplies a self-contained selection."""
+    scope, params = package_selection(frozenset({explain}) if explain is not None else selected)
     versions: dict[str, str] = {}
     with read_tx(conn):
         head = read_published_head(conn, catalog, stream)
@@ -168,24 +201,24 @@ def load_inventory(
             raise StorageError(f"{stream}: no published SPEC inventory")
         revision = read_meta_state(conn).revision
         rows = conn.execute(
-            """
+            f"""
             SELECT p.name, p.packaged_version, p.spec_commit, x.version_state, x.reverse_dep_count,
                    s.stale_at spec_due, sf.fact_json spec_json,
                    v.stale_at version_due, vf.fact_json version_json
             FROM packages p JOIN package_projection x USING(pkg_id)
             LEFT JOIN observation_checks s ON s.pkg_id=p.pkg_id AND s.domain='rpm_spec'
                 AND s.check_state IN ('ok','degraded') AND s.input_fingerprint=s.attempt_fingerprint
-                AND s.stale_at > :now
+                AND s.stale_at > ?
             LEFT JOIN observation_facts sf ON sf.pkg_id=s.pkg_id AND sf.domain=s.domain
             LEFT JOIN observation_checks v ON v.pkg_id=p.pkg_id AND v.domain='upstream_version'
                 AND v.check_state='ok' AND v.input_fingerprint=v.attempt_fingerprint
-                AND v.stale_at > :now AND v.fact_state='outdated'
+                AND v.stale_at > ? AND v.fact_state='outdated'
             LEFT JOIN observation_facts vf ON vf.pkg_id=v.pkg_id AND vf.domain=v.domain
-            WHERE p.stream_id=:stream AND (:name IS NULL OR p.name=:name)
-                AND (NOT :gaps OR x.version_state='untracked')
-            ORDER BY x.reverse_dep_count DESC, p.name LIMIT :limit
+            WHERE p.stream_id=? {scope}
+                AND (NOT ? OR x.version_state='untracked')
+            ORDER BY x.reverse_dep_count DESC, p.name LIMIT ?
         """,
-            {"now": now, "stream": stream, "name": explain, "gaps": gaps, "limit": limit or -1},
+            (now, now, stream, *params, gaps, limit or -1),
         )
         # The version map is populated exactly once and exposed only after the scan.
         # A full monitor run does not need to retain thousands of target/patch lists.

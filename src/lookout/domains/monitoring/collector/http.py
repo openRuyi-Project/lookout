@@ -6,7 +6,6 @@
 
 """Bounded public requests, shared across streams by resource rather than decision."""
 
-import hashlib
 import json
 import re
 import sqlite3
@@ -23,7 +22,8 @@ from lookout.kernel import UpstreamEvidenceWrite
 from lookout.kernel.http import InvalidResponse, read_conditional, request_headers
 
 from ..advisory import OSV_BATCH_URL
-from ..models import BudgetReached, Fetch, FetchError
+from ..kev import KEV_URL, cached_catalog, parse_catalog
+from ..models import BudgetReached, Fetch, FetchError, resource_key
 
 _HOSTS = frozenset(
     {
@@ -146,9 +146,7 @@ class EvidenceClient:
             except InvalidResponse as exc:
                 raise FetchError(str(exc)) from None
 
-    def _lookup(
-        self, key: str, fp: str, url: str, host: str, body: dict[str, Any] | None, ttl: int
-    ) -> tuple[bytes, int]:
+    def _cached(self, key: str, fp: str, url: str, host: str) -> sqlite3.Row | None:
         cached = self.conn.execute(
             """
             SELECT evidence_json, checked_at, etag, next_due_at, check_state, last_error
@@ -157,13 +155,20 @@ class EvidenceClient:
         """,
             (key, fp),
         ).fetchone()
-        if cached and cached[3] > self.now:
-            if cached[4] != "ok":
-                if cached[5] == "Provider unavailable":
-                    raise BudgetReached("Provider cooling down: " + host)
-                raise FetchError("Retry pending")
-            if cached[1] + ttl > self.now:
-                return json.loads(cached[0]).encode(), min(cached[3], cached[1] + ttl)
+        if cached and cached[3] > self.now and cached[4] != "ok":
+            if cached[5] == "Provider unavailable":
+                raise BudgetReached("Provider cooling down: " + host)
+            raise FetchError("Retry pending")
+        if url == KEV_URL and cached and cached[0] and cached_catalog(cached[0]) is None:
+            return None
+        return cached
+
+    def _lookup(
+        self, key: str, fp: str, url: str, host: str, body: dict[str, Any] | None, ttl: int
+    ) -> tuple[bytes, int]:
+        cached = self._cached(key, fp, url, host)
+        if cached and cached[3] > self.now and cached[1] + ttl > self.now:
+            return json.loads(cached[0]).encode(), min(cached[3], cached[1] + ttl)
         if host == "pypi.org" and (profile := self._from_pypi(url, ttl)):
             return profile
         tag = cached[2] if cached and cached[0] else None
@@ -181,6 +186,8 @@ class EvidenceClient:
             return json.loads(cached[0]).encode(), until
         if not raw:
             raise FetchError("Empty response")
+        if url == KEV_URL:
+            parse_catalog(raw)
         text = _compact(host, raw)
         self.writes[key] = UpstreamEvidenceWrite.fresh(
             domain="monitor_http",
@@ -231,11 +238,7 @@ class EvidenceClient:
         consumers: tuple[tuple[str, str], ...] = (),
     ) -> bytes:
         host = _host(url)
-        key = (
-            host
-            + ":"
-            + hashlib.sha256(json.dumps([url, body], sort_keys=True).encode()).hexdigest()
-        )
+        key = resource_key(host, url, body)
         fp = f"{key}@{revision}" if revision else key
         before = self.remaining
         if fp in self._memory:

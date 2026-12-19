@@ -163,6 +163,9 @@ def test_rust_msrv_uses_only_selected_release_and_branch_compiler(
     assert (result.domain, result.state) == ("toolchain", expected)
     if expected == "blocked":
         assert result.providers == (("compiler", compiler),)
+        assert result.bindings_current(active.mappings)
+        assert not result.bindings_current({"rust": "different"})
+        assert not replace(result, bindings=None).bindings_current(active.mappings)
     assert fetch.calls == [_INDEX]
 
 

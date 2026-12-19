@@ -19,7 +19,7 @@ from packaging.version import Version
 from lookout.domains.upstream_requirements.models import public_pypi_version
 from lookout.domains.upstream_version.models import parse_semver, resolve_plugin_request_url
 
-from .models import Fetch, FetchError, Finding, Subject
+from .models import Fetch, FetchError, Finding, Subject, mapped_package
 
 type _Row = dict[str, object]
 _BAD_RESPONSE = FetchError, ValueError, RecursionError
@@ -113,7 +113,20 @@ def _pypi_active(info: _Row, payload: _Row) -> bool:
         files = _rows(payload.get("urls", []))
     except ValueError:
         return False
-    return bool(files) and any(r.get("yanked") is False for r in files)
+    return any(r.get("yanked") is False for r in files)
+
+
+def _pypi_license(current: _Row, name: str, candidate: str, fetch: Fetch) -> Finding:
+    try:
+        target, payload = _pypi(fetch, name, candidate)
+    except _BAD_RESPONSE:
+        return Finding("license", "error", "PyPI candidate unavailable or invalid")
+    if not _pypi_active(target, payload):
+        return Finding("license", "unknown", "Candidate release is withdrawn or unverified")
+    return _license(
+        current.get("license_expression") or current.get("license"),
+        target.get("license_expression") or target.get("license"),
+    )
 
 
 def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
@@ -137,19 +150,7 @@ def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
     if filename:
         results.append(_file_status(filename, payload))
     if candidate:
-        try:
-            target, target_payload = _pypi(fetch, name, candidate)
-        except _BAD_RESPONSE:
-            results.append(Finding("license", "error", "PyPI candidate unavailable or invalid"))
-        else:
-            results.append(
-                _license(
-                    current.get("license_expression") or current.get("license"),
-                    target.get("license_expression") or target.get("license"),
-                )
-                if _pypi_active(target, target_payload)
-                else Finding("license", "unknown", "Candidate release is withdrawn or unverified")
-            )
+        results.append(_pypi_license(current, name, candidate, fetch))
     return results
 
 
@@ -185,21 +186,26 @@ def _msrv(s: Subject, release: _Row) -> Finding:
     if release.get("yanked") is not False:
         return Finding("toolchain", "unknown", "Candidate release is withdrawn or unverified")
     required = release.get("rust_version")
-    compiler = s.mappings.get("rust", "")
-    local = s.versions.get(compiler)
+    compiler = mapped_package("rust", s.mappings)
+    bindings = (("rust", compiler),)
+    local = s.versions.get(compiler) if compiler else None
     numeric = r"[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4})?"
     if not (
         isinstance(required, str)
         and re.fullmatch(numeric, required)
+        and compiler
         and local
         and re.fullmatch(numeric, local)
     ):
-        return Finding("toolchain", "unknown", "Missing Rust minimum or mapped toolchain")
+        return Finding(
+            "toolchain", "unknown", "Missing Rust minimum or mapped toolchain", bindings=bindings
+        )
     return Finding(
         "toolchain",
         "blocked" if Version(local) < Version(required) else "compatible",
         f"Candidate {release['vers']} needs Rust {required}; observed {local}",
         providers=((compiler, local),),
+        bindings=bindings,
     )
 
 
