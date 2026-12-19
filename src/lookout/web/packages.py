@@ -201,7 +201,7 @@ _CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "No
 @router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "matrix-page-v8", theme)
+    etag, view = _listing(request, params, "matrix-page-v9", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -229,7 +229,7 @@ def list_packages_api(
     request: Request, response: Response, params: Annotated[ListingParams, Query()]
 ) -> PackageListView | Response:
     """Return the package listing and disjunctive facet counts."""
-    etag, view = _listing(request, params, "json-matrix-v2")
+    etag, view = _listing(request, params, "json-matrix-v3")
     headers = _headers(etag, _JSON_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -320,7 +320,7 @@ def export_worklist(
         bound = listing_targets(conn, stream, query)
         query = action_scope(conn, catalog, query, params.action, now)
         rows = query.worklist(conn, now)
-        items = tuple(public_item(row, stream, bound) for row in rows)
+        items = tuple(public_item(row, stream, bound, now) for row in rows)
         evidence = (
             worklist_monitoring(conn, catalog, stream.stream_id, tuple(i.name for i in items), now)
             if params.monitoring else {}

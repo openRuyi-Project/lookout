@@ -8,6 +8,7 @@
 """Package matrix, shared public projection and navigation derived from the same query."""
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlencode
@@ -43,6 +44,31 @@ ACTIONS: dict[Action, tuple[str, str]] = {
     "ecosystem_requires": ("Ecosystem blockers", "monitor-ecosystem_requires"),
     "tests_disabled": ("Tests disabled", "spec-heading"),
 }
+
+DOMAIN_LABELS: dict[str, str] = {
+    "rpm_spec": "RPM SPEC",
+    "obs_build": "OBS Build",
+    "upstream_version": "Upstream Version",
+    "security": "Security",
+    "github": "GitHub activity",
+    "toolchain": "Toolchain",
+    "ecosystem_requires": "Ecosystem dependencies",
+    "eol": "End of Life",
+    "license": "License",
+    "yanked": "Yanked",
+    "requires": "Dependencies",
+    "upstream_requirements": "Upstream Requirements",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionIssue:
+    """Stream-level domain collection staleness or error summary."""
+
+    domain: str
+    label: str
+    stale: int
+    errors: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +107,7 @@ class PackageListItem:
     min_stale_at: int | None
     updated_at: int
     target_builds: dict[str, str]
+    fresh_signals: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +150,13 @@ class PackageListView:
     facet_counts: dict[str, dict[str, int]]
     inventory_published: bool = False
     action: Action | None = None
+    collection_issues: tuple[CollectionIssue, ...] = ()
+
+
+class _DomainSummary(BaseModel):
+    fact_state: str
+    check_state: str
+    stale_at: int | None
 
 
 class _Summary(BaseModel):
@@ -132,13 +166,48 @@ class _Summary(BaseModel):
     has_bundled_vendor: bool
     spec_commit: str | None
     targets: dict[str, str]
+    domains: dict[str, _DomainSummary] = {}
+
+
+_BUILD_ERRORS = ("broken", "failed", "unresolvable")
+_MONITOR_QUEUES = {
+    "security": (REVIEW_STATES["security"], "Advisory"),
+    "yanked": (REVIEW_STATES["yanked"], "Withdrawn"),
+    "eol": (REVIEW_STATES["eol"], "End of life"),
+    "license": (REVIEW_STATES["license"], "License change"),
+}
+
+
+def _fresh_signals(row: ProjectedPackageRow, summary: _Summary, ts: int) -> tuple[str, ...]:
+    spec = summary.domains.get("rpm_spec")
+    if spec is not None and (
+        spec.check_state not in ("ok", "degraded")
+        or spec.stale_at is None
+        or spec.stale_at <= ts
+    ):
+        return ()
+    fresh: list[str] = []
+    for domain, (value, _) in _MONITOR_QUEUES.items():
+        if getattr(row, domain + "_state") != value:
+            continue
+        entry = summary.domains.get(domain)
+        if (
+            entry is not None
+            and entry.check_state == "ok"
+            and entry.stale_at is not None
+            and entry.stale_at > ts
+        ):
+            fresh.append(domain)
+    return tuple(fresh)
 
 
 def stream_tabs(catalog: ResolvedCatalog) -> tuple[StreamTab, ...]:
     return tuple(StreamTab(s.stream_id, s.display_name) for s in catalog.streams.values())
 
 
-def public_item(row: ProjectedPackageRow, stream: StreamConfig, bound: set[str]) -> PackageListItem:
+def public_item(
+    row: ProjectedPackageRow, stream: StreamConfig, bound: set[str], ts: int = 0
+) -> PackageListItem:
     try:
         summary = _Summary.model_validate_json(row.summary_json, strict=True)
     except ValidationError as exc:
@@ -171,6 +240,7 @@ def public_item(row: ProjectedPackageRow, stream: StreamConfig, bound: set[str])
             tid: summary.targets.get(tid, "unknown") if tid in bound else "unknown"
             for tid in stream.targets
         },
+        fresh_signals=_fresh_signals(row, summary, ts),
     )
 
 
@@ -182,6 +252,38 @@ def listing_targets(
         if facet.startswith("build:") and facet[6:] not in bound:
             raise QueryError(f"unavailable build target {facet[6:]!r}")
     return bound
+
+
+def _collection_issues(
+    conn: sqlite3.Connection, stream_id: str, ts: int
+) -> tuple[CollectionIssue, ...]:
+    rows = conn.execute(
+        """
+        WITH affected(pkg_id) AS (
+            SELECT pkg_id FROM package_projection
+            WHERE stream_id = :stream AND min_stale_at <= :ts
+            UNION
+            SELECT pkg_id FROM package_projection
+            WHERE stream_id = :stream AND has_check_error = 1
+        )
+        SELECT c.domain,
+               count(*) FILTER (WHERE c.stale_at <= :ts) AS stale,
+               count(*) FILTER (WHERE c.check_state IN ('error', 'degraded')) AS errors
+        FROM affected JOIN observation_checks c USING (pkg_id)
+        WHERE c.stale_at <= :ts OR c.check_state IN ('error', 'degraded')
+        GROUP BY c.domain ORDER BY c.domain
+        """,
+        {"stream": stream_id, "ts": ts},
+    ).fetchall()
+    return tuple(
+        CollectionIssue(
+            domain=str(r["domain"]),
+            label=DOMAIN_LABELS.get(str(r["domain"]), str(r["domain"])),
+            stale=int(r["stale"]),
+            errors=int(r["errors"]),
+        )
+        for r in rows
+    )
 
 
 def listing_snapshot(
@@ -220,11 +322,13 @@ def listing_snapshot(
         return etag, None
     head = read_published_head(conn, catalog, query.stream_id)
     result = query.in_snapshot(conn, revision=meta.revision, now=ts)
+    issues = _collection_issues(conn, query.stream_id, ts)
 
     return etag, PackageListView(
         revision=result.revision,
         action=action,
         inventory_published=head is not None,
+        collection_issues=issues,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
         streams=stream_tabs(catalog),
@@ -237,7 +341,7 @@ def listing_snapshot(
         per_page=result.per_page,
         pages=result.pages,
         total=result.total,
-        items=tuple(public_item(row, stream, bound) for row in result.items),
+        items=tuple(public_item(row, stream, bound, ts) for row in result.items),
         facet_counts={
             key: dict(counts)
             for key, counts in result.facet_counts.items()
@@ -255,19 +359,11 @@ def build_groups(targets: dict[str, str]) -> list[tuple[ObsStatusMeta, list[str]
     return sorted(rows, key=lambda row: row[0].rank)
 
 
-_BUILD_ERRORS = ("broken", "failed", "unresolvable")
-_MONITOR_QUEUES = {
-    "security": (REVIEW_STATES["security"], "Advisory"),
-    "yanked": (REVIEW_STATES["yanked"], "Withdrawn"),
-    "eol": (REVIEW_STATES["eol"], "End of life"),
-    "license": (REVIEW_STATES["license"], "License change"),
-}
-
-
-def review_signals(item: PackageListItem) -> list[tuple[str, str]]:
-    """Only expose actionable states; source outages belong in observation health."""
+def review_signals(item: PackageListItem) -> list[tuple[str, str, bool]]:
+    """Only expose actionable states; each domain carries its own freshness."""
+    fresh = set(item.fresh_signals)
     return [
-        (domain, label)
+        (domain, label, domain in fresh)
         for domain, (value, label) in _MONITOR_QUEUES.items()
         if getattr(item, domain + "_state") == value
     ]
@@ -281,6 +377,44 @@ _QUEUES = (
     ("SPEC conflicts", "requires", ("conflict",)),
     *((title, key, (value,)) for key, (value, title) in _MONITOR_QUEUES.items()),
 )
+_BOOKMARK_FACETS = (
+    ("Untracked by impact", ("version=untracked",), True),
+    ("Build failures", tuple(f"build={v}" for v in _BUILD_ERRORS), False),
+    ("Withdrawn releases", ("yanked=yanked",), False),
+    ("Upgrade dependency gaps", ("upstream_requirements=blocked",), False),
+)
+
+
+def _work_queues(
+    view: PackageListView, priority: SortOrder, href: Callable[..., str]
+) -> dict[str, object]:
+    params = view.select_params
+    entries: list[tuple[str, str, bool]] = []
+    active_title: str | None = ACTIONS[view.action][0] if view.action else None
+    for title, tokens, needs_impact in _BOOKMARK_FACETS:
+        active = (
+            not view.action
+            and params == tokens
+            and (not needs_impact or view.sort == priority)
+        )
+        if active:
+            active_title = title
+        entries.append((title, href(tokens, sort=priority, action=None), active))
+    for key, (title, _) in ACTIONS.items():
+        entries.append((title, href((), sort=priority, action=key), view.action == key))
+    entries.append(("KEV bulletin", "/kev?" + urlencode({"stream": view.stream_id}), False))
+    entries.append(
+        (
+            "Security coverage gaps",
+            "/security?" + urlencode({"stream": view.stream_id, "state": "missing"}),
+            False,
+        )
+    )
+    return {
+        "work_queues": entries,
+        "active_queue": active_title,
+        "action_target": ACTIONS[view.action] if view.action else None,
+    }
 
 
 def listing_controls(view: PackageListView, *, summary_only: bool = False) -> dict[str, object]:
@@ -330,15 +464,6 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
 
     clear = href((), action=None)
 
-    def action_views() -> dict[str, object]:
-        links = {
-            key: (title, href((), sort=priority, action=key)) for key, (title, _) in ACTIONS.items()
-        }
-        return {
-            "action_links": links,
-            "action_target": ACTIONS[view.action] if view.action else None,
-        }
-
     def issue_views() -> list[tuple[str, str, bool, int | None]]:
         if view.action:
             return [("All", clear, False, None)]
@@ -374,7 +499,7 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
     return {
         "target_failures": target_failures(),
         "presets": issue_views(),
-        **action_views(),
+        **_work_queues(view, priority, href),
         "clear_href": clear,
         "api_href": "/api/v1/packages" + href(page=view.page)[1:],
         "facet_groups": [

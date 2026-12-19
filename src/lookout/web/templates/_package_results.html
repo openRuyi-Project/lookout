@@ -22,11 +22,11 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% endfor %}
   </nav>
   {% if not summary_only %}
-    <details class="queues"{% if view.action %} open{% endif %}>
-      <summary>Maintenance queues{% if action_target %} · {{ action_target[0] }}{% endif %}</summary>
+    <details class="queues"{% if active_queue %} open{% endif %}>
+      <summary>Maintenance queues{% if active_queue %} · {{ active_queue }}{% endif %}</summary>
       <nav class="presets" aria-label="Maintenance queues">
-        {% for key, (label, href) in action_links.items() %}
-          <a href="{{ href }}"{% if key == view.action %} aria-current="page"{% endif %}>{{ label }}</a>
+        {% for label, href, active in work_queues %}
+          <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
         {% endfor %}
       </nav>
     </details>
@@ -67,6 +67,20 @@ SPDX-License-Identifier: MulanPSL-2.0
          aria-label="{{ chip.facet }}={{ chip.value }} (remove)">{{ chip.facet }}: {{ chip.value }} <span aria-hidden="true">×</span></a>
     {% endfor %}
     <a href="{{ clear_href }}">Clear filters</a>
+  </div>
+{% endif %}
+{% if view.collection_issues %}
+  <div class="meta" role="region" aria-label="Collection health">
+    <span class="quality">Collection attention</span>
+    {% for issue in view.collection_issues %}
+      <span>
+        {{ issue.label }}:
+        {% if issue.stale %}{{ issue.stale }} stale{% endif -%}
+        {%- if issue.stale and issue.errors %}, {% endif -%}
+        {%- if issue.errors %}{{ issue.errors }} {{ "error" if issue.errors == 1 else "errors" }}{% endif %}
+      </span>
+    {% endfor %}
+    <a href="/status?stream={{ view.stream_id }}">Inspect Collection</a>
   </div>
 {% endif %}
 <div class="meta">
@@ -115,16 +129,14 @@ SPDX-License-Identifier: MulanPSL-2.0
               <a class="state {{ impact.kind }}" href="{{ url }}#upstream-reqs-heading">{{ impact.text }}</a>
             {% endif %}
             {% if not summary_only %}
-              {% for domain, label in pkg | review_signals %}
-                <a href="{{ url }}#monitor-{{ domain }}" title="Last recorded {{ domain }} evidence"
-                   class="{{ 'quality' if pkg.is_stale or not view.inventory_published else 'state warn' }}">{{ label }}</a>
+              {% for domain, label, is_fresh in pkg | review_signals %}
+                <a href="{{ url }}#monitor-{{ domain }}"
+                   title="{{ 'Current ' if is_fresh and view.inventory_published else 'Expired or unverified ' }}{{ domain }} evidence"
+                   class="{{ 'state warn' if is_fresh and view.inventory_published else 'quality' }}">{{ label }}</a>
               {% endfor %}
             {% endif %}
-            {% if pkg.is_stale or pkg.has_check_error %}
-              <a class="quality" href="{{ url }}#checks-heading">
-                {% if pkg.is_stale %}Stale{% endif %}
-                {% if pkg.has_check_error %} Check error{% endif %}
-              </a>
+            {% if pkg.has_check_error %}
+              <a class="quality" href="{{ url }}#checks-heading">Check error</a>
             {% endif %}
           </th>
           <td data-key="SPEC">

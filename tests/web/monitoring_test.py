@@ -667,3 +667,87 @@ def test_track_rebinding_invalidates_an_automatic_miss(tmp_path: Path) -> None:
                 assert web.get("/api/v1/security").json()["counts"][state] == 1
                 work = web.get("/api/v1/worklist?monitoring=true").json()["monitoring"]
                 assert work[name]["security"]["historical"] == bool(previous)
+
+
+def test_listing_isolates_domain_freshness_and_exposes_bookmark_queues(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "credibility.db"
+    now = 110
+    names = frozenset({"demo", "peer"})
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite("creek", n, spec_commit=_HEAD, packaged_version="1.0")
+                for n in sorted(names)
+            ],
+            publication=SpecInventory("creek", catalog, None, _HEAD, names),
+            observations=[
+                replace(_spec(n, False), stale_after_sec=300, next_due_at=400)
+                for n in sorted(names)
+            ],
+            now=100,
+        )
+        commit_package_batch(
+            writer,
+            observations=[
+                replace(_signal("yanked", "available"), stale_after_sec=20, next_due_at=120),
+                ObservationWrite.fresh(
+                    stream_id="creek",
+                    name="peer",
+                    domain="yanked",
+                    fact_state="available",
+                    fact_json='{"domain":"yanked","state":"available","summary":"ok"}',
+                    input_fingerprint="peer:yanked",
+                    stale_after_sec=20,
+                    next_due_at=120,
+                ),
+                replace(_signal("security", "advisory"), stale_after_sec=100, next_due_at=200),
+            ],
+            now=100,
+        )
+
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
+        healthy = client.get("/").raise_for_status()
+        assert "Collection attention" not in healthy.text
+        assert 'class="state warn">Advisory</a>' in healthy.text
+
+        # Yanked expires on both packages at t=125 while Security remains fresh until t=200.
+        now = 125
+        partial = client.get("/", headers={"If-None-Match": healthy.headers["etag"]})
+        assert partial.status_code == 200
+        assert "Collection attention" in partial.text and "Yanked:" in partial.text
+        assert "2 stale" in partial.text and "#checks-heading\">Stale" not in partial.text
+        assert 'class="state warn">Advisory</a>' in partial.text
+        api_partial = client.get("/api/v1/packages").raise_for_status()
+        demo_row = next(i for i in api_partial.json()["items"] if i["name"] == "demo")
+        assert demo_row["is_stale"] and demo_row["fresh_signals"] == ["security"]
+
+        # Security expires at t=205 without a DB write; ETag must advance past partial staleness.
+        now = 205
+        assert (
+            client.get("/api/v1/packages", headers={"If-None-Match": api_partial.headers["etag"]})
+            .status_code
+            == 200
+        )
+        expired_html = client.get("/", headers={"If-None-Match": partial.headers["etag"]})
+        assert expired_html.status_code == 200
+        assert 'class="quality">Advisory</a>' in expired_html.text
+        assert "Security:" in expired_html.text
+
+        queues = expired_html.text.split('aria-label="Maintenance queues">', 1)[1].split(
+            "</nav>", 1
+        )[0]
+        for expected in (
+            "select=version%3Duntracked",
+            "select=build%3Dbroken",
+            "select=yanked%3Dyanked",
+            "select=upstream_requirements%3Dblocked",
+            "action=kev",
+            "/kev?stream=creek",
+            "/security?stream=creek&amp;state=missing",
+        ):
+            assert expected in queues
+        untracked = client.get("/?stream=creek&select=version=untracked&sort=impact")
+        assert untracked.status_code == 200 and "Untracked by impact" in untracked.text

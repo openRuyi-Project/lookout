@@ -42,15 +42,19 @@ def entity_tag(
 
 def stream_projection_stale_marker(
     conn: sqlite3.Connection, meta: MetaState, stream_id: str, ts: int
-) -> int | None:
-    """At fixed revision the expired set is a prefix, identified by its last deadline."""
+) -> tuple[int, int] | None:
+    """Track both the latest expired deadline and total expired domain checks."""
     if meta.next_stale_at is None or ts < meta.next_stale_at:
         return None
-    return conn.execute(
-        "SELECT MAX(min_stale_at) FROM package_projection "
-        "WHERE stream_id = ? AND min_stale_at <= ?",
-        (stream_id, ts),
-    ).fetchone()[0]
+    row = conn.execute(
+        """
+        SELECT MAX(c.stale_at), COUNT(*)
+        FROM package_projection v JOIN observation_checks c USING (pkg_id)
+        WHERE v.stream_id = ? AND v.min_stale_at <= ? AND c.stale_at <= ?
+        """,
+        (stream_id, ts, ts),
+    ).fetchone()
+    return None if row[0] is None else (int(row[0]), int(row[1]))
 
 
 def _strip_weak_prefix(token: str) -> str:

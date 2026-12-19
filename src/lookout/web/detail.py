@@ -60,23 +60,8 @@ from lookout.kernel.projection import MONITOR_DOMAINS
 from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
-from lookout.web.listing import PackageListItem, StreamTab, public_item
+from lookout.web.listing import DOMAIN_LABELS, PackageListItem, StreamTab, public_item
 from lookout.web.proposal import RuleProposalView, build_rule_proposal
-
-DOMAIN_LABELS: dict[str, str] = {
-    "rpm_spec": "RPM SPEC",
-    "obs_build": "OBS Build",
-    "upstream_version": "Upstream Version",
-    "security": "Security",
-    "github": "GitHub activity",
-    "toolchain": "Toolchain",
-    "ecosystem_requires": "Ecosystem dependencies",
-    "eol": "End of Life",
-    "license": "License",
-    "yanked": "Yanked",
-    "requires": "Dependencies",
-    "upstream_requirements": "Upstream Requirements",
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -786,7 +771,7 @@ def detail_snapshot(
         )
 
     spec, version, requires, upstream_reqs = _decode_detail_facts(name, facts)
-    item = public_item(row, stream, bound)
+    item = public_item(row, stream, bound, ts)
     source = _Source(item.name, item.spec_commit, item.packaged_version)
     candidate = _candidate_release(source, catalog, policy, version, checks, ts)
     different_inputs = requires is not None and (
