@@ -169,6 +169,43 @@ def test_disabled_check_displays_only_historical_evidence(tmp_path: Path) -> Non
         assert checks["eol"]["state"] == "disabled" and checks["eol"]["observed_at"] is None
 
 
+def test_explicit_monitor_rules_retire_automatic_findings_only(tmp_path: Path) -> None:
+    rules = copytree(_CATALOG, tmp_path / "catalog")
+    with (rules / "packages.toml").open("a", encoding="utf-8") as packages:
+        packages.write(
+            '\n[demo.monitors]\neol = { product = "demo", cycle_parts = 2 }\n'
+            'security = { vendor = "vendor", product = "demo" }\n'
+        )
+    db = tmp_path / "rules.db"
+    alerts = {"eol": "eol", "security": "advisory", "yanked": "yanked"}
+    with closing(open_writer(db)) as writer:
+        for directory, previous in ((_CATALOG, None), (rules, _HEAD)):
+            catalog = load_catalog_dir(directory)
+            sync_catalog_streams(writer, catalog)
+            commit_package_batch(
+                writer,
+                sources=[
+                    PackageSourceWrite("creek", "demo", spec_commit=_HEAD, packaged_version="1.0")
+                ],
+                publication=SpecInventory("creek", catalog, previous, _HEAD, frozenset({"demo"})),
+                now=90 if previous is None else 105,
+            )
+            if previous is None:
+                commit_package_batch(
+                    writer, observations=[_signal(k, v) for k, v in alerts.items()], now=100
+                )
+            with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: 110)) as client:
+                checks = client.get(_API).raise_for_status().json()["monitoring"]
+                work = client.get("/api/v1/worklist?monitoring=true").raise_for_status().json()
+                assert work["monitoring"]["demo"] == checks
+                assert not checks["eol"]["is_stale"] and "yanked" in checks
+                historical = {domain for domain, fact in checks.items() if fact["historical"]}
+                kev = client.get("/api/v1/worklist?action=kev").raise_for_status().json()
+                assert (historical, kev["total"]) == (
+                    (set(), 1) if previous is None else ({"eol", "security"}, 0)
+                )
+
+
 def test_same_candidate_number_different_project(tmp_path: Path) -> None:
     rules = copytree(_CATALOG, tmp_path / "catalog")
     with (rules / "versions.toml").open("a", encoding="utf-8") as versions:

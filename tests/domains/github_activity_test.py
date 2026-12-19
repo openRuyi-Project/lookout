@@ -11,7 +11,7 @@ import json
 import pytest
 
 from lookout.domains.monitoring.github import check
-from lookout.domains.monitoring.models import FetchError
+from lookout.domains.monitoring.models import BudgetReached, FetchError
 
 _REPO = "https://github.com/org/project"
 _API = "https://api.github.com/repos/org/project"
@@ -24,7 +24,10 @@ class Api(dict[str, object]):
         assert revision is None and ttl == 600
         if url not in self:
             raise FetchError("GitHub offline")
-        return json.dumps(self[url]).encode()
+        response = self[url]
+        if isinstance(response, BudgetReached):
+            raise response
+        return json.dumps(response).encode()
 
 
 def _issue(number: int, title: str, **fields: object) -> dict[str, object]:
@@ -77,16 +80,39 @@ def test_paginate_and_reject_drift_or_missing_pages() -> None:
     assert set(found) == {"foo"} and reason is None
 
 
-def test_incomplete_pr_paths_never_indicate_empty_activity() -> None:
+def test_only_complete_file_lists_allow_pr_hints() -> None:
     api = Api()
-    api[_OPEN + "1"] = [_issue(3, "Update", pull_request={})]
+    prs = [_issue(3, "go: update", pull_request={}), _issue(4, "[make] update", pull_request={})]
+    api[_OPEN + "1"] = prs
+    files = _API + "/pulls/3/files?per_page=100&page=1"
+    api[files] = BudgetReached("quota")
     found, reason = check(_REPO, _NAMES, api)
     assert not found and reason
-    api[_OPEN + "1"] = [_issue(4, "foo: update"), _issue(3, "Update", pull_request={})]
+
+    api[_OPEN + "1"] = [*prs, _issue(5, "foo: issue")]
+    api[files] = [{"filename": "SPECS/bar/bar.spec"}]
     found, reason = check(_REPO, _NAMES, api)
-    assert found["foo"].state == "active" and reason
+    assert set(found) == {"bar", "foo"} and reason
+
+    api[_API + "/pulls/4/files?per_page=100&page=1"] = [{"filename": "README.md"}]
+    found, reason = check(_REPO, _NAMES, api)
+    assert set(found) == {"bar", "foo", "make"} and reason is None
+    assert found["make"].details[-1] == "PR #4 · title"
     api[_OPEN + "1"] = []
     assert check(_REPO, _NAMES, api) == ({}, None)
+
+
+def test_activity_retains_all_links_regardless_of_issue_order() -> None:
+    api = Api()
+    items = [_issue(i, "foo: issue") for i in range(1, 9)]
+    items.append(_issue(9, "Update", pull_request={}))
+    api[_API + "/pulls/9/files?per_page=100&page=1"] = [{"filename": "SPECS/foo/foo.spec"}]
+    expected = {_REPO + f"/issues/{n}" for n in range(1, 9)} | {_REPO + "/pull/9"}
+    for order in (items, items[::-1]):
+        api[_OPEN + "1"] = order
+        found, reason = check(_REPO, _NAMES, api)
+        assert reason is None
+        assert set(found["foo"].details[::2]) == expected
 
 
 def test_untrusted_repo_or_malformed_listing_is_not_empty_success() -> None:

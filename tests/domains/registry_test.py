@@ -119,14 +119,14 @@ def test_rust_untracked_current_has_its_own_withdrawal_status() -> None:
     }
 
 
-def test_rust_candidate_and_observed_compiler_are_branch_scoped() -> None:
+def test_rust_single_build_suffix_identifies_the_same_candidate_for_both_checks() -> None:
     fetch = Responses()
     fetch[_INDEX] = _index("2.0.1+build", "3.0.0")
     fetch[_API] = json.dumps(
         {
             "versions": [
-                {"crate": "syn", "num": "2.0.0", "license": "MIT/Apache-2.0"},
-                {"crate": "syn", "num": "2.0.1+build", "license": "Apache-2.0"},
+                {"crate": "syn", "num": "2.0.0", "license": "MIT/Apache-2.0", "yanked": False},
+                {"crate": "syn", "num": "2.0.1+build", "license": "Apache-2.0", "yanked": False},
             ]
         }
     ).encode()
@@ -136,27 +136,48 @@ def test_rust_candidate_and_observed_compiler_are_branch_scoped() -> None:
         "license": "changed",
     }
     assert fetch.calls == [_INDEX, _API]
-    active = replace(_RUST, disabled=frozenset({"license", "yanked"}))
-    assert _states(replace(active, versions={"compiler": "1.80.0"}), fetch) == {
-        "toolchain": "compatible"
-    }
-    assert _states(replace(active, versions={}), fetch) == {"toolchain": "unknown"}
-    fetch[_INDEX] = _index("2.0.1+a", "2.0.1+b")
-    assert _states(active, fetch) == {"toolchain": "unknown"}
 
 
 @pytest.mark.parametrize(
-    ("yanked_field", "expected_toolchain"),
+    ("candidates", "compiler", "expected"),
     [
-        ({"yanked": False}, "blocked"),
-        ({"yanked": True}, "unknown"),
-        ({"yanked": None}, "unknown"),
-        ({"yanked": 0}, "unknown"),
-        ({}, "unknown"),
+        (("2.0.1+build", "3.0.0"), "1.80.0", "compatible"),
+        (("2.0.1+build", "3.0.0"), "1.79.9", "blocked"),
+        (("2.0.1+build", "3.0.0"), None, "unknown"),
+        (("2.0.1+a", "2.0.1+b"), "1.79.9", "unknown"),
+        (("3.0.0",), "1.79.9", "unknown"),
+        (("2.0.1", "2.0.1+a", "2.0.1+b"), "1.79.9", "blocked"),
+    ],
+)
+def test_rust_msrv_uses_only_selected_release_and_branch_compiler(
+    candidates: tuple[str, ...], compiler: str | None, expected: str
+) -> None:
+    fetch = Responses()
+    fetch[_INDEX] = _index(*candidates)
+    active = replace(
+        _RUST,
+        versions={"compiler": compiler} if compiler else {},
+        disabled=frozenset({"license", "yanked"}),
+    )
+    (result,) = check(active, fetch)
+    assert (result.domain, result.state) == ("toolchain", expected)
+    if expected == "blocked":
+        assert result.providers == (("compiler", compiler),)
+    assert fetch.calls == [_INDEX]
+
+
+@pytest.mark.parametrize(
+    ("yanked_field", "expected_toolchain", "expected_license"),
+    [
+        ({"yanked": False}, "blocked", "changed"),
+        ({"yanked": True}, "unknown", "unknown"),
+        ({"yanked": None}, "unknown", "unknown"),
+        ({"yanked": 0}, "unknown", "unknown"),
+        ({}, "unknown", "unknown"),
     ],
 )
 def test_withdrawn_or_unverified_candidate_does_not_assert_msrv_block(
-    yanked_field: dict[str, object], expected_toolchain: str
+    yanked_field: dict[str, object], expected_toolchain: str, expected_license: str
 ) -> None:
     fetch = Responses()
     fetch[_INDEX] = b"\n".join(
@@ -167,15 +188,46 @@ def test_withdrawn_or_unverified_candidate_does_not_assert_msrv_block(
             ).encode(),
         ]
     )
-    subject = replace(
-        _RUST,
-        versions={"compiler": "1.75.0"},
-        disabled=frozenset({"license"}),
-    )
+    fetch[_API] = json.dumps(
+        {
+            "versions": [
+                {"crate": "syn", "num": "2.0.0", "license": "MIT", "yanked": True},
+                {"crate": "syn", "num": "2.0.1", "license": "GPL-3.0-only", **yanked_field},
+            ]
+        }
+    ).encode()
+    subject = replace(_RUST, versions={"compiler": "1.75.0"})
     assert _states(subject, fetch) == {
         "yanked": "yanked",
         "toolchain": expected_toolchain,
+        "license": expected_license,
     }
+
+
+def test_withdrawn_pypi_candidate_does_not_assert_license_change() -> None:
+    fetch = Responses()
+    fetch[_CURRENT] = _release("1.0", "MIT")
+    for info_extra, urls in (
+        ({"yanked": False}, []),
+        ({"yanked": True}, [{"filename": "my_lib-2.0.tar.gz", "yanked": False}]),
+        ({}, [{"filename": "my_lib-2.0.tar.gz", "yanked": True}]),
+        ({}, [{"filename": "my_lib-2.0.tar.gz", "yanked": False}]),
+    ):
+        fetch[_NEXT] = json.dumps(
+            {
+                "info": {
+                    "name": "My_lib",
+                    "version": "2.0",
+                    "license": "GPL-3.0-only",
+                    **info_extra,
+                },
+                "urls": urls,
+            }
+        ).encode()
+        active = info_extra.get("yanked") is False or (
+            "yanked" not in info_extra and any(u["yanked"] is False for u in urls)
+        )
+        assert _states(_PYPI, fetch)["license"] == ("changed" if active else "unknown")
 
 
 def test_missing_or_invalid_response_cannot_clear_a_signal() -> None:

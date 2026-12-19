@@ -17,6 +17,7 @@ from lookout.domains.monitoring.models import (
     AdvisoryEvidence,
     BudgetReached,
     FetchError,
+    Finding,
     FixEvent,
     Subject,
     is_advisory_url,
@@ -32,12 +33,24 @@ class Replay:
         self.responses = deque(responses)
         self.calls: list[tuple[str, dict[str, Any] | None]] = []
 
+        self.owners: list[set[str]] = []
+
+    def for_signals(self, *signals: tuple[str, str]) -> Replay:
+        self.owners.append({name for name, _ in signals})
+        return self
+
     def __call__(self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600) -> bytes:
         self.calls.append((url, body))
         data = self.responses.popleft()
+        if isinstance(data, BudgetReached):
+            raise data
         if data is None:
             raise FetchError("private content")
         return json.dumps(data).encode()
+
+
+def _check(subjects: list[Subject], fetch: Replay) -> dict[str, Finding]:
+    return dict(advisory.scan(subjects, fetch))
 
 
 def test_advisory_pagination_preserves_owners_and_local_context() -> None:
@@ -47,7 +60,7 @@ def test_advisory_pagination_preserves_owners_and_local_context() -> None:
         {"results": [{"vulns": [_SUMMARY]}]},
         {**_SUMMARY, "aliases": [_CVE], "modified": "2026-09-22T11:00:00.000001502Z"},
     )
-    findings = advisory.check(
+    findings = _check(
         [
             Subject("other", "2.0", "PyPI", "b"),
             Subject("copy", "1.0", "PyPI", "a", "2.0"),
@@ -56,6 +69,7 @@ def test_advisory_pagination_preserves_owners_and_local_context() -> None:
         fetch,
     )
     assert len(fetch.calls) == 3
+    assert fetch.owners == [{"copy", "demo", "other"}, {"copy", "demo"}, {"copy", "demo"}]
     assert fetch.calls[1] == (
         f"{_OSV}/querybatch",
         {"queries": [{"package": project, "version": "1.0", "page_token": "a2"}]},
@@ -70,10 +84,10 @@ def test_incomplete_or_inconsistent_advisory_responses_are_not_clean() -> None:
     pkg = Subject("one", "0.8.1", "crates.io", "other_name")
     malformed: list[Any] = [None, {"results": []}, {"results": [{"fail": "private content"}]}]
     for bad in malformed:
-        finding = advisory.check([pkg], Replay(bad))["one"]
+        finding = _check([pkg], Replay(bad))["one"]
         assert finding.state == "error" and "private" not in finding.summary
     token = {"next_page_token": "b"}
-    result = advisory.check(
+    result = _check(
         [pkg, Subject("two", "1.2.0", "crates.io", "z")],
         Replay({"results": [token, {}]}, {"results": [token]}),
     )
@@ -93,14 +107,14 @@ def test_changed_detail_cannot_supply_aliases_or_hide_a_batch_hit() -> None:
             "references": [{"url": "https://example.org/outdated"}],
         },
     ):
-        finding = advisory.check([pkg], Replay(page, detail))["one"]
+        finding = _check([pkg], Replay(page, detail))["one"]
         assert finding.advisory_ids == (_SUMMARY["id"],)
         assert finding.advisories == (
             AdvisoryEvidence(_SUMMARY["id"], "https://osv.dev/vulnerability/PYSEC-2026-17"),
         )
         assert "could not be verified" in finding.details[-1]
     withdrawn = {**_SUMMARY, "withdrawn": "2026-12-21T00:00:00Z"}
-    assert advisory.check([pkg], Replay(page, withdrawn))["one"].state == "no_match"
+    assert _check([pkg], Replay(page, withdrawn))["one"].state == "no_match"
 
 
 def test_fix_is_attributed_to_one_advisory_package_and_release_interval() -> None:
@@ -154,7 +168,7 @@ def test_fix_is_attributed_to_one_advisory_package_and_release_interval() -> Non
         },
         other,
     )
-    result = advisory.check([pkg], fetch)["one"]
+    result = _check([pkg], fetch)["one"]
     assert len(fetch.calls) == 3
     assert result.advisories == (
         AdvisoryEvidence(other["id"], "https://osv.dev/vulnerability/OTHER-2026-1"),
@@ -200,7 +214,7 @@ def test_semver_and_git_ranges_do_not_exchange_version_or_repository_evidence() 
     }
     page = {"vulns": [_SUMMARY]}
     fetch = Replay({"results": [page, page]}, detail, detail)
-    results = advisory.check([source, release, fork], fetch)
+    results = _check([source, release, fork], fetch)
     by_name = {k: v.advisories[0].fixed_events for k, v in results.items() if v.advisories}
     assert by_name == {
         "module": (FixEvent("SEMVER", "1.7.0", "1.10.0"),),
@@ -208,14 +222,14 @@ def test_semver_and_git_ranges_do_not_exchange_version_or_repository_evidence() 
         "fork": (),
     }
     ambiguous = {**detail, "affected": [{"ranges": [git_range, git_range]}]}
-    result = advisory.check([source], Replay({"results": [page]}, ambiguous))["snapshot"]
+    result = _check([source], Replay({"results": [page]}, ambiguous))["snapshot"]
     assert result.advisories and not result.advisories[0].fixed_events
 
 
 def test_no_inferred_public_release_for_a_snapshot_or_disabled_monitor() -> None:
     commit = "0123456789" * 4
     fetch = Replay({"results": [{}]})
-    result = advisory.check(
+    result = _check(
         [
             Subject("a", "1+local", "PyPI", "a"),
             Subject("b", "0+git", "Go", "example.com/b", source_commit=commit),
@@ -232,7 +246,7 @@ def test_cpe_requires_explicit_provider_match_and_complete_pages() -> None:
     rule = {"security": {"vendor": "demo", "product": "pkg", "part": "o"}}
     pkg = Subject("kernel", "1.1", monitors=rule)
     assert (
-        advisory.check([Subject("kernel", "1.1+git", monitors=rule)], Replay())["kernel"].state
+        _check([Subject("kernel", "1.1+git", monitors=rule)], Replay())["kernel"].state
         == "unknown"
     )
     match = {"vulnerable": True, "criteria": "cpe:2.3:o:demo:pkg:*:*:*:*:*:*:*:*"}
@@ -245,7 +259,7 @@ def test_cpe_requires_explicit_provider_match_and_complete_pages() -> None:
     }
     page = {"totalResults": 1, "startIndex": 0, "vulnerabilities": [{"cve": entry}]}
     fetch = Replay(page)
-    finding = advisory.check([pkg], fetch)["kernel"]
+    finding = _check([pkg], fetch)["kernel"]
     assert finding.advisory_ids == (_CVE,)
     assert finding.advisories == (
         AdvisoryEvidence(
@@ -256,9 +270,9 @@ def test_cpe_requires_explicit_provider_match_and_complete_pages() -> None:
     params = parse_qs(urlsplit(fetch.calls[0][0]).query, keep_blank_values=True)
     assert params["cpeName"] == ["cpe:2.3:o:demo:pkg:1.1:*:*:*:*:*:*:*"]
     assert "isVulnerable" in params
-    assert advisory.check([pkg], Replay({**page, "startIndex": 1}))["kernel"].state == "error"
+    assert _check([pkg], Replay({**page, "startIndex": 1}))["kernel"].state == "error"
     match["vulnerable"] = False
-    assert advisory.check([pkg], Replay(page))["kernel"].state == "error"
+    assert _check([pkg], Replay(page))["kernel"].state == "error"
 
 
 def test_lifecycle_resolves_by_local_date_and_rejects_ambiguous_mapping() -> None:
@@ -291,7 +305,7 @@ def test_git_tag_key_and_kev_prioritization_are_independent_of_build_diagnosis()
     repo = "https://github.com/org/project"
     pkg = Subject("app", "v1.2", "GIT", repo, rpm_version="1.2")
     fetch = Replay({"results": [{"vulns": [_SUMMARY]}]}, {**_SUMMARY, "aliases": [_CVE]})
-    findings = advisory.check([pkg], fetch)
+    findings = _check([pkg], fetch)
     assert findings["app"].query == ("GIT", repo, "v1.2")
     assert fetch.calls[0][1] == {
         "queries": [{"package": {"ecosystem": "GIT", "name": repo}, "version": "v1.2"}]
@@ -305,9 +319,6 @@ def test_git_tag_key_and_kev_prioritization_are_independent_of_build_diagnosis()
     assert advisory.prioritize(findings, Replay(None)) == findings
     assert advisory.prioritize(findings, Replay({"count": 2, "vulnerabilities": rows})) == findings
 
-    def exhausted(url: str, *, body: dict[str, Any] | None = None, ttl: int = 0) -> bytes:
-        raise BudgetReached("no requests left")
-
-    assert advisory.prioritize(findings, exhausted)["app"].kev_ids is None
-    clean = advisory.check([pkg], Replay({"results": [{}]}))
+    assert advisory.prioritize(findings, Replay(BudgetReached()))["app"].kev_ids is None
+    clean = _check([pkg], Replay({"results": [{}]}))
     assert advisory.prioritize(clean, Replay()) == clean

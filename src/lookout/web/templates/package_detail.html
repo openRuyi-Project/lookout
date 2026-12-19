@@ -493,6 +493,8 @@ SPDX-License-Identifier: MulanPSL-2.0
               </div>
             {% endfor %}
           {% endif %}
+          {% set many_links = domain == "github" and signal.details | length > 16 %}
+          {% if many_links %}<details><summary>Show all repository links</summary>{% endif %}
           {% for note in signal.details %}
             {% if domain == "github" and note | github_link %}
               <a href="{{ note }}" rel="noopener noreferrer">{{ note }}</a>
@@ -500,6 +502,7 @@ SPDX-License-Identifier: MulanPSL-2.0
               <div>{{ note }}</div>
             {% endif %}
           {% endfor %}
+          {% if many_links %}</details>{% endif %}
           {% if signal.observed_at is not none %}
             <small class="meta-text">
               {% if signal.project %}{{ signal.ecosystem or "" }} {{ signal.project }} {{ signal.version or "" }} · {% endif %}

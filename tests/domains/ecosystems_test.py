@@ -33,6 +33,9 @@ class _Fixture:
         self.records = records
         self.asked: list[str] = []
 
+    def for_signals(self, *signals: tuple[str, str]) -> _Fixture:
+        return self
+
     def __call__(self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600) -> bytes:
         if body is not None:
             assert url == "https://fastapi.metacpan.org/v1/release/_search"
@@ -132,6 +135,7 @@ def test_perl_module_version_is_not_the_owner_distribution_version() -> None:
     result = check_many([target, owner], fixture, selected=frozenset({target.name}))
     assert set(result) == {target.name}
     assert result[target.name][0].state == "blocked"
+    assert result[target.name][0].providers == (("owner", "99.1"), ("perl", "5.32.0"))
     assert "current 2.4: error" in result[target.name][0].summary
     fixture.records["X@2.4"] = _release(
         "X", "2.4", prereqs={"runtime": {"requires": {"Some::Pkg": "1.03"}}}
@@ -143,6 +147,34 @@ def test_perl_module_version_is_not_the_owner_distribution_version() -> None:
         "Bundle", "99.1", provides={"Some::Pkg": {"version": "1.020001"}}
     )
     assert check_many([target, owner], fixture)[target.name][0].state == "compatible"
+
+
+def test_unverified_cpan_provider_does_not_mask_blocked_prerequisite() -> None:
+    target = replace(_PERL, mappings={"cpanmodule.some.pkg": "owner"})
+    owner = Subject("owner", "99.1", "CPAN", "Bundle")
+    other = Subject("perl-other", "1.0", "CPAN", "Other-Mod")
+    reqs = {"Some::Pkg": "v1.20.1", "Other::Mod": "1.0"}
+    fixture = _Fixture(
+        {
+            "X@2.4": _release("X", "2.4", prereqs={"runtime": {"requires": reqs}}),
+            "X@2.5": _release("X", "2.5", prereqs={"runtime": {"requires": reqs}}),
+            "Bundle@99.1": _release("Bundle", "99.1", provides={"Some::Pkg": {"version": "1.02"}}),
+            "Other-Mod@1.0": '{"hits":{"hits":[]}}',
+        }
+    )
+    (blocked,) = check_many([target, owner, other], fixture, selected=frozenset({target.name}))[
+        target.name
+    ]
+    assert blocked.state == "blocked"
+    assert blocked.providers == (("owner", "99.1"), ("perl-other", "1.0"))
+    assert any("Other::Mod requires 1.0: unknown (unknown)" in d for d in blocked.details)
+    fixture.records["Bundle@99.1"] = _release(
+        "Bundle", "99.1", provides={"Some::Pkg": {"version": "1.020001"}}
+    )
+    (unknown,) = check_many([target, owner, other], fixture, selected=frozenset({target.name}))[
+        target.name
+    ]
+    assert unknown.state == "unknown"
 
 
 @pytest.mark.parametrize(

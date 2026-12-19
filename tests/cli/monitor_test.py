@@ -9,15 +9,22 @@
 import json
 import time
 from contextlib import closing
+from dataclasses import replace
+from itertools import chain
 from pathlib import Path
+from shutil import copytree
 from typing import Any
 
 import httpx2
 import pytest
+from fastapi.testclient import TestClient
 
 from lookout.cli import main
 from lookout.config import CatalogManager
+from lookout.domains.monitoring.collector import run_checks
 from lookout.domains.monitoring.collector.http import BudgetReached, EvidenceClient, FetchError
+from lookout.domains.monitoring.inventory import load_inventory
+from lookout.domains.monitoring.models import REVIEW_STATES, SCOPES
 from lookout.domains.rpm_spec.models import (
     DisabledCheck,
     SpecFact,
@@ -40,7 +47,11 @@ from lookout.kernel import (
     open_writer,
     sync_catalog_streams,
 )
-from lookout.kernel.projection import MonitorPoll, StalePublicationError
+from lookout.kernel.projection import MONITOR_DOMAINS, MonitorPoll, StalePublicationError
+from lookout.kernel.query import PackageQuery
+from lookout.web.actions import action_scope
+from lookout.web.app import create_app
+from lookout.web.detail import DOMAIN_LABELS
 
 _HEAD = "b" * 40
 _NAMES = ("rust-syn-1", "rust-syn-2")
@@ -58,9 +69,10 @@ def _spec(name: str, version: str, now: int) -> ObservationWrite:
         license="MIT",
         url=None,
         description=None,
-        buildsystem="cargo",
+        buildsystem="cargo" if name in _NAMES else None,
         go_module=None,
-        sources=(SpecFileRef(0, f"https://static.crates.io/crates/syn/{version}/download"),),
+        sources=(SpecFileRef(0, f"https://static.crates.io/crates/syn/{version}/download"),)
+        if name in _NAMES else (),
         subpackages=(),
         patch_cves=(),
         changelog_cves=(),
@@ -89,12 +101,19 @@ def _spec(name: str, version: str, now: int) -> ObservationWrite:
 
 @pytest.fixture
 def published(tmp_path: Path, fixture_catalog_dir: Path) -> tuple[Path, list[str]]:
+    return _publish(tmp_path, fixture_catalog_dir)
+
+
+def _publish(
+    tmp_path: Path, fixture_catalog_dir: Path, packages: dict[str, str] | None = None,
+) -> tuple[Path, list[str]]:
     db = tmp_path / "catalog.db"
     overlay = tmp_path / "lookout.toml"
     overlay.write_text(f'[runtime]\ndb_path="{db.as_posix()}"\n', encoding="utf-8")
     now = int(time.time())
     catalog = CatalogManager(fixture_catalog_dir, overlay).current
-    packages = dict(zip(_NAMES, ("1.0.0", "2.0.0"), strict=True))
+    if packages is None:
+        packages = dict(zip(_NAMES, ("1.0.0", "2.0.0"), strict=True))
     with closing(open_writer(db)) as writer:
         sync_catalog_streams(writer, catalog)
         commit_package_batch(
@@ -131,6 +150,109 @@ def test_explain_no_track_and_gaps(
     report = json.loads(capsys.readouterr().out)
     assert report["total"] == 2 and len(report["items"]) == 1
     assert main(["explain", *args, "absent"]) == 2
+
+
+def test_monitor_scopes_cover_publication_review_and_display() -> None:
+    assert set(chain.from_iterable(SCOPES.values())) == MONITOR_DOMAINS == REVIEW_STATES.keys()
+    assert DOMAIN_LABELS.keys() >= MONITOR_DOMAINS
+
+
+def test_explain_inherited_disable_is_not_an_unrun_check(
+    tmp_path: Path, fixture_catalog_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = copytree(fixture_catalog_dir, tmp_path / "catalog")
+    name = _NAMES[0]
+    with (cfg / "packages.toml").open("a", encoding="utf-8") as f:
+        f.write(f"\n[{name}.monitors]\nupstream_requirements = false\n")
+    db, args = _publish(tmp_path, cfg)
+    assert main(["explain", *args, name]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["disabled"] == ["ecosystem_requires", "upstream_requirements"]
+    assert info["declared_disabled"] == ["upstream_requirements"]
+    assert "ecosystem_requires" not in info["not_run"] and "yanked" in info["not_run"]
+
+    with TestClient(create_app(db_path=db, catalog=CatalogManager(cfg).current)) as client:
+        detail = client.get(f"/api/v1/packages/{name}?stream=creek").raise_for_status().json()
+        work = client.get("/api/v1/worklist?stream=creek&monitoring=true").raise_for_status().json()
+    assert detail["monitoring"]["ecosystem_requires"]["disabled"]
+    assert name not in work["monitoring"]
+
+
+def test_go_queue_depends_only_on_this_manifest_and_its_compiler(
+    tmp_path: Path,
+    fixture_catalog_dir: Path,
+) -> None:
+    cfg = copytree(fixture_catalog_dir, tmp_path / "catalog")
+    proxy = "https://proxy.golang.org/example.com"
+    with (cfg / "versions.toml").open("a", encoding="utf-8") as f:
+        for name in ("a", "b"):
+            f.write(f'\n[{name}]\nsource="go_proxy"\nurl="{proxy}/{name}/@latest"\n')
+    db, _ = _publish(tmp_path, cfg, {"a": "1.0.0", "b": "1.0.0", "go": "1.21.0"})
+    cat = CatalogManager(cfg).current
+    now = int(time.time())
+
+    def serve(request: httpx2.Request) -> httpx2.Response:
+        module, suffix = request.url.path.strip("/").split("/@v/")
+        body = "v1.0.0" if suffix == "list" else f"module {module}\ngo 1.22.0"
+        return httpx2.Response(200, stream=httpx2.ByteStream(body.encode()))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(serve)) as http,
+    ):
+
+        def poll(*names: str) -> int:
+            inventory = load_inventory(conn, cat, "creek", now)
+            report = run_checks(
+                conn,
+                inventory,
+                cat,
+                "ecosystems",
+                frozenset(names),
+                EvidenceClient(conn, http, now, 0, 30),
+            )
+            assert not report["requests"] and not report["interrupted"]
+            return int(report["observations_written"])
+
+        def queue(t: int) -> tuple[str, ...] | None:
+            return action_scope(conn, cat, PackageQuery("creek"), "ecosystem_requires", t).names
+
+        # The withdrawal list expires before either module's own go.mod.
+        for name, ttl in (("a", 1000), ("b", 5)):
+            for path, remaining in (("list", 1), ("v1.0.0.mod", ttl)):
+                seed = EvidenceClient(conn, http, now, 1, 5)
+                seed(f"{proxy}/{name}/@v/{path}", ttl=remaining)
+                commit_package_batch(conn, upstream_evidence=tuple(seed.writes.values()), now=now)
+        assert poll("a", "b") == 4
+        assert set(queue(now + 1) or ()) == {"a", "b"}
+        assert queue(now + 5) == ("a",) and queue(now + 1000) == ()
+
+        def upgrade(name: str) -> None:
+            commit_package_batch(
+                conn,
+                now=now,
+                sources=[
+                    PackageSourceWrite("creek", name, spec_commit=_HEAD, packaged_version="1.23.0")
+                ],
+                observations=[_spec(name, "1.23.0", now)],
+            )
+
+        upgrade("b")
+        assert poll("a") == 0 and queue(now) == ("a",)
+        compiler = replace(_spec("go", "1.21.0", now), stale_after_sec=10)
+        commit_package_batch(conn, now=now, observations=[compiler])
+        assert poll("a") == 1
+        assert queue(now + 9) == ("a",) and queue(now + 10) == ()
+        with TestClient(create_app(db_path=db, catalog=cat, clock=lambda: now)) as web:
+            url = "/api/v1/packages/a?stream=creek"
+            before = web.get(url).raise_for_status()
+            check = before.json()["monitoring"]["ecosystem_requires"]
+            assert not check["historical"] and check["providers"] == [["go", "1.21.0"]]
+            upgrade("go")
+            after = web.get(url, headers={"If-None-Match": before.headers["etag"]})
+            assert after.json()["monitoring"]["ecosystem_requires"]["historical"]
+        assert queue(now) == ()  # Retire the old verdict before the next monitor pass.
+        assert poll("a") == 1 and queue(now) == ()
 
 
 def _registry(monkeypatch: pytest.MonkeyPatch, code: int) -> list[str]:
@@ -261,6 +383,41 @@ def test_exact_profile_short_ttl_and_no_unbacked_304(tmp_path: Path) -> None:
             offline("https://pypi.org.example.invalid/")
 
 
+@pytest.mark.parametrize(
+    "tag,keep",
+    [
+        ('""', True),
+        ('W/"abc"', True),
+        ('"' + "x" * 256 + '"', True),
+        ('"' + "x" * 257 + '"', False),
+        ('"one", "two"', False),
+    ],
+)
+def test_pypi_and_monitor_accept_the_same_identity_and_etag(
+    tmp_path: Path, tag: str, keep: bool
+) -> None:
+    data = b'{"info":{"name":"demo","version":"1.0","requires_dist":[]}}'
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx2.Response(
+            200,
+            headers={"ETag": tag, "Content-Encoding": "Identity"},
+            stream=httpx2.ByteStream(data),
+        )
+
+    with (
+        closing(open_writer(tmp_path / "db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        release = fetch_pypi_release_requirements(http, "demo", "1.0")
+        assert release.release is not None
+        read = EvidenceClient(conn, http, 101, 1, 10)
+        assert read("https://pypi.org/pypi/demo/1.0/json") == data
+        (write,) = read.writes.values()
+        assert release.etag == write.etag == (tag if keep else None)
+
+
 def test_index_revalidation_and_withdrawal_without_version_change(tmp_path: Path) -> None:
     tags: list[str | None] = []
     url = "https://index.crates.io/3/s/syn"
@@ -303,6 +460,60 @@ def test_interrupted_scan_can_resume_with_cached_responses(tmp_path: Path) -> No
             read("https://index.crates.io/3/l/log")
         commit_package_batch(conn, upstream_evidence=tuple(read.writes.values()), now=100)
         assert EvidenceClient(conn, client, 101, 0, 10)(first) == raw
+
+
+def test_slow_osv_tags_do_not_block_releases_or_retire_unfinished_work(
+    published: tuple[Path, list[str]],
+    fixture_catalog_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db, _ = published
+    catalog = CatalogManager(fixture_catalog_dir).current
+    now = int(time.time())
+    release, tag = _NAMES
+    calls: list[str] = []
+
+    def respond(req: httpx2.Request) -> httpx2.Response:
+        queries = json.loads(req.content)["queries"]
+        assert len(queries) == 1  # A mixed batch gives both packages the slowest deadline.
+        ecosystem = queries[0]["package"]["ecosystem"]
+        calls.append(ecosystem)
+        timeout = req.extensions["timeout"]
+        assert timeout["connect"] <= 12
+        if ecosystem == "GIT" and timeout["read"] < 16.37:
+            elapsed = time.monotonic() + timeout["read"]
+            monkeypatch.setattr(time, "monotonic", lambda: elapsed)
+            raise httpx2.ReadTimeout("slow tag", request=req)
+        return httpx2.Response(200, stream=httpx2.ByteStream(b'{"results":[{}]}'))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(respond)) as http,
+    ):
+        def poll(t: int, seconds: int, selected: frozenset[str], version: str) -> dict[str, Any]:
+            inv = load_inventory(conn, catalog, "creek", t)
+            entry = inv.entries[tag]
+            subject = replace(
+                entry.subject, ecosystem="GIT", project="https://github.com/x/y", version=version
+            )
+            inv.entries[tag] = replace(entry, subject=subject)
+            return run_checks(
+                conn, inv, catalog, "security", selected, EvidenceClient(conn, http, t, 2, seconds)
+            )
+
+        assert not poll(now, 45, frozenset({tag}), "v1")["interrupted"]
+        calls.clear()
+        report = poll(now + 1, 5, frozenset(), "v2")
+        assert calls == ["crates.io", "GIT"] and report["interrupted"]
+        assert report["observations_written"] == 1
+        assert report["outcomes"] == {"security:no_match": 1}
+        timestamps = conn.execute(
+            "SELECT p.name, o.checked_at FROM observations o JOIN packages p USING(pkg_id) "
+            "WHERE o.domain='security'"
+        )
+        assert dict(timestamps) == {release: now + 1, tag: now}
+        # A local deadline, unlike a provider outage, permits an immediate retry.
+        assert not poll(now + 2, 45, frozenset({tag}), "v2")["interrupted"]
 
 
 def test_github_budget_resumes_and_only_complete_passes_retire_links(

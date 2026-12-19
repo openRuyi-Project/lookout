@@ -9,7 +9,7 @@
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 from urllib.parse import quote
 
@@ -21,7 +21,7 @@ from lookout.domains.upstream_version.models import (
     semver_sort_key,
 )
 
-from .models import Fetch, FetchError, Finding, Subject, monitor_disabled
+from .models import Fetch, FetchError, FetchPool, Finding, Subject, monitor_disabled
 
 _DOMAIN = "ecosystem_requires"
 _INVALID = (ValueError, TypeError, KeyError, IndexError, RecursionError)
@@ -149,8 +149,7 @@ def _components(s: Subject, fetch: Fetch, cfg: Mapping[str, Any]) -> dict[str, s
     return floors
 
 
-def _go(s: Subject, project: str, fetch: Fetch) -> Finding:
-    value = s.versions.get(s.mappings.get("go", "go"), "")
+def _go(s: Subject, project: str, fetch: Fetch, value: str) -> Finding:
     components = s.monitors.get("upstream_requirements", {}).get("go")
     if components is not None:
         # A bundled sibling is pinned by its containing source archive, not the next tag.
@@ -242,10 +241,18 @@ class _Packages:
     inventory: Mapping[str, Subject]
     distributions: Mapping[str, list[Subject]]
     fetch: Fetch
+    used: dict[str, str] = field(default_factory=dict[str, str])
+
+    def tool(self, s: Subject, tool: str) -> str | None:
+        name = s.mappings.get(tool, tool)
+        if version := s.versions.get(name):
+            self.used[name] = version
+            return version
+        return None
 
     def installed(self, s: Subject, module: str) -> str | None:
         if module == "perl":
-            return s.versions.get(s.mappings.get("perl", "perl"))
+            return self.tool(s, "perl")
         key = "cpanmodule." + module.lower().replace("::", ".")
         owner = self.inventory.get(s.mappings[key]) if key in s.mappings else None
         if key not in s.mappings:
@@ -255,8 +262,12 @@ class _Packages:
                 owner = candidates[0]
         if owner is None or owner.ecosystem != "CPAN" or not owner.project:
             return None
-        provider = _release(owner.project, owner.version, self.fetch)
-        info = _object(_object(provider.get("provides", {})).get(module, {}))
+        self.used[owner.name] = owner.rpm_version or owner.version
+        try:
+            provider = _release(owner.project, owner.version, self.fetch)
+            info = _object(_object(provider.get("provides", {})).get(module, {}))
+        except _INVALID:
+            return None
         version = info.get("version")
         return (
             version
@@ -291,16 +302,20 @@ class _Packages:
 
 
 def check_many(
-    subjects: Sequence[Subject], fetch: Fetch, *, selected: frozenset[str] = frozenset()
+    subjects: Sequence[Subject], pool: FetchPool,
+    *, selected: frozenset[str] = frozenset()
 ) -> dict[str, tuple[Finding, ...]]:
     """Selected packages may reference component evidence from elsewhere in the same stream."""
     groups: dict[str, list[Subject]] = {}
     for item in subjects:
         if item.ecosystem == "CPAN" and item.project:
             groups.setdefault(item.project, []).append(item)
-    packages = _Packages({item.name: item for item in subjects}, groups, fetch)
+    inventory = {item.name: item for item in subjects}
     return {
-        s.name: _check(s, packages, bool(selected))
+        s.name: _check(
+            s, _Packages(inventory, groups, pool.for_signals((s.name, _DOMAIN))),
+            pool.for_signals((s.name, "yanked")), bool(selected),
+        )
         for s in subjects
         if s.ecosystem in {"Go", "CPAN"} and (not selected or s.name in selected)
     }
@@ -309,7 +324,7 @@ def check_many(
 def _requirements(s: Subject, project: str, packages: _Packages) -> Finding:
     try:
         if s.ecosystem == "Go":
-            return _go(s, project, packages.fetch)
+            return _go(s, project, packages.fetch, packages.tool(s, "go") or "")
         return packages.cpan(s, project)
     except FetchError:
         return Finding(_DOMAIN, "error", "Release metadata unavailable")
@@ -337,7 +352,9 @@ def _compare(s: Subject, project: str, packages: _Packages) -> Finding:
     )
 
 
-def _check(s: Subject, packages: _Packages, explicit: bool) -> tuple[Finding, ...]:
+def _check(
+    s: Subject, packages: _Packages, fetch_withdrawal: Fetch, explicit: bool
+) -> tuple[Finding, ...]:
     result: list[Finding] = []
     if not s.project:
         return ()
@@ -353,11 +370,12 @@ def _check(s: Subject, packages: _Packages, explicit: bool) -> tuple[Finding, ..
         )
     if withdrawal:
         try:
-            result.append(_withdrawal(s.project, s.version, packages.fetch))
+            result.append(_withdrawal(s.project, s.version, fetch_withdrawal))
         except FetchError:
             result.append(Finding("yanked", "error", "Go proxy unavailable"))
         except _INVALID:
             result.append(Finding("yanked", "unknown", "Go withdrawal evidence unavailable"))
     if requirements:
-        result.append(_compare(s, s.project, packages))
+        assessment = _compare(s, s.project, packages)
+        result.append(replace(assessment, providers=tuple(sorted(packages.used.items()))))
     return tuple(result)

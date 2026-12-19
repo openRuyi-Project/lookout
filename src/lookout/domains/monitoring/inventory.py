@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
-from lookout.config import PackagePolicy, ResolvedCatalog, VersionTrack, canonical_digest
+from lookout.config import PackagePolicy, ResolvedCatalog, VersionTrack
 from lookout.domains.rpm_spec.models import (
     SpecFact,
     TargetSpecSummary,
@@ -23,7 +23,6 @@ from lookout.domains.upstream_version.models import (
     source_snapshot,
     source_tag,
     track_registry_identity,
-    track_upstream_id,
 )
 from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
 
@@ -50,7 +49,6 @@ class Inventory:
     revision: int
     head: str
     entries: dict[str, Entry]
-    dependency_key: str
     total: int
 
 
@@ -58,15 +56,10 @@ def _candidate(row: sqlite3.Row, policy: PackagePolicy, track: VersionTrack | No
     if not track or not row["version_json"]:
         return None
     fact = decode_upstream_version_fact(row["version_json"], expected_name=row["name"])
-    if (
-        fact.fact_state == "outdated"
-        and fact.matches_comparison(policy, track)
-        and fact.upstream_id == track_upstream_id(track)
-        and fact.spec_commit == row["spec_commit"]
-        and fact.packaged_version == row["packaged_version"]
-    ):
-        return fact.latest_version
-    return None
+    candidate = fact.release_candidate(
+        policy, track, spec_commit=row["spec_commit"], packaged_version=row["packaged_version"]
+    )
+    return candidate[1] if candidate else None
 
 
 def _source(row: sqlite3.Row) -> SpecFact | None:
@@ -213,6 +206,5 @@ def load_inventory(
         revision,
         head,
         entries,
-        canonical_digest((versions, catalog.dependencies.fingerprint)),
         total,
     )

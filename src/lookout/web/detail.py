@@ -17,7 +17,7 @@ from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from lookout.config import BuildTarget, PackagePolicy, ResolvedCatalog, StreamConfig
-from lookout.domains.monitoring.models import Finding, monitor_disabled
+from lookout.domains.monitoring.models import Finding, effective_disabled, rule_fingerprint
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -172,6 +172,7 @@ class MonitoringView(Finding):
     project: str | None = None
     version: str | None = None
     candidate: str | None = None
+    rule_fingerprint: str | None = None
     check_state: str = "not_applicable"
     observed_at: int | None = None
     disabled: bool = False
@@ -193,6 +194,23 @@ class _Source:
     packaged_version: str | None
 
 
+# A compiler can be upgraded between two monitor passes. Check just the saved
+# providers in the same snapshot as the detail or queue, not the whole stream.
+_CURRENT_INPUT = """
+    c.attempt_fingerprint = c.input_fingerprint
+    AND (c.domain NOT IN ('ecosystem_requires', 'toolchain') OR NOT EXISTS (
+        SELECT 1 FROM json_each(f.fact_json, '$.providers') dep
+        WHERE NOT EXISTS (
+            SELECT 1 FROM packages provider JOIN observation_checks spec USING (pkg_id)
+            WHERE provider.stream_id=p.stream_id AND provider.name=dep.value ->> 0
+              AND provider.packaged_version=dep.value ->> 1
+              AND spec.domain='rpm_spec' AND spec.check_state IN ('ok', 'degraded')
+              AND spec.input_fingerprint=spec.attempt_fingerprint AND spec.stale_at > :ts
+        )
+    ))
+"""
+
+
 def _current(row: sqlite3.Row | None, ts: int) -> bool:
     return bool(
         row and row["current_input"] and row["check_state"] == "ok"
@@ -208,10 +226,14 @@ def _monitoring(
     published: bool,
     candidate: tuple[str, str] | None,
     ts: int,
+    *,
+    sparse: bool = False,
 ) -> dict[str, MonitoringView]:
     views: dict[str, MonitoringView] = {}
-    for domain in sorted(MONITOR_DOMAINS & (checks.keys() | policy.disabled_monitors)):
-        disabled = monitor_disabled(domain, policy.disabled_monitors)
+    off = effective_disabled(policy.disabled_monitors)
+    domains = checks.keys() if sparse else checks.keys() | off
+    for domain in sorted(MONITOR_DOMAINS.intersection(domains)):
+        disabled = domain in off
         if domain not in facts:
             state = "disabled" if disabled else checks[domain]["check_state"]
             views[domain] = MonitoringView(
@@ -228,6 +250,7 @@ def _monitoring(
         stale = row["stale_at"] is not None and row["stale_at"] <= ts
         historical = (
             disabled or not published or not _current(row, ts)
+            or fact.rule_fingerprint != rule_fingerprint(domain, policy.monitors)
             or fact.spec_commit != item.spec_commit
             or fact.packaged_version != item.packaged_version
             or (fact.candidate is not None and candidate != (
@@ -418,22 +441,12 @@ def _candidate_release(
     checks: dict[str, sqlite3.Row],
     ts: int,
 ) -> tuple[str, str] | None:
-    # A label or watch can change without moving the release; a reused track ID cannot prove it.
+    if version is None or not _current(checks.get(VERSION_DOMAIN_ID), ts):
+        return None
     track = catalog.tracks.get(policy.comparison_track or "")
-    latest = checks.get(VERSION_DOMAIN_ID)
-    if (
-        _current(latest, ts)
-        and track
-        and version
-        and version.fact_state == "outdated"
-        and version.spec_commit == item.spec_commit
-        and version.packaged_version == item.packaged_version
-        and version.latest_version
-        and version.upstream_id
-        and version.matches_comparison(policy, track)
-    ):
-        return version.upstream_id, version.latest_version
-    return None
+    return version.release_candidate(
+        policy, track, spec_commit=item.spec_commit, packaged_version=item.packaged_version
+    )
 
 
 def worklist_monitoring(
@@ -452,18 +465,21 @@ def worklist_monitoring(
     if domains.intersection({"license", "toolchain", "ecosystem_requires"}):
         requested = domains | {VERSION_DOMAIN_ID}
     records = conn.execute(
-        """
+        f"""
         SELECT p.name, p.spec_commit, p.packaged_version, c.domain, c.fact_state,
                c.check_state, c.observed_at, c.stale_at, f.fact_json,
-               c.attempt_fingerprint = c.input_fingerprint AS current_input
-        FROM json_each(?) AS selection
-        JOIN packages p ON p.stream_id=? AND p.name=selection.value
+               {_CURRENT_INPUT} AS current_input
+        FROM json_each(:names) AS selection
+        -- Drive indexed package lookups from the selection, not a JSON scan per row.
+        CROSS JOIN packages p ON p.stream_id=:stream AND p.name=selection.value
         JOIN observation_checks c ON c.pkg_id=p.pkg_id
         LEFT JOIN observation_facts f ON f.pkg_id=p.pkg_id AND f.domain=c.domain
-        WHERE c.domain IN (SELECT value FROM json_each(?))
+        WHERE c.domain IN (SELECT value FROM json_each(:domains))
         ORDER BY p.pkg_id
         """,
-        (json.dumps(names), stream_id, json.dumps(sorted(requested))),
+        dict(
+            names=json.dumps(names), stream=stream_id, domains=json.dumps(sorted(requested)), ts=ts
+        ),
     )
     result: dict[str, dict[str, MonitoringView]] = {}
     for name, group in groupby(records, itemgetter("name")):
@@ -479,7 +495,7 @@ def worklist_monitoring(
             _version_fact(name, facts) if latest and latest["fact_state"] == "outdated" else None
         )
         candidate = _candidate_release(item, catalog, policy, version, checks, ts)
-        result[name] = _monitoring(facts, checks, policy, item, True, candidate, ts)
+        result[name] = _monitoring(facts, checks, policy, item, True, candidate, ts, sparse=True)
     return result
 
 
@@ -527,16 +543,16 @@ def detail_snapshot(
         checks = {
             r["domain"]: r
             for r in conn.execute(
-                """
+                f"""
                 SELECT c.domain, c.fact_state, c.check_state, c.observed_at, c.checked_at,
                        c.stale_at, c.next_due_at, c.failure_count, c.last_error,
-                       c.attempt_fingerprint = c.input_fingerprint AS current_input, f.fact_json
-                FROM observation_checks AS c
+                       {_CURRENT_INPUT} AS current_input, f.fact_json
+                FROM observation_checks AS c JOIN packages p USING (pkg_id)
                 LEFT JOIN observation_facts AS f ON f.pkg_id = c.pkg_id AND f.domain = c.domain
-                    AND c.domain = 'obs_build'
-                WHERE c.pkg_id = ? ORDER BY c.domain
+                    AND c.domain IN ('obs_build', 'toolchain', 'ecosystem_requires')
+                WHERE c.pkg_id = :pkg_id ORDER BY c.domain
                 """,
-                (row.pkg_id,),
+                dict(pkg_id=row.pkg_id, ts=ts),
             )
         }
         obs, match = _obs_evidence(conn, stream, name, checks.get("obs_build"), ts)
@@ -553,7 +569,7 @@ def detail_snapshot(
             theme,
             name,
             row.is_stale,
-            tuple(s.domain for s in statuses if s.is_stale),
+            tuple((s.domain, s.is_stale, checks[s.domain]["current_input"]) for s in statuses),
             match,
             requires_due,
             policy.notes,

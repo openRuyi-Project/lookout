@@ -12,6 +12,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeGuard
 
+from lookout.config import canonical_digest
+
 
 class BudgetReached(RuntimeError):
     """Stop a pass without turning unattempted requests into negative results."""
@@ -25,6 +27,12 @@ class Fetch(Protocol):
     def __call__(
         self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600
     ) -> bytes: ...
+
+
+class FetchPool(Protocol):
+    """A shared response limits only the findings it actually supports."""
+
+    def for_signals(self, *signals: tuple[str, str]) -> Fetch: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,12 +95,26 @@ class Finding:
     query: tuple[str, str, str] | None = None
     kev_ids: tuple[str, ...] | None = None
     advisories: tuple[AdvisoryEvidence, ...] | None = None
+    # Local RPM versions justify the decision independently of the upstream manifest.
+    providers: tuple[tuple[str, str], ...] = ()
+
+
+def rule_fingerprint(domain: str, monitors: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """Bind a decision to its own rule, not to the entire catalog revision."""
+    key = "upstream_requirements" if domain == "ecosystem_requires" else domain
+    rule = monitors.get(key)
+    return canonical_digest(rule) if rule is not None else None
+
+
+def effective_disabled(declared: frozenset[str]) -> frozenset[str]:
+    # Upstream dependency policy spans ecosystems, but Go retractions remain independent.
+    if "upstream_requirements" in declared:
+        return declared | {"ecosystem_requires"}
+    return declared
 
 
 def monitor_disabled(domain: str, disabled: frozenset[str]) -> bool:
-    return domain in disabled or (
-        domain == "ecosystem_requires" and "upstream_requirements" in disabled
-    )
+    return domain in effective_disabled(disabled)
 
 
 SCOPES = {

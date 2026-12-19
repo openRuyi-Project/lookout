@@ -106,6 +106,16 @@ def _file_status(filename: str, payload: _Row) -> Finding:
     return _withdrawal(matches[0].get("yanked") if len(matches) == 1 else None, filename)
 
 
+def _pypi_active(info: _Row, payload: _Row) -> bool:
+    if isinstance(yanked := info.get("yanked"), bool):
+        return not yanked
+    try:
+        files = _rows(payload.get("urls", []))
+    except ValueError:
+        return False
+    return bool(files) and any(r.get("yanked") is False for r in files)
+
+
 def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
     results: list[Finding] = []
     filename = None
@@ -128,7 +138,7 @@ def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
         results.append(_file_status(filename, payload))
     if candidate:
         try:
-            target, _ = _pypi(fetch, name, candidate)
+            target, target_payload = _pypi(fetch, name, candidate)
         except _BAD_RESPONSE:
             results.append(Finding("license", "error", "PyPI candidate unavailable or invalid"))
         else:
@@ -137,6 +147,8 @@ def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
                     current.get("license_expression") or current.get("license"),
                     target.get("license_expression") or target.get("license"),
                 )
+                if _pypi_active(target, target_payload)
+                else Finding("license", "unknown", "Candidate release is withdrawn or unverified")
             )
     return results
 
@@ -173,7 +185,8 @@ def _msrv(s: Subject, release: _Row) -> Finding:
     if release.get("yanked") is not False:
         return Finding("toolchain", "unknown", "Candidate release is withdrawn or unverified")
     required = release.get("rust_version")
-    local = s.versions.get(s.mappings.get("rust", ""))
+    compiler = s.mappings.get("rust", "")
+    local = s.versions.get(compiler)
     numeric = r"[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4})?"
     if not (
         isinstance(required, str)
@@ -186,6 +199,7 @@ def _msrv(s: Subject, release: _Row) -> Finding:
         "toolchain",
         "blocked" if Version(local) < Version(required) else "compatible",
         f"Candidate {release['vers']} needs Rust {required}; observed {local}",
+        providers=((compiler, local),),
     )
 
 
@@ -223,14 +237,15 @@ def _crate_license(fetch: Fetch, project: str, version: str, candidate: str) -> 
     url = f"https://crates.io/api/v1/crates/{project}"
     data = _row(json.loads(fetch(url, ttl=7 * 86400)))
     records = _crate_versions(_rows(data.get("versions")), "crate", "num", project)
+    target = _candidate(records, candidate)
+    if target.get("yanked") is not False:
+        return Finding("license", "unknown", "Candidate release is withdrawn or unverified")
 
     def declaration(row: _Row) -> str | None:
         raw = row.get("license")
         return raw.replace("/", " OR ") if isinstance(raw, str) else None
 
-    return _license(
-        declaration(records.get(version, {})), declaration(_candidate(records, candidate))
-    )
+    return _license(declaration(records.get(version, {})), declaration(target))
 
 
 def check(subject: Subject, fetch: Fetch) -> tuple[Finding, ...]:

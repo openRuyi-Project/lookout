@@ -23,7 +23,9 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
 
 * `explain`: effective comparison and watch rules, disabled and unrun checks,
   SPEC evaluation and %check declaration per target, origin, candidate and
-  observation times. A nonempty %check is **not** proof of a passing test.
+  observation times. `declared_disabled` lists explicit rules. `disabled` includes
+  inherited exclusions. `not_run` excludes both disabled and recorded checks.
+  A nonempty %check is **not** proof of a passing test.
 * `gaps`: untracked version comparisons, ordered by descending reverse dependency
   count then name. An absent comparison does not imply absent source evidence.
 * `monitor`: repeat `--package` to sample a cohort. Omit it to consider the stream.
@@ -50,7 +52,7 @@ Never derive a repository from an RPM package name or a project homepage.
 | --check | Evidence and interpretation |
 | --- | --- |
 | registry | [Cargo index](https://doc.rust-lang.org/cargo/reference/registry-index.html): look up the current tag even if yanked; compare candidate rust_version to the mapped compiler. A newer maintenance line is not itself a blocker. [PyPI](https://docs.pypi.org/api/json/): check only the matching Source0 sdist, not an unrelated wheel. |
-| license | Compare SPDX expressions for identified current and candidate releases. Use PyPI release declarations or the separate crates.io project endpoint. Missing or free-form text is unknown. Not a legal assessment or a file audit. |
+| license | Compare SPDX expressions for identified current and candidate releases. Use PyPI release declarations or the separate crates.io project endpoint. Missing or free-form text, or a withdrawn candidate, is unknown. Not a legal assessment or a file audit. |
 | security | [OSV](https://google.github.io/osv.dev/post-v1-querybatch/) groups exact release/commit queries, follows per-item pages and verifies aliases. Reviewed vendor/product rules select NVD instead. An advisory is a review lead, not proof of a vulnerable build. A patch mention is not proof of a fix. No match does not clear bundled code. |
 | eol | Share product calendars. An explicit product and cycle_parts take priority over a unique PURL mapping. Evaluate the local cycle as of the UTC date, not the latest product version. |
 | github | Open issues and PRs in the stream repository. Distinguish changed SPECS paths from title/label hints. Partial file coverage cannot clear existing links. A PR is not a landed fix. |
@@ -71,10 +73,23 @@ The writer shares the collection lock. Start with a small sample outside the
 OBS window. Defaults: 100 requests, 45 seconds of request budget, 8 MiB per
 response. These are not wall-clock guarantees for the entire command.
 Zero requests permits cache reads and **can publish** local decisions. It is
-not a dry run. An interrupted pass retains completed HTTP work. Only GitHub can publish
-confirmed links from a partial scan: `github_complete=false`, exit 1, no
-retirement of unseen links. A [3,000-file ceiling](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
-is not proof of absence. Repeat the same selection to advance from cached pages. Rate
+not a dry run. An interrupted pass retains completed HTTP work. It never
+retires unseen rows. Two checks can also publish verified work on exit 1:
+
+* Security sends registry releases and exact commits before repository tags.
+  Separate batches of up to 128 keys keep slow tag lookups out of otherwise
+  fast requests. Completed batches publish in one revision-checked transaction.
+  An interrupted batch contributes no new verdicts. A missing KEV lookup
+  leaves priority unverified. Only POST to OSV `/v1/querybatch` gets a 30 s read
+  timeout. Other timeouts stay at 12 s or less. The remaining request budget
+  caps both. Running out of local time does not start a provider cooldown.
+* GitHub returns `github_complete=false` on interruption. A partial scan can
+  add confirmed paths and issue hints. Only a complete PR file list without
+  any SPECS paths permits title or label hints for that PR. A
+  [3,000-file ceiling](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
+  is not proof of absence. Both queues use the entire set of links.
+
+Repeat the same selection to advance from cached pages. Rate
 limits, transport outages and HTTP 5xx stop the pass; shared failures appear
 on /status. A busy writer exits 75. Interruption or error/partial outcomes
 exit 1. Invalid configuration or absent published inventory exits 2.
@@ -86,7 +101,24 @@ produce them from a 304. GitHub listings expire after ten minutes. PR file pages
 use the activity timestamp when available, with a one-day ceiling, otherwise
 ten minutes. Replaying fresh pages does not consume the request budget. Release checks are bounded
 by their SPEC and, where relevant, comparison deadlines; EOL also expires at
-UTC midnight. Run a new check to refresh these optional signals.
+UTC midnight. A batch shares transport and budget, not a single expiry.
+Each registry, advisory or ecosystem decision expires with the first input
+it used. A Go retraction and a compiler check can use different manifests.
+A repository scan has one inventory. Run a new check to refresh these signals.
+
+An explicit monitor rule stamps its findings with `rule_fingerprint`. Changing
+the rule marks prior results historical in detail and worklist views even when
+the SPEC is unchanged. For example, changing an EOL cycle width does not
+invalidate a withdrawal. Facets still show the last observation. After upgrading,
+rerun checks with explicit rules before removing any: older records cannot
+distinguish a removed rule from automatic discovery.
+
+Toolchain and ecosystem findings record the local `providers` they used as
+RPM package name and version pairs. A provider change retires the old action
+at read time. The next check recomputes it. Changing an unrelated package does
+not invalidate the finding. After upgrading a database with older findings
+that lack provider identities, rerun `registry` and `ecosystems` before relying
+on either queue.
 
 Security evidence includes the query triple (ecosystem, subject, version),
 or (`commit`, empty string, full SHA), or (`NVD`, [part:]vendor:product,
@@ -99,7 +131,8 @@ every module in the repository.
 The package detail API adds `monitoring`, including historical/disabled flags.
 Use `/api/v1/worklist?stream=creek&monitoring=true` for a sparse, package-keyed
 map at the same revision and clock as the selection. Missing evidence is not a
-negative. Without the flag the map is empty.
+negative. A disabled domain with no record appears in detail only. Without
+the flag the map is empty.
 List and worklist retain the existing security, license, yanked and EOL columns;
 they are last observations. Verify freshness, scope and details before acting.
 Use `/api/v1/packages?stream=creek&select=yanked%3Dyanked` for withdrawn items.

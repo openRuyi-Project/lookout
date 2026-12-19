@@ -19,9 +19,10 @@ from lookout.cli._common import add_catalog_arguments
 from lookout.cli.collect import CollectorBusy, collection_writer
 from lookout.config import CatalogManager, ResolvedCatalog
 from lookout.domains.monitoring.inventory import Entry, load_inventory
-from lookout.domains.monitoring.models import SCOPES
+from lookout.domains.monitoring.models import SCOPES, effective_disabled
 from lookout.kernel import StorageError, open_reader, read_meta_state, read_tx
 from lookout.kernel.db import now_sec
+from lookout.kernel.projection import MONITOR_DOMAINS
 
 
 def _row(entry: Entry) -> dict[str, Any]:
@@ -80,6 +81,7 @@ def _inspect(
     if entry is None:
         raise ValueError("Package not in inventory")
     policy = catalog.policy_for(name, stream)
+    disabled = effective_disabled(policy.disabled_monitors)
     with read_tx(conn):
         if read_meta_state(conn).revision != inv.revision:
             raise StorageError("Inventory changed during inspection")
@@ -102,32 +104,28 @@ def _inspect(
             "comparison_track": policy.comparison_track,
             "watch": policy.watch,
             "declared_monitors": sorted(policy.monitors),
-            "disabled": sorted(policy.disabled_monitors),
+            "declared_disabled": sorted(policy.disabled_monitors),
+            "disabled": sorted(disabled),
             "track_status": (
                 "off" if policy.comparison_track is None else "bound" if entry.track else "missing"
             ),
-            "not_run": sorted(
-                {d for domains in SCOPES.values() for d in domains}
-                - {r["domain"] for r in observations}
-                - policy.disabled_monitors
-            ),
+            "not_run": sorted(MONITOR_DOMAINS - disabled - {r["domain"] for r in observations}),
             "checks": observations,
         }
     )
 
 
 def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
-    import httpx2
-
     from lookout.domains.monitoring.collector import run_checks
-    from lookout.domains.monitoring.collector.http import EvidenceClient
+    from lookout.domains.monitoring.collector.http import DEFAULT_TIMEOUT, EvidenceClient
+    from lookout.kernel.http import open_client
 
     catalog = manager.current
     stream = catalog.streams[args.stream]
     with collection_writer(manager.settings.db_path, catalog, [stream], status_only=True) as conn:
         now = now_sec(None)
         inv = load_inventory(conn, catalog, stream.stream_id, now)
-        with httpx2.Client(timeout=12.0, trust_env=False, follow_redirects=False) as http:
+        with open_client(DEFAULT_TIMEOUT) as http:
             client = EvidenceClient(conn, http, now, args.max_requests, args.max_seconds)
             return run_checks(conn, inv, catalog, args.check, frozenset(args.package), client)
 

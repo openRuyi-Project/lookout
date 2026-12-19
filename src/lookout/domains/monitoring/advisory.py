@@ -8,9 +8,9 @@
 
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from itertools import batched
+from itertools import batched, starmap
 from typing import Annotated, Any
 from urllib.parse import quote, urlencode
 
@@ -25,6 +25,7 @@ from .models import (
     BudgetReached,
     Fetch,
     FetchError,
+    FetchPool,
     Finding,
     FixEvent,
     Subject,
@@ -32,6 +33,7 @@ from .models import (
 )
 
 _OSV = "https://api.osv.dev/v1"
+OSV_BATCH_URL = f"{_OSV}/querybatch"
 _NVD = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 type _Key = tuple[str, str, str]  # ecosystem, project, exact version; or ("commit", "", sha)
 _Id = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,199}$")]
@@ -127,7 +129,9 @@ def _read_page(page: _Page, fetch: Fetch, matches: _Matches) -> None:
             matches.pop(detail.id, None)
 
 
-def _osv(keys: Sequence[_Key], fetch: Fetch) -> dict[_Key, _Matches]:
+def _osv(
+    keys: Sequence[_Key], reader: Callable[[Iterable[_Key]], Fetch]
+) -> dict[_Key, _Matches]:
     pending: dict[_Key, str | None] = dict.fromkeys(keys)
     seen: dict[_Key, set[str]] = defaultdict(set)
     complete: dict[_Key, _Matches] = {}
@@ -135,9 +139,9 @@ def _osv(keys: Sequence[_Key], fetch: Fetch) -> dict[_Key, _Matches]:
     for _ in range(16):
         if not pending:
             break
-        body = {"queries": [_query(k, token) for k, token in pending.items()]}
+        body = {"queries": list(starmap(_query, pending.items()))}
         try:
-            raw = fetch(f"{_OSV}/querybatch", body=body)
+            raw = reader(pending)(OSV_BATCH_URL, body=body)
             pages = _Batch.model_validate_json(raw, strict=True).results
         except ValueError, FetchError:
             break
@@ -150,7 +154,8 @@ def _osv(keys: Sequence[_Key], fetch: Fetch) -> dict[_Key, _Matches]:
                 page = _Page.model_validate(data)
             except ValueError:
                 continue
-            _read_page(page, fetch, matches[key])
+            if page.vulns:
+                _read_page(page, reader((key,)), matches[key])
             token = page.next_page_token
             if not token:
                 complete[key] = matches[key]
@@ -390,25 +395,40 @@ def _nvd(s: Subject, cfg: Mapping[str, Any], fetch: Fetch) -> Finding:
         return _ERROR
 
 
-def check(subjects: Sequence[Subject], fetch: Fetch) -> dict[str, Finding]:
-    results: dict[str, Finding] = {}
+def _batches(keys: Iterable[_Key]) -> Iterator[tuple[_Key, ...]]:
+    # Tag lookups can traverse large repository graphs. Never mix them with
+    # registry releases or exact commits, even in the last underfilled batch.
+    ordinary: list[_Key] = []
+    tags: list[_Key] = []
+    for key in sorted(keys):
+        (tags if key[0] == "GIT" else ordinary).append(key)
+    for group in (ordinary, tags):
+        yield from batched(group, 128, strict=False)
+
+
+def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Finding]]:
+    """Yield only finished decisions. An interruption is not a negative OSV result."""
     grouped: dict[_Key, list[Subject]] = defaultdict(list)
     for subject in subjects:
         if "security" in subject.disabled:
             continue
         cfg = subject.monitors.get("security", {})
         if "vendor" in cfg or "product" in cfg:
-            results[subject.name] = _nvd(subject, cfg, fetch)
+            read = pool.for_signals((subject.name, "security"))
+            yield subject.name, _nvd(subject, cfg, read)
         elif key := _subject_key(subject, cfg):
             grouped[key].append(subject)
         elif cfg or subject.ecosystem in ("crates.io", "PyPI", "Go", "npm"):
-            results[subject.name] = Finding("security", "unknown", "No exact release or commit")
-    for keys in batched(sorted(grouped), 128, strict=False):
-        complete = _osv(keys, fetch)
+            yield subject.name, Finding("security", "unknown", "No exact release or commit")
+
+    def reader(keys: Iterable[_Key]) -> Fetch:
+        return pool.for_signals(*((s.name, "security") for k in keys for s in grouped[k]))
+
+    for keys in _batches(grouped):
+        complete = _osv(keys, reader)
         for key in keys:
             for s in grouped[key]:
-                results[s.name] = _finding(s, key, complete[key]) if key in complete else _ERROR
-    return results
+                yield s.name, _finding(s, key, complete[key]) if key in complete else _ERROR
 
 
 class _KnownExploit(BaseModel):
@@ -420,7 +440,7 @@ class _Catalog(BaseModel):
     vulnerabilities: list[_KnownExploit]
 
 
-def prioritize(findings: dict[str, Finding], fetch: Fetch) -> dict[str, Finding]:
+def prioritize(findings: dict[str, Finding], pool: FetchPool) -> dict[str, Finding]:
     """One public feed for the batch. A missing priority signal cannot erase a match."""
     candidates = {
         name: {i for i in f.advisory_ids if i.startswith("CVE-")}
@@ -429,6 +449,7 @@ def prioritize(findings: dict[str, Finding], fetch: Fetch) -> dict[str, Finding]
     }
     if not any(candidates.values()):
         return findings
+    fetch = pool.for_signals(*((name, "security") for name, ids in candidates.items() if ids))
     try:
         raw = fetch(
             "https://raw.githubusercontent.com/cisagov/kev-data/main/"

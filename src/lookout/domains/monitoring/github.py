@@ -98,7 +98,7 @@ def _hints(item: _Issue, names: frozenset[str]) -> dict[str, str]:
     candidates = set(re.findall(r"`([\w.+-]+)`", item.title))
     if prefix := _TITLE.match(item.title):
         candidates.add(prefix[1] or prefix[2])
-    matches = {name: "title" for name in candidates & names}
+    matches = dict.fromkeys(candidates & names, "title")
     for label in item.labels:
         if label.name.startswith("package:") and (name := label.name[8:].strip()) in names:
             matches[name] = "label"
@@ -128,16 +128,19 @@ def check(
     for item in items:
         paths: set[str] = set()
         is_pr = item.pull_request is not None
+        use_hints = not is_pr
         if is_pr and not stopped:
             # Only the HTTP layer charges requests. Cached pages replay for free on retry.
             try:
                 paths.update(_paths(api, item, fetch))
+                # An unread page can still contradict a PR title. Keep paths seen before a stop.
+                use_hints = not paths
             except BudgetReached as exc:
                 reason = str(exc)
                 stopped = True
             except ValueError, FetchError:
                 reason = "Incomplete GitHub PR path coverage"
-        matches = {name: "changed path" for name in paths & names} if paths else _hints(item, names)
+        matches = _hints(item, names) if use_hints else dict.fromkeys(paths & names, "changed path")
         kind = "pull" if is_pr else "issues"
         link = f"https://github.com/{repo}/{kind}/{item.number}"
         for name, source in matches.items():
@@ -149,7 +152,8 @@ def check(
             "github",
             "active",
             f"Open repository items: {len(details) // 2}{note}",
-            tuple(details[:16]),
+            # The work queues and partial-scan retirement guard consume this full set.
+            tuple(details),
         )
         for name, details in links.items()
     }, reason

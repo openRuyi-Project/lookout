@@ -19,7 +19,15 @@ from lookout.kernel.projection import MonitorPoll
 
 from .. import advisory, ecosystems, github, lifecycle, registry
 from ..inventory import Entry, Inventory
-from ..models import REVIEW_STATES, SCOPES, BudgetReached, FetchError, Finding, Subject
+from ..models import (
+    REVIEW_STATES,
+    SCOPES,
+    BudgetReached,
+    FetchError,
+    Finding,
+    Subject,
+    rule_fingerprint,
+)
 from .http import EvidenceClient
 
 type Results = dict[tuple[str, str], Finding]
@@ -31,18 +39,17 @@ def _single_packages(
     today = datetime.fromtimestamp(now, UTC).date()
     results: Results = {}
     for s in subjects:
-        fetch.deadline = now + 21600
+        read = fetch.for_signals(*((s.name, d) for d in SCOPES[check]))
         if check in {"registry", "license"}:
             # The sparse index does not need the lower-rate crates.io license endpoint.
             skipped = SCOPES["license" if check == "registry" else "registry"]
-            for f in registry.check(replace(s, disabled=s.disabled.union(skipped)), fetch):
+            for f in registry.check(replace(s, disabled=s.disabled.union(skipped)), read):
                 results[s.name, f.domain] = f
         elif check == "eol":
-            if result := lifecycle.check(s, fetch, today):
+            if result := lifecycle.check(s, read, today):
                 results[s.name, check] = result
         else:
             raise ValueError("Unknown monitor scope")
-        fetch.deadlines[s.name] = fetch.deadline
     return results
 
 
@@ -50,28 +57,46 @@ def _by_domain(domain: str, findings: dict[str, Finding]) -> Results:
     return {(n, domain): f for n, f in findings.items()}
 
 
-def evaluate(
+def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, str | None]:
+    findings: dict[str, Finding] = {}
+    reason = None
+    try:
+        for name, finding in advisory.scan(subjects, fetch):
+            findings[name] = finding
+    except BudgetReached as exc:
+        reason = str(exc)
+        fetch.remaining = 0  # Only cached KEV evidence may enrich an interrupted pass.
+    return _by_domain("security", advisory.prioritize(findings, fetch)), reason
+
+
+def _evaluate(
     check: str,
     inventory: Inventory,
     selected: frozenset[str],
     fetch: EvidenceClient,
-    now: int,
-) -> Results:
+    repo: str,
+) -> tuple[Results, str | None]:
     names = selected or frozenset(inventory.entries)
+    if check == "github":
+        enabled = frozenset(n for n in names if check not in inventory.entries[n].subject.disabled)
+        links, reason = github.check(repo, enabled, fetch) if enabled else ({}, None)
+        return _by_domain(check, links), reason
+
     usable = [e.subject for e in inventory.entries.values() if e.subject.version]
     if check == "ecosystems":
         grouped = ecosystems.check_many(usable, fetch, selected=selected)
-        return {(n, f.domain): f for n, facts in grouped.items() for f in facts}
+        return {(n, f.domain): f for n, facts in grouped.items() for f in facts}, None
     subjects = [s for s in usable if s.name in names]
     if check == "security":
-        findings = advisory.check(subjects, fetch)
-        return _by_domain(check, advisory.prioritize(findings, fetch))
-    return _single_packages(check, subjects, fetch, now)
+        return _security(subjects, fetch)
+    return _single_packages(check, subjects, fetch, fetch.now), None
 
 
 def _anchors(entry: Entry, domain: str) -> dict[str, str | None]:
     s = entry.subject
     uses_candidate = domain in ("license", "toolchain", "ecosystem_requires")
+    if domain == "ecosystem_requires" and s.ecosystem == "Go":
+        uses_candidate = "go" not in s.monitors.get("upstream_requirements", {})
     return {
         "spec_commit": entry.anchor,
         "packaged_version": s.rpm_version,
@@ -104,12 +129,9 @@ def _failure(
 
 
 def _fingerprint(
-    s: Subject, domain: str, anchors: dict[str, str | None], inv: Inventory
+    s: Subject, result: Finding, anchors: dict[str, str | None]
 ) -> str:
-    dep = inv.dependency_key if domain == "ecosystem_requires" else None
-    if domain == "toolchain":
-        rust = s.mappings.get("rust", "")
-        dep = canonical_digest((rust, s.versions.get(rust)))
+    domain = result.domain
     return canonical_digest(
         (
             domain,
@@ -117,7 +139,7 @@ def _fingerprint(
             s.source_url,
             (s.source_repository, s.source_commit) if domain == "security" else s.source_commit,
             s.monitors.get(domain),
-            dep,
+            result.providers or None,
             s.monitors.get("upstream_requirements") if domain == "ecosystem_requires" else None,
         )
     )
@@ -135,12 +157,18 @@ def _observation(
     anchors = _anchors(entry, domain)
     stream = inv.stream_id
     s = entry.subject
-    fp = _fingerprint(s, domain, anchors, inv)
+    fp = _fingerprint(s, result, anchors)
     if result.state == "error":
         return _failure(stream, s.name, domain, fp, now, result.summary, prior)
     fields = {k: v for k, v in asdict(result).items() if v is not None}
+    if stamp := rule_fingerprint(domain, s.monitors):
+        fields["rule_fingerprint"] = stamp
+    if not result.providers:
+        del fields["providers"]
     payload = json.dumps(fields | anchors, ensure_ascii=False, separators=(",", ":"))
     until = deadline if domain == "github" else min(entry.deadline, deadline)
+    for provider, _ in result.providers:
+        until = min(until, inv.entries[provider].deadline)
     if anchors["candidate"]:
         until = min(until, entry.candidate_deadline)
     if domain == "eol":
@@ -208,10 +236,10 @@ def _writes(
             prior = previous.get((name, domain))
             result = results.get((name, domain))
             if result:
-                if partial and _loses_links(prior, result):
+                if partial and domain == "github" and _loses_links(prior, result):
                     continue
                 write = _observation(
-                    entry, inv, result, now, client.deadlines.get(name, client.deadline), prior
+                    entry, inv, result, now, client.expires(name, domain), prior
                 )
                 if write:
                     writes.append(write)
@@ -255,16 +283,7 @@ def run_checks(
     writes: list[ObservationWrite] = []
     reason = None
     try:
-        if check == "github":
-            enabled = frozenset(
-                n for n in selected or inventory.entries
-                if check not in inventory.entries[n].subject.disabled
-            )
-            if enabled:
-                links, reason = github.check(repo, enabled, client)
-                results = _by_domain(check, links)
-        else:
-            results = evaluate(check, inventory, selected, client, now)
+        results, reason = _evaluate(check, inventory, selected, client, repo)
         writes = _writes(conn, inventory, check, selected, results, now, client, reason is not None)
     except (BudgetReached, FetchError) as exc:
         # Keep bounded warm-up work. An interrupted scan proves no negative findings.
