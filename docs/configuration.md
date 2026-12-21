@@ -341,6 +341,7 @@ Target declaration order is significant because it defines UI column order, whil
 | `obs_web_url` | `str` | No | HTTP(S) base URL without credentials, query, or fragment. |
 | `obs_project` | `str` | Yes | Trimmed non-empty OBS project name. |
 | `spec_macro_packages` | `list[str]` | No | Source package names without `@`. Defaults to `[]`. |
+| `spec_macros` | table | No | Literal `__python` (/usr/bin/python3 or a minor-version path) and `dist` (dot-prefixed release suffix) only. No scripts, expansion or target overrides. Defaults to `{}`. |
 | `targets.<target_id>` | `table` | Yes (1+) | Requires `label`, `repository`, and `architecture`. `(repository, architecture)` must be unique per stream. |
 
 Target lifecycle rules on an existing database:
@@ -484,3 +485,17 @@ identity on worker rotation stop collection rather than renewing old facts.
 Changing the parser invalidates even fresh SPEC facts on the next run. A Web-only
 change does not. Declare repository inputs via `spec_macro_packages` or
 `local_sources`; arbitrary external macro loaders are outside this cache contract.
+
+Creek declares `spec_macros = { __python = "/usr/bin/python3", dist = ".or" }`
+from its [build profile](https://github.com/openRuyi-Project/openRuyi/blob/a6ae59f28ff6409c1de4237df7ee2cf426c1ee8a/.github/build/_config#L44-L60).
+Refresh these literals together with the profile. They enter the stream fingerprint
+and each sandbox evaluation identity. Do not import the build script itself.
+A profile change requires a full collection before resuming status-only polls.
+
+A bootstrap check is not the real test provider. It accepts flags using
+[RPM's `(-)` convention](https://rpm.org/docs/6.0.x/man/rpm-macros.7) but remains
+unresolved unless the SPEC supplies test commands. For the single-name
+`%requires_ge` macro that queries the buildroot RPM database, retain the name
+and symbolic lower bound. A source scan cannot infer this version from the
+collector or a repository candidate. The constraint remains unknown even if
+the package's other declarations can be evaluated. No binary is certified by this scan.

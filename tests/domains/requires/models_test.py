@@ -169,6 +169,12 @@ def test_evidence_boundaries_classify_rich_macro_and_file_deps_as_unknown() -> N
     )
     assert explicit_file is None
 
+    unobserved = evaluate_single_requirement(
+        DeclaredRequirement("requires_run", "libplasma", ">= %{lookout_buildroot_evr}"),
+        (ProvidedCapability("libplasma", "= 99.0"),),
+    )
+    assert isinstance(unobserved, UnknownRequirement) and "buildroot" in unobserved.reason
+
     unusable_prov = evaluate_single_requirement(
         DeclaredRequirement("requires_run", "libfoo", ">= 2.0"),
         (ProvidedCapability("libfoo", "= %{ver}"),),

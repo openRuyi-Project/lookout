@@ -292,6 +292,8 @@ def evaluate_single_requirement(
 
     if reason := _unsupported_capability_reason(req.capability_name):
         return unknown(reason)
+    if req.version_constraint == ">= %{lookout_buildroot_evr}":
+        return unknown("minimum version depends on the RPM installed in the buildroot")
     required = parse_constraint_interval(req.version_constraint)
     if required is None:
         return unknown("unusable or unexpanded RPM version constraint")

@@ -80,7 +80,11 @@ from lookout.kernel.sandbox import (
 SPEC_COLLECTOR_VERSION: Final[int] = 3
 _MAX_CHANGELOG_PATHSPECS: Final[int] = 256
 _BOOTSTRAP_CHECK_STUB_RE: Final[re.Pattern[bytes]] = re.compile(
-    rb"(?m)^(%buildsystem_\w+_check\([^\n)]*\)[ \t]+)%nil[ \t]*$"
+    rb"(?m)^(%buildsystem_\w+_check)\([^\n)]*\)[ \t]+%nil[ \t]*$"
+)
+_BUILDROOT_GE = re.compile(
+    rb"(?m)^%requires_ge\(\) [^\n]*\brpm -q --qf 'Requires: %%\{name\} >= "
+    rb"%%\{epoch\}:%%\{version\}[^\n]*$"
 )
 
 
@@ -197,7 +201,16 @@ class _SyncRun:
 
 def _prepare_macro_bytes(filename: str, raw: bytes) -> bytes:
     if filename.startswith("macros.aaa-"):
-        return _BOOTSTRAP_CHECK_STUB_RE.sub(rb"\1: __lookout_unresolved_check__", raw)
+        # A bootstrap stub cannot interpret the real check provider's flags (e.g. -run).
+        return _BOOTSTRAP_CHECK_STUB_RE.sub(rb"\1(-) : __lookout_unresolved_check__", raw)
+    if filename == "macros":
+        # The collector's rpmdb is not the buildroot. Preserve the dependency edge
+        # with an unresolved EVR; never replace the lower bound with a local version.
+        return _BUILDROOT_GE.sub(
+            b"%requires_ge() %{?2:%{error:expected one package}}"
+            b"Requires: %1 >= %{lookout_buildroot_evr}",
+            raw,
+        )
     return raw
 
 
@@ -260,7 +273,10 @@ def _build_sandbox_targets(
             cleaned_overrides[tid] = macros
     try:
         return tuple(
-            SandboxTarget(t.target_id, t.architecture, cleaned_overrides.get(t.target_id, {}))
+            SandboxTarget(
+                t.target_id, t.architecture,
+                {**stream.spec_macros, **cleaned_overrides.get(t.target_id, {})},
+            )
             for t in stream.targets.values()
         )
     except SandboxInputError as err:

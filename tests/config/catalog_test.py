@@ -666,3 +666,18 @@ def test_branch_exceptions_and_centralized_policy_resolution_cover_four_states(
         cat.policy_for("openssl@3.0", "creek")
     with pytest.raises(ConfigError, match="unknown active stream"):
         cat.policy_for("creek", "openssl")
+
+
+def test_spec_profile_is_literal_stream_local_and_fingerprinted() -> None:
+    raw = tomllib.loads(_MINIMAL_STREAMS)
+    original = parse_streams(raw, "streams.toml")["creek"]
+    values = {"dist": ".or", "__python": "/usr/bin/python3"}
+    raw["creek"]["spec_macros"] = values
+    stream = parse_streams(raw, "streams.toml")["creek"]
+    assert stream.fingerprint != original.fingerprint
+    values.clear()
+    assert stream.spec_macros["dist"] == ".or"
+    for invalid in ({"dist": "%{?vendor}"}, {"__python": "python"}, {"_target_cpu": "i686"}):
+        raw["creek"]["spec_macros"] = invalid
+        with pytest.raises(ConfigError, match="spec_macros"):
+            parse_streams(raw, "streams.toml")

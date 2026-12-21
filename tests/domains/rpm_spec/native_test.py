@@ -6,6 +6,7 @@
 
 """Native Linux Landlock + seccomp + librpm end-to-end Git-to-SQLite SPEC collection test."""
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -189,3 +190,55 @@ def test_native_linux_confined_git_to_sqlite_spec_collection(
             assert sbi_fact.targets["x86_64"].disabled_by is None
     finally:
         writer.close()
+
+
+@pytest.mark.skipif(
+    not has_native_linux_librpm_sandbox(), reason="requires native confined librpm"
+)
+def test_project_profile_preserves_unknown_buildroot_inputs(
+    shipped_catalog: ResolvedCatalog, tmp_path: Path,
+) -> None:
+    spec = b"""Name: profile
+Version: 1
+Release: 2%{?dist}
+License: MIT
+Summary: interpreter %{__python}
+%requires_ge libplasma
+%description
+Profile check
+%check
+%buildsystem_golangmodules_check -run '^$'
+"""
+    query = b"%requires_ge() %(rpm -q --qf 'Requires: %%{name} >= %%{epoch}:%%{version}' %*)"
+
+    origin = tmp_path / "origin"
+    init_origin_repo(origin, "main")
+    write_repo_files(origin, {
+        "SPECS/rpm-config-openruyi/macros": query + b"\n",
+        "SPECS/rpm-config-openruyi/macros.aaa-go": b"%buildsystem_golangmodules_check() %nil\n",
+        "SPECS/profile/profile.spec": spec,
+        # A second package must not silently disappear from an unsupported invocation.
+        "SPECS/pair/pair.spec": spec.replace(b"profile", b"pair").replace(
+            b"libplasma", b"libplasma other"
+        ),
+    })
+    run_git(origin, "add", "-A")
+    run_git(origin, "commit", "-qm", "Exercise stream inputs")
+    catalog = build_test_catalog(shipped_catalog, origin, macro_packages=("rpm-config-openruyi",))
+    with closing(open_writer(tmp_path / "test.db")) as db, SandboxPool() as pool:
+        sync_catalog_streams(db, catalog)
+        result = collect_stream_specs(
+            db, catalog, "creek", tmp_path / "bare", pool, fetch_remote=True
+        )
+        assert (result.evaluated_packages, result.failed_packages) == (2, 1)
+        fact = decode_spec_fact(db.execute(
+            "SELECT fact_json FROM observations JOIN packages USING (pkg_id) "
+            "WHERE domain='rpm_spec' AND name='profile'"
+        ).fetchone()[0])
+        assert (fact.summary, fact.release) == ("interpreter /usr/bin/python3", "2.or")
+        assert all(t.check_state == "unresolved" for t in fact.targets.values())
+        bounds = db.execute(
+            "SELECT target_id, version_constraint FROM package_capabilities "
+            "WHERE capability_name='libplasma' AND relation='requires_run'"
+        )
+        assert dict(bounds) == dict.fromkeys(fact.targets, ">= %{lookout_buildroot_evr}")

@@ -293,6 +293,7 @@ class _TargetOutcome(TypedDict):
     status: SpecTargetStatus
     error: NotRequired[str | None]
     rpm_name: NotRequired[str | None]
+    version: NotRequired[str | None]
 
 
 class SpecOutcomes(TypedDict):
