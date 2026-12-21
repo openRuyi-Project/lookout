@@ -9,7 +9,7 @@
 import json
 import sqlite3
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -110,21 +110,19 @@ def _evaluate(
 
 def _independent(
     subjects: list[Subject], fetch: EvidenceClient,
-    assess: Callable[[Subject], tuple[Finding, ...]],
+    assess: Callable[[Subject], Iterable[Finding]],
 ) -> tuple[Results, str | None]:
     results: Results = {}
     reason = None
     for s in subjects:
         try:
-            findings = assess(s)
+            for finding in assess(s):
+                results[s.name, finding.domain] = finding
         except BudgetReached as exc:
             # One cold key must not starve warm packages later in the stream.
             reason = reason or str(exc)
             if not isinstance(exc, ProbeDeferred):
                 fetch.remaining = 0
-            continue
-        for finding in findings:
-            results[s.name, finding.domain] = finding
     return results, reason
 
 
@@ -338,6 +336,7 @@ def refresh_kev(
         "check": "kev",
         "revision": read_meta_state(client.conn).revision,
         "requests": dict(client.sent),
+        "http_renewals": dict(client.renewed),
         "cache_hits": client.hits,
         "observations_written": 0,
         "interrupted": reason,
@@ -408,6 +407,7 @@ def run_checks(
         "revision": read_meta_state(conn).revision,
         "git_head_commit": inventory.head,
         "requests": dict(client.sent),
+        "http_renewals": dict(client.renewed),
         "cache_hits": client.hits,
         "observations_written": len(writes),
         "interrupted": reason,

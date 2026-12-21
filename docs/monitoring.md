@@ -50,7 +50,8 @@ lookout repo-check --catalog-dir catalog/openruyi --overlay /config/collect.toml
 
 * The default is direct HTTPS. On hosts that require a proxy, append `--host-proxy`
   to use the OBS scheme proxy and bypass list. There is no automatic fallback.
-* Each target with recorded gaps, unknown paths or a current RPM name for
+* Each target with recorded gaps, unknown paths, dynamic buildroot
+  minimums or a current RPM name for
   delivery comparison costs one index GET and
   at most one gzip primary GET. `requested_names` and `names_seen` count distinct
   names, **not** version matches. A new name forces a scan even on an unchanged
@@ -195,6 +196,12 @@ expiry. Only a successful fetch or validation moves the deadline. Offline
 replay does not prefetch. See /status for recent shared probe failures. A busy writer exits 75. Interruption or error/partial outcomes
 exit 1. Invalid configuration or absent published inventory exits 2.
 
+For each host, compare `requests` (attempts, including retries) with
+`http_renewals` (HTTP documents written or revalidated, including 304 but
+excluding cache hits, transport errors and negative status entries). This
+measures HTTP throughput, not successful package decisions; compare `outcomes`
+and the per-domain backlog separately.
+
 Cache by URL and request body, not by branch or package. Revalidate supported
 GETs using ETags. A fresh PyPI requirement response can supply the file list
 and license fields for six hours. A cached response lacking those fields cannot
@@ -221,8 +228,13 @@ invalidate a withdrawal. Facets still show the last observation. After upgrading
 rerun checks with explicit rules before removing any: older records cannot
 distinguish a removed rule from automatic discovery.
 
-A 404/410 for an unqualified Go v2+ module file is cached for an hour.
-The exact module identity is unresolved (see [Go module compatibility](https://go.dev/ref/mod#incompatible-versions)).
+A verified, versioned [Go proxy manifest](https://go.dev/ref/mod#goproxy-protocol)
+can be reused for seven days. A retraction still depends on the six-hour tag list:
+a newly selected release can retract an older one. Replaying a cached manifest
+does not renew that list. A mismatched module, unsupported declaration or
+404/410 on a module file is cached for at most an hour, not seven days.
+For a missing, unqualified v2+ module file,
+the exact module identity is unresolved (see [Go module compatibility](https://go.dev/ref/mod#incompatible-versions)).
 Do not append a major suffix, infer a compiler floor or treat timeouts the same way.
 
 Toolchain and ecosystem findings record local `providers` as RPM name/version

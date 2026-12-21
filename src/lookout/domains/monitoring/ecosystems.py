@@ -8,7 +8,7 @@
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 from urllib.parse import quote
@@ -22,6 +22,7 @@ from lookout.domains.upstream_version.models import (
 )
 
 from .models import (
+    BudgetReached,
     Fetch,
     FetchError,
     FetchNotFound,
@@ -58,7 +59,18 @@ def _proxy(module: str) -> str:
     return f"https://proxy.golang.org/{_escaped(module)}/@v/"
 
 
-def _module(body: bytes, expected: str) -> dict[str, list[str]]:
+def _manifest(module: str, tag: str, fetch: Fetch) -> bytes:
+    # Proxy content is immutable by version. The list that selects it is not.
+    return fetch(_proxy(module) + _escaped(tag) + ".mod", ttl=7 * 86400)
+
+
+def _module_name(name: str) -> str:
+    if len(name) >= 2 and name[0] in ('"', "`") and name[-1] == name[0]:
+        return name[1:-1]
+    return name
+
+
+def _directives(body: bytes) -> dict[str, list[str]]:
     """Read only unescaped directives, never execute a build or resolve its dependency graph."""
     if len(body) > 512 * 1024:
         raise ValueError("Oversized go.mod")
@@ -79,12 +91,20 @@ def _module(body: bytes, expected: str) -> dict[str, list[str]]:
             values[key].append(value)
         elif re.search(r"[()]|^retract", line):
             raise ValueError("Unsupported go.mod block")
-    if block or values["module"] not in ([expected], [f'"{expected}"'], [f"`{expected}`"]):
+    if block or len(values["module"]) != 1:
+        raise ValueError("Ambiguous module identity")
+    values["module"][0] = _module_name(values["module"][0])
+    return values
+
+
+def _module(body: bytes, expected: str) -> dict[str, list[str]]:
+    values = _directives(body)
+    if values["module"][0] != expected:
         raise ValueError("Ambiguous module identity")
     return values
 
 
-def _retraction(line: str, current: str) -> bool:
+def _retraction_bounds(line: str):
     if line.startswith("[") and line.endswith("]"):
         low, high = map(str.strip, line[1:-1].split(","))
     else:
@@ -94,7 +114,21 @@ def _retraction(line: str, current: str) -> bool:
     left, right = semver_sort_key(low[1:]), semver_sort_key(high[1:])
     if left > right:
         raise ValueError("Reversed Go retraction")
-    return left <= semver_sort_key(current[1:]) <= right
+    return left, right
+
+
+def reusable_go_mod(url: str, document: bytes) -> bool:
+    """Only extend the lease of a manifest for the exact requested module."""
+    try:
+        fields = _directives(document)
+        if not url.startswith(_proxy(fields["module"][0])):
+            return False
+        for line in fields["retract"]:
+            _retraction_bounds(line)
+        floors = fields["go"]
+        return not floors or (len(floors) == 1 and re.fullmatch(_GO_FLOOR, floors[0]) is not None)
+    except ValueError:
+        return False
 
 
 def _withdrawal(module: str, version: str, fetch: Fetch) -> Finding:
@@ -111,8 +145,9 @@ def _withdrawal(module: str, version: str, fetch: Fetch) -> Finding:
         return key[1], key
 
     latest = max(tags, key=order)
-    mod = _module(fetch(base + _escaped(latest) + ".mod"), module)
-    withdrawn = any(_retraction(row, current) for row in mod["retract"])
+    mod = _module(_manifest(module, _tag(latest), fetch), module)
+    key = semver_sort_key(current[1:])
+    withdrawn = any(lo <= key <= hi for lo, hi in map(_retraction_bounds, mod["retract"]))
     state = "yanked" if withdrawn else "available"
     return Finding("yanked", state, f"{module} {current}: {state}", (f"go.mod: {latest}",))
 
@@ -166,9 +201,8 @@ def _go(s: Subject, project: str, fetch: Fetch, value: str) -> Finding:
         scope = "Current components"
     else:
         tag = _tag(s.candidate or s.version)
-        base = _proxy(project)
         try:
-            document = fetch(base + _escaped(tag) + ".mod")
+            document = _manifest(project, tag, fetch)
         except FetchNotFound as exc:
             # A normalized v2+ tag cannot distinguish /vN from +incompatible.
             # Do not synthesize another module path or assume a minimum.
@@ -328,7 +362,7 @@ class _Packages:
 
 def prepare(
     subjects: Sequence[Subject], pool: FetchPool, *, explicit: bool
-) -> Callable[[Subject], tuple[Finding, ...]]:
+) -> Callable[[Subject], Iterable[Finding]]:
     """Index providers once. A sampled consumer can depend on any package in this stream."""
     groups: dict[str, list[Subject]] = {}
     for item in subjects:
@@ -336,7 +370,7 @@ def prepare(
             groups.setdefault(item.project, []).append(item)
     inventory = {item.name: item for item in subjects}
 
-    def assess(s: Subject) -> tuple[Finding, ...]:
+    def assess(s: Subject) -> Iterable[Finding]:
         if s.ecosystem not in {"Go", "CPAN"}:
             return ()
         return _check(
@@ -353,7 +387,7 @@ def check_many(
 ) -> dict[str, tuple[Finding, ...]]:
     assess = prepare(subjects, pool, explicit=bool(selected))
     return {
-        s.name: assess(s) for s in subjects
+        s.name: tuple(assess(s)) for s in subjects
         if s.ecosystem in {"Go", "CPAN"} and (not selected or s.name in selected)
     }
 
@@ -403,32 +437,33 @@ def requirements_scope(s: Subject, *, explicit: bool) -> Literal["check", "skip"
 
 def _check(
     s: Subject, packages: _Packages, fetch_withdrawal: Fetch, explicit: bool
-) -> tuple[Finding, ...]:
-    result: list[Finding] = []
+) -> Iterator[Finding]:
     if not s.project:
-        return ()
+        return
     withdrawal = s.ecosystem == "Go" and "yanked" not in s.disabled
     requirements = requirements_scope(s, explicit=explicit) == "check"
     if s.ecosystem == "Go" and s.go_module and s.go_module != s.project:
-        return tuple(
-            Finding(domain, "unknown", "SPEC and upstream Go module disagree")
-            for domain, enabled in (("yanked", withdrawal), (_DOMAIN, requirements))
-            if enabled
-        )
+        for domain, enabled in (("yanked", withdrawal), (_DOMAIN, requirements)):
+            if enabled:
+                yield Finding(domain, "unknown", "SPEC and upstream Go module disagree")
+        return
+    # The proxy list and pinned go.mod files can expire independently.
+    deferred = None
     if withdrawal:
         try:
-            result.append(_withdrawal(s.project, s.version, fetch_withdrawal))
+            yield _withdrawal(s.project, s.version, fetch_withdrawal)
+        except BudgetReached as exc:
+            deferred = exc
         except FetchError:
-            result.append(Finding("yanked", "error", "Go proxy unavailable"))
+            yield Finding("yanked", "error", "Go proxy unavailable")
         except _INVALID:
-            result.append(Finding("yanked", "unknown", "Go withdrawal evidence unavailable"))
+            yield Finding("yanked", "unknown", "Go withdrawal evidence unavailable")
     if requirements:
         assessment = _compare(s, s.project, packages)
-        result.append(
-            replace(
-                assessment,
-                providers=tuple(sorted(packages.used.items())),
-                bindings=tuple(sorted(packages.bindings.items())) or None,
-            )
+        yield replace(
+            assessment,
+            providers=tuple(sorted(packages.used.items())),
+            bindings=tuple(sorted(packages.bindings.items())) or None,
         )
-    return tuple(result)
+    if deferred is not None:
+        raise deferred

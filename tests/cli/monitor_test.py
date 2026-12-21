@@ -801,6 +801,7 @@ def test_hot_keys_survive_a_cold_miss_in_either_order(
             )
             assert report["interrupted"] and report["outcomes"] == {expected: 2}
             assert sum(report["requests"].values()) == limit
+            assert report["http_renewals"] == report["requests"]
             assert report["observations_written"] == count
             rows = conn.execute(
                 "SELECT name FROM observations JOIN packages USING(pkg_id) "
@@ -853,6 +854,7 @@ def test_registry_cooldown_keeps_other_hosts_and_next_due_key_runnable(
         first = poll(0, 3)
         assert first["interrupted"] and first["outcomes"] == {"yanked:available": 1}
         assert requests == ["/3/b/bad", "/pypi/demo/1.0.0/json"]
+        assert first["http_renewals"] == {"pypi.org": 1}
         assert poll(599, 3)["requests"] == {}
         # At the retry boundary, one slot must go to the unattempted crate.
         resumed = poll(600, 1)
@@ -1066,3 +1068,44 @@ def test_new_pypi_profile_supersedes_direct_cache_and_gets_an_early_slot(
         early.registry_order({url})
         early(url)
         assert early.sent == {"pypi.org": 1} and early.deadline == 43399
+
+
+def test_go_signals_survive_independent_budget_stops(
+    tmp_path: Path, fixture_catalog_dir: Path
+) -> None:
+    catalog = CatalogManager(fixture_catalog_dir).current
+    db, _ = _publish(tmp_path, fixture_catalog_dir, {"demo": "1.0.0"})
+    now = int(time.time())
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        text = "module example.org/demo\ngo 1.22\nretract v1.0.0"
+        if request.url.path.endswith("/list"):
+            text = "v1.0.0\nv1.0.1"
+        return httpx2.Response(200, stream=httpx2.ByteStream(text.encode()))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        def poll(limit: int) -> dict[str, Any]:
+            inv = load_inventory(conn, catalog, "creek", now)
+            entry = inv.entries["demo"]
+            subject = replace(
+                entry.subject, ecosystem="Go", project="example.org/demo", candidate="1.0.1",
+                versions={"go": "1.24.0"}, mappings={"go": "go"},
+            )
+            inv.entries["demo"] = replace(entry, subject=subject, candidate_deadline=now + 86400)
+            return run_checks(
+                conn, inv, catalog, "ecosystems", frozenset(),
+                EvidenceClient(conn, http, now, limit, 10),
+            )
+
+        partial = poll(2)
+        assert partial["interrupted"] and partial["outcomes"] == {"yanked:yanked": 1}
+        assert partial["observations_written"] == 1
+        assert poll(1)["outcomes"] == {"yanked:yanked": 1, "ecosystem_requires:compatible": 1}
+        key = resource_key("proxy.golang.org", "https://proxy.golang.org/example.org/demo/@v/list")
+        conn.execute("DELETE FROM upstream_evidence WHERE subject_key=?", (key,))
+        cached = poll(0)
+        assert cached["interrupted"] and cached["outcomes"] == {"ecosystem_requires:compatible": 1}
+        assert cached["observations_written"] == 0

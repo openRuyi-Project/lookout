@@ -252,6 +252,7 @@ def test_go_proxy_missing_major_is_short_lived_evidence(tmp_path: Path, status: 
         assert floor.state == "unknown" and "current 1.2.0: compatible" in floor.summary
         assert f"HTTP {status}" in floor.details[-1] and "private detail" not in str(floor)
         assert fresh.expires("pkg", "ecosystem_requires") == 3700
+        assert fresh.sent["proxy.golang.org"] == 2 and fresh.renewed["proxy.golang.org"] == 1
         assert all(w.kind == "fresh" for w in fresh.writes.values())
         assert check_many([item], fresh)["pkg"] == (floor,)
         commit_package_batch(conn, upstream_evidence=tuple(fresh.writes.values()), now=100)
@@ -280,3 +281,73 @@ def test_go_unrelated_failures_are_still_errors(
 
     item = replace(_GO, project=module, candidate=version, disabled=frozenset({"yanked"}))
     assert check_many([item], Missing({}))["pkg"][0].state == "error"
+
+
+def test_new_go_tag_can_retract_a_release_while_its_manifest_is_cached(tmp_path: Path) -> None:
+    item = replace(_GO, candidate=None)
+    tags = ["v1.2.0"]
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        if req.url.path.endswith("/list"):
+            body = "\n".join(tags)
+        else:
+            assert str(req.url) == _BASE + tags[-1] + ".mod"
+            body = 'module "example.com/Lib"\ngo 1.21\n'
+            if len(tags) > 1:
+                body += "retract v1.2.0"
+        return httpx2.Response(200, stream=httpx2.ByteStream(body.encode()))
+
+    with (
+        closing(open_writer(tmp_path / "go.db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        for elapsed, budget, state in [
+            (0, 2, "available"),
+            (21600, 1, "available"),
+            (43200, 2, "yanked"),
+        ]:
+            if state == "yanked":
+                tags.append("v1.3.0")
+            client = EvidenceClient(conn, http, 100 + elapsed, budget, 10)
+            result = check_many([item], client, selected=frozenset({"pkg"}))
+            assert [r.state for r in result["pkg"]] == [state, "compatible"]
+            assert client.expires("pkg", "yanked") == client.now + 21600
+            assert client.expires("pkg", "ecosystem_requires") == 100 + 7 * 86400
+            assert client.renewed == {"proxy.golang.org": budget}
+            commit_package_batch(
+                conn, upstream_evidence=tuple(client.writes.values()), now=client.now
+            )
+
+
+@pytest.mark.parametrize(
+    ("document", "lease"),
+    [
+        ("module example.com/Lib\ngo 1.21", 7 * 86400),
+        ("module example.com/lib\ngo 1.21", 3600),
+        ("module example.com/Lib\nretract [v2.0.0,v1.0.0]", 3600),
+        ("module example.com/Lib\ngo 1.20\ngo 1.21", 3600),
+    ],
+)
+def test_proxy_304_does_not_promote_unverified_manifest(
+    tmp_path: Path, document: str, lease: int
+) -> None:
+    item = replace(_GO, candidate=None, disabled=frozenset({"yanked"}))
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        if "if-none-match" in req.headers:
+            return httpx2.Response(304, headers={"etag": '"v1"'})
+        return httpx2.Response(
+            200, headers={"etag": '"v1"'}, stream=httpx2.ByteStream(document.encode())
+        )
+
+    with (
+        closing(open_writer(tmp_path / "go.db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        for now, kind in [(100, "fresh"), (100 + lease, "revalidated")]:
+            client = EvidenceClient(conn, http, now, 1, 10)
+            check_many([item], client, selected=frozenset({"pkg"}))
+            (write,) = client.writes.values()
+            assert write.kind == kind and write.stale_after_sec == lease
+            assert client.renewed == {"proxy.golang.org": 1}
+            commit_package_batch(conn, upstream_evidence=(write,), now=now)

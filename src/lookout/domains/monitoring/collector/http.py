@@ -22,6 +22,7 @@ from lookout.kernel import UpstreamEvidenceWrite
 from lookout.kernel.http import InvalidResponse, read_conditional, request_headers
 
 from ..advisory import OSV_BATCH_URL
+from ..ecosystems import reusable_go_mod
 from ..github import LINK_SECONDS, POLL_SECONDS
 from ..kev import KEV_URL, cached_catalog, parse_catalog
 from ..models import BudgetReached, Fetch, FetchError, FetchNotFound, ProbeDeferred, resource_key
@@ -85,6 +86,15 @@ def _document(payload: str) -> _Document:
     raise ValueError("Invalid cached document")
 
 
+def _response_ttl(host: str, url: str, data: _Document, ttl: int) -> int:
+    # A 304 validates bytes, not the identity of a previously cached module.
+    if isinstance(data, int) or (
+        host == "proxy.golang.org" and url.endswith(".mod") and not reusable_go_mod(url, data)
+    ):
+        return min(ttl, 3600)
+    return ttl
+
+
 def _compact(host: str, raw: bytes) -> str:
     text = raw.decode("utf-8")
     if host != "index.crates.io":
@@ -112,6 +122,7 @@ class EvidenceClient:
         self.remaining = budget
         self.stop = time.monotonic() + seconds
         self.sent: Counter[str] = Counter()
+        self.renewed: Counter[str] = Counter()
         self.hits = 0
         self._resume: dict[str, float] = {}
         self._failures: dict[str, set[str]] = {}
@@ -292,8 +303,12 @@ class EvidenceClient:
             return _document(cached.payload), cached.deadline
         tag = cached.etag if cached else None
         raw, tag = self._request(url, host, body, tag)
+        data = _document(cached.payload) if raw is None and cached else raw
+        if not data:
+            raise FetchError("Empty response")
+        ttl = _response_ttl(host, url, data, ttl)
         until = self.now + ttl
-        if raw is None and cached:
+        if raw is None:
             self.writes[key] = UpstreamEvidenceWrite.revalidated(
                 domain="monitor_http",
                 subject_key=key,
@@ -302,17 +317,10 @@ class EvidenceClient:
                 stale_after_sec=ttl,
                 next_due_at=until,
             )
-            return _document(cached.payload), until
-        if not raw:
-            raise FetchError("Empty response")
-        if isinstance(raw, int):
-            ttl = min(ttl, 3600)
-            until = self.now + ttl
-            text = raw
-        else:
-            if url == KEV_URL:
-                parse_catalog(raw)
-            text = _compact(host, raw)
+            return data, until
+        if url == KEV_URL and isinstance(data, bytes):
+            parse_catalog(data)
+        text = data if isinstance(data, int) else _compact(host, data)
         self.writes[key] = UpstreamEvidenceWrite.fresh(
             domain="monitor_http",
             subject_key=key,
@@ -408,6 +416,7 @@ class EvidenceClient:
                 self._size += len(data)
                 if self._size > 128 * 1024 * 1024:
                     raise BudgetReached("response budget exhausted; select fewer packages")
+                self.renewed[host] += 1
             if key in self.writes or host == "endoflife.date":
                 self._memory[fp] = (data, deadline)
         return self._consume(host, ttl, consumers, data, deadline, before)
