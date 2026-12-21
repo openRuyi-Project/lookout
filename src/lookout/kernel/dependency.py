@@ -129,6 +129,23 @@ def probe_downstream_dependents(
     return downstream
 
 
+_INVALIDATE_ACTIVE = (
+    "UPDATE observation_checks SET next_due_at = ? "
+    "WHERE domain = 'requires' AND check_state NOT IN ('untracked', 'not_applicable') "
+    "AND next_due_at > ? AND pkg_id IN "
+)
+
+
+def invalidate_stream_requires(conn: sqlite3.Connection, stream_id: str, ts: int) -> int:
+    """Supersede even partially drained cursors in the same publication transaction."""
+    count = conn.execute(
+        _INVALIDATE_ACTIVE + "(SELECT pkg_id FROM packages WHERE stream_id = ?)",
+        (ts, ts, stream_id),
+    ).rowcount
+    conn.execute("DELETE FROM dirty_capabilities WHERE stream_id = ?", (stream_id,))
+    return count
+
+
 def invalidate_downstream_requires(
     conn: sqlite3.Connection,
     pkg_ids: set[int] | Sequence[int],
@@ -139,9 +156,7 @@ def invalidate_downstream_requires(
     for chunk in batched(sorted(pkg_ids), SQL_CHUNK_SIZE, strict=False):
         placeholders = ",".join("?" for _ in chunk)
         cur = conn.execute(
-            f"UPDATE observation_checks SET next_due_at = ? "
-            f"WHERE domain = 'requires' AND check_state NOT IN ('untracked', 'not_applicable') "
-            f"AND next_due_at > ? AND pkg_id IN ({placeholders})",
+            _INVALIDATE_ACTIVE + f"({placeholders})",
             (ts, ts, *chunk),
         )
         advanced += cur.rowcount
@@ -233,56 +248,56 @@ def _advance_or_retire_capability_cursor(
         )
 
 
+def _drain_slice(conn: sqlite3.Connection, budget: int, ts: int) -> int:
+    # Materialize the cursor page before modifying it. Empty edges must also have
+    # a finite transaction budget; a replay is a later visit, never a rewind here.
+    rows = conn.execute(
+        "SELECT stream_id, capability_name, target_id, cursor_pkg_id, replay_required "
+        "FROM dirty_capabilities ORDER BY queued_at, stream_id, capability_name, target_id "
+        "LIMIT ?",
+        (DIRTY_DRAIN_BATCH_SIZE,),
+    ).fetchall()
+    due: set[int] = set()
+    visited = 0
+    for sid, cap, tid, cursor, replay in rows:
+        remaining = budget - visited
+        ids = _scan_consumer_slice(
+            conn, sid, cap, tid, after_pkg_id=cursor, limit=remaining + 1
+        )
+        more = len(ids) > remaining
+        if more:
+            ids.pop()
+        _advance_or_retire_capability_cursor(
+            conn, (sid, cap, tid), has_more=more, last_pkg_id=ids[-1] if ids else None,
+            replay_required=bool(replay and (ids or cursor)),
+        )
+        visited += len(ids)
+        due.update(ids)
+        if visited == budget:
+            break
+    invalidate_downstream_requires(conn, due, ts)
+    reconcile_meta_watermarks(conn)
+    return visited
+
+
 def drain_dirty_capabilities(
     conn: sqlite3.Connection,
     *,
     batch_size: int = DIRTY_DRAIN_BATCH_SIZE,
     now: int | None = None,
 ) -> int:
-    """Drain up to batch_size downstream consumers from dirty_capabilities in one write_tx."""
+    """Count consumer visits; zero means the queue is empty, not an empty cursor page."""
     if batch_size <= 0:
         raise StorageError("batch_size must be positive")
+    ts = now_sec(now)
     try:
-        has_work = conn.execute("SELECT 1 FROM dirty_capabilities LIMIT 1").fetchone()
+        while conn.execute("SELECT 1 FROM dirty_capabilities LIMIT 1").fetchone():
+            with write_tx(conn, now=ts):
+                if visited := _drain_slice(conn, batch_size, ts):
+                    return visited
     except sqlite3.Error as err:
         raise StorageError(f"cannot inspect dirty_capabilities: {err}") from err
-    if has_work is None:
-        return 0
-
-    ts = now_sec(now)
-    scanned = 0
-    with write_tx(conn, now=ts):
-        while scanned == 0:
-            q_row = conn.execute(
-                "SELECT stream_id, capability_name, target_id, cursor_pkg_id, replay_required "
-                "FROM dirty_capabilities "
-                "ORDER BY queued_at ASC, stream_id ASC, capability_name ASC, target_id ASC LIMIT 1"
-            ).fetchone()
-            if q_row is None:
-                break
-            sid, cap, tid = str(q_row[0]), str(q_row[1]), str(q_row[2])
-            cur_id, replay_req = int(q_row[3]), bool(q_row[4])
-
-            fetched = _scan_consumer_slice(
-                conn, sid, cap, tid, after_pkg_id=cur_id, limit=batch_size + 1
-            )
-            has_more = len(fetched) > batch_size
-            batch_ids = fetched[:batch_size]
-            if batch_ids:
-                invalidate_downstream_requires(conn, batch_ids, ts)
-                scanned = len(batch_ids)
-
-            # Guard against infinite replay if all consumers of a capability disappeared.
-            allow_replay = replay_req and (bool(batch_ids) or cur_id > 0)
-            _advance_or_retire_capability_cursor(
-                conn,
-                (sid, cap, tid),
-                has_more=has_more,
-                last_pkg_id=batch_ids[-1] if batch_ids else None,
-                replay_required=allow_replay,
-            )
-        reconcile_meta_watermarks(conn)
-    return scanned
+    return 0
 
 
 def query_due_dependency_checks(

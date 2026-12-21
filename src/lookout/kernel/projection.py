@@ -29,11 +29,12 @@ from lookout.kernel.db import (
     write_tx,
 )
 from lookout.kernel.dependency import (
+    DIRTY_DRAIN_BATCH_SIZE,
     FANOUT_INLINE_LIMIT,
-    CapabilityEdge,
     collect_package_capabilities,
     enqueue_dirty_capabilities,
     invalidate_downstream_requires,
+    invalidate_stream_requires,
     probe_downstream_dependents,
     query_reverse_dep_counts,
     refresh_upstream_reverse_dep_counts,
@@ -97,7 +98,10 @@ _UPSERT_PROJECTION_SQL: Final = f"""
 INSERT INTO package_projection ({", ".join(_PROJECTION_COLUMNS)})
 VALUES ({", ".join("?" for _ in _PROJECTION_COLUMNS)})
 ON CONFLICT(pkg_id) DO UPDATE SET
-    {", ".join(f"{col} = excluded.{col}" for col in _PROJECTION_COLUMNS if col != "pkg_id")}
+    updated_at = max(package_projection.updated_at, excluded.updated_at),
+    {", ".join(
+        f"{c}=excluded.{c}" for c in _PROJECTION_COLUMNS if c not in ("pkg_id", "updated_at")
+    )}
 """
 
 
@@ -540,7 +544,7 @@ def _renew_projection_clocks(
         rows = conn.execute(
             f"""
             UPDATE package_projection
-            SET updated_at = ?, (min_stale_at, summary_json) = (
+            SET updated_at = max(updated_at, ?), (min_stale_at, summary_json) = (
                 SELECT min(stale_at),
                        json_set(summary_json, ?, max(stale_at) FILTER (WHERE domain = ?))
                 FROM observation_checks WHERE pkg_id = package_projection.pkg_id
@@ -651,12 +655,23 @@ def _resolve_batch_targets(
 
 def _propagate_dependency_invalidation(
     conn: sqlite3.Connection,
-    changed_provides: set[CapabilityEdge],
-    self_requires_dirty_pkgs: set[int],
+    effects: SourceMutationEffects,
+    publication: _Publication | None,
+    source_count: int,
     fanout_limit: int,
     ts: int,
 ) -> tuple[int, int]:
     """Schedule consumer 'requires' checks inline or queue dirty_capabilities."""
+    changed_provides = effects.changed_provides
+    self_requires_dirty_pkgs = effects.self_requires_dirty_pkgs
+    # A parser or macro refresh may touch more provider coordinates than packages.
+    # Count source writes, not lease renewals; only a full inventory owns the stream.
+    if (
+        isinstance(publication, SpecInventory)
+        and source_count * 2 > len(publication.names)
+        and len(changed_provides) >= max(DIRTY_DRAIN_BATCH_SIZE, len(publication.names))
+    ):
+        return invalidate_stream_requires(conn, publication.stream_id, ts), 0
     if not changed_provides and not self_requires_dirty_pkgs:
         return 0, 0
     # Unassessed packages are already returned by query_due_dependency_checks via LEFT JOIN,
@@ -908,11 +923,7 @@ def commit_package_batch(
         )
 
         invalidated_downstream, queued_dirty = _propagate_dependency_invalidation(
-            conn,
-            effects.changed_provides,
-            effects.self_requires_dirty_pkgs,
-            fanout_limit,
-            ts,
+            conn, effects, publication, len(sources), fanout_limit, ts
         )
         refresh_upstream_reverse_dep_counts(conn, effects.changed_requires_topo, rev_computed)
         reconcile_meta_watermarks(conn)

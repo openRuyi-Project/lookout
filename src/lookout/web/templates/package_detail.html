@@ -546,7 +546,9 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% set hit = line.match %}
             <li>
               <span class="scope">{{ tids | join(" · ") }}</span>
-              {% if gap.reason is defined %}
+              {% if historical %}
+                <span class="badge">Previous assessment</span>
+              {% elif gap.reason is defined %}
                 <span class="badge">Unknown</span> {{ gap.reason }}
               {% elif gap.candidate_providers %}
                 <span class="badge{% if not historical %} badge-warn{% endif %}">SPEC version conflict</span>

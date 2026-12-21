@@ -214,6 +214,12 @@ def _can_reuse(row: sqlite3.Row, token: str, ts: int) -> bool:
         and row["req_fp"].startswith(token + ":")
         and row["req_due"] > ts
         and row["req_stale"] > ts
+        # On an unchanged SPEC renewal the old verdict can still be fresh here,
+        # yet expire before the next poll. Recheck its provider clocks once.
+        and not (
+            row["spec_checked"] is not None and row["spec_checked"] > row["req_checked"]
+            and row["spec_stale"] is not None and row["spec_stale"] > row["req_stale"]
+        )
     )
 
 
@@ -275,7 +281,8 @@ def _scan_stream(
         """
         SELECT p.pkg_id, p.stream_id, p.name, p.spec_commit,
                r.fact_state req_state, r.check_state req_check, r.input_fingerprint req_fp,
-               r.next_due_at req_due, r.stale_at req_stale,
+               r.next_due_at req_due, r.stale_at req_stale, r.checked_at req_checked,
+               s.checked_at spec_checked,
                s.fact_state spec_state, s.check_state spec_check, s.stale_at spec_stale,
                s.input_fingerprint spec_fp, s.attempt_fingerprint attempt_fp,
                CASE WHEN r.check_state = 'not_applicable' OR s.check_state IS NULL

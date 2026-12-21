@@ -36,7 +36,7 @@ from lookout.kernel import (
     sync_catalog_streams,
 )
 from lookout.kernel.db import SQL_CHUNK_SIZE
-from lookout.kernel.dependency import probe_downstream_dependents
+from lookout.kernel.dependency import enqueue_dirty_capabilities, probe_downstream_dependents
 
 
 @pytest.mark.parametrize(
@@ -878,3 +878,60 @@ def test_upgrade_verdict_belongs_to_one_registry_project(
             ).fetchone()
             assert state == expected
             assert json.loads(raw)["domains"]["upstream_requirements"]["fact_state"] == state
+
+
+def test_drain_bounds_empty_pages_and_counts_each_cursor_visit(writer: sqlite3.Connection) -> None:
+    caps = tuple(CapabilitySpec(x, "requires_run", "rva23") for x in ("x", "y"))
+    commit_package_batch(
+        writer,
+        sources=[PackageSourceWrite("creek", n, capabilities=caps) for n in ("a", "b")],
+        now=120,
+    )
+    commit_package_batch(writer, observations=[_satisfied(n, "req") for n in ("a", "b")], now=121)
+    edges = {("creek", f"absent{i}", "rva23") for i in range(500)}
+    edges.update(("creek", x, "rva23") for x in ("x", "y"))
+    enqueue_dirty_capabilities(writer, edges, 130)
+    before = read_meta_state(writer)
+    drain = partial(drain_dirty_capabilities, writer, batch_size=3, now=135)
+    # Empty pages must yield the lock but must not falsely signal end of work.
+    assert drain() == 3
+    assert read_meta_state(writer).revision == before.revision + 2
+    assert read_meta_state(writer).dirty_count == 1
+    assert _requires_due(writer) == {"a": 135, "b": 135}
+    assert drain() == 1
+    assert drain() == read_meta_state(writer).dirty_count == 0
+
+
+def test_wide_inventory_supersedes_only_its_own_cursors(
+    writer: sqlite3.Connection, shipped_catalog: ResolvedCatalog
+) -> None:
+    def inventory(start: str | None, end: str) -> SpecInventory:
+        return SpecInventory("creek", shipped_catalog, start, end, frozenset({"active", "off"}))
+
+    def sources(tag: str) -> list[PackageSourceWrite]:
+        caps = tuple(CapabilitySpec(str(i), "provides", "rva23") for i in range(510))
+        return [PackageSourceWrite("creek", n, spec_commit=tag, capabilities=caps)
+                for n in ("active", "off")]
+
+    commit_package_batch(writer, sources=sources("v1"), publication=inventory(None, "v1"), now=110)
+    inactive = ObservationWrite.inactive(
+        stream_id="creek", name="off", domain="requires", state="untracked",
+        input_fingerprint="disabled", next_due_at=900,
+    )
+    commit_package_batch(
+        writer, sources=[PackageSourceWrite("2027", "old")],
+        observations=[
+            _satisfied("active", "fp"), inactive,
+            replace(_satisfied("old", "fp"), stream_id="2027"),
+        ],
+        now=120,
+    )
+    enqueue_dirty_capabilities(writer, {(s, "cap", "rva23") for s in ("creek", "2027")}, 125)
+    result = commit_package_batch(
+        writer, sources=sources("v2"), publication=inventory("v1", "v2"), now=130
+    )
+    assert result.invalidated_downstream_count == 1
+    assert result.queued_dirty_count == 0
+    assert read_meta_state(writer).dirty_count == 1
+    assert writer.execute("SELECT stream_id FROM dirty_capabilities").fetchone()[0] == "2027"
+    assert _requires_due(writer) == {"active": 130, "off": 900, "old": 999}

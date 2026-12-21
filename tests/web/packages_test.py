@@ -1519,6 +1519,9 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         now = 3700
         overdue = client.get(path).raise_for_status().json()
         assert overdue["skipped"] == 1 and not overdue["groups"]
+        assert "Partial coverage" in client.get("/dependencies").text
+        old = client.get("/packages/git-dir").text
+        assert "Previous assessment" in old and "No SPEC provider seen" not in old
         assert not client.get("/api/v1/packages/git-dir").json()["rpm_names"]
 
 

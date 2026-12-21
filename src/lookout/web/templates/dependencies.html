@@ -27,6 +27,9 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% block content %}
   <section class="panel report rpm-work" aria-label="Published capability checks">
     <div class="meta">
+      {% if view.skipped or view.unchecked or view.omitted %}
+        <strong class="state warn">Partial coverage</strong>
+      {% endif %}
       <strong>{{ view.groups | length }} questions</strong>
       {{ view.assessed }} current assessments · {{ view.matched }} listed gaps matched
       <a class="api" href="/api/v1/dependencies?stream={{ stream }}">JSON ↗</a>
@@ -37,7 +40,10 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% endfor %}
     </div>
     <p class="notes">
-      {{ view.skipped }} assessments skipped · {{ view.unchecked }} gaps without current metadata ·
+      {% if view.skipped %}
+        {{ view.skipped }} assessments skipped (pending, expired or disabled).
+        <a href="/status?stream={{ stream }}">Check SPEC and dependency freshness</a> ·
+      {% endif %} {{ view.unchecked }} gaps without current metadata ·
       {{ view.unknown }} unknown SPEC requirements outside this queue.
       A direct declaration does not establish installation or build failure.
     </p>

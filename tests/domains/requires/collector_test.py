@@ -441,6 +441,52 @@ def test_retained_edges_are_not_current_target_evidence(tmp_path: Path) -> None:
         assert statuses(351) == ["satisfied", "unknown"]
 
 
+@pytest.mark.parametrize(("renew_lib", "deadline"), [(False, 3700), (True, 5900)])
+def test_healthy_spec_renewal_checks_provider_clock_before_previous_lease_expires(
+    tmp_path: Path, renew_lib: bool, deadline: int
+) -> None:
+    catalog = _make_catalog()
+    states = {tid: ("ok", None) for tid in catalog.streams["creek"].targets}
+
+    def spec(name: str, *, renew: bool = False) -> ObservationWrite:
+        if renew:
+            return ObservationWrite.revalidated(
+                stream_id="creek", name=name, domain=SPEC_DOMAIN_ID,
+                input_fingerprint=name, stale_after_sec=3600, next_due_at=4100,
+            )
+        return ObservationWrite.fresh(
+            stream_id="creek", name=name, domain=SPEC_DOMAIN_ID,
+            input_fingerprint=name, stale_after_sec=3600, next_due_at=1900, fact_state="ok",
+            fact_json=encode_spec_fact(_spec_fact(name, "v1", states)),
+        )
+
+    with closing(open_writer(tmp_path / "renew.db", now=100)) as db:
+        sync_catalog_streams(db, catalog, now=100)
+        commit_package_batch(
+            db,
+            sources=[
+                PackageSourceWrite("creek", "lib", spec_commit="v1", capabilities=(
+                    CapabilitySpec("cap", "provides", "rva23"),
+                )),
+                PackageSourceWrite("creek", "app", spec_commit="v1", capabilities=(
+                    CapabilitySpec("cap", "requires_run", "rva23"),
+                )),
+            ],
+            observations=[spec("lib"), spec("app")],
+            now=100,
+        )
+        collect_stream_requires(db, catalog, "creek", now=101)
+        renewed = ["app", "lib"] if renew_lib else ["app"]
+        commit_package_batch(db, observations=[spec(n, renew=True) for n in renewed], now=2300)
+        assert collect_stream_requires(db, catalog, "creek", now=2301).revalidated_packages == 1
+        assert collect_stream_requires(db, catalog, "creek", now=2302).commit_result is None
+        clocks = db.execute(
+            "SELECT observed_at, checked_at, stale_at FROM observations JOIN packages USING(pkg_id)"
+            " WHERE domain='requires' AND name='app'"
+        ).fetchone()
+        assert tuple(clocks) == (101, 2301, deadline)
+
+
 def test_provider_changed_between_evaluation_and_publication(tmp_path: Path) -> None:
     catalog = _make_catalog()
     path = tmp_path / "race.db"

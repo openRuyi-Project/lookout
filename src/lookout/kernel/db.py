@@ -523,8 +523,10 @@ def write_tx(
 
     try:
         yield conn
+        # A probe can start before an OBS transaction and finish after it.
         cur = conn.execute(
-            "UPDATE meta_state SET revision = revision + 1, updated_at = ? WHERE id = 1",
+            "UPDATE meta_state SET revision = revision + 1, updated_at = max(updated_at, ?) "
+            "WHERE id = 1",
             (ts,),
         )
         if cur.rowcount != 1:
