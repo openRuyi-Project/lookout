@@ -62,8 +62,10 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% set stream = detail.stream_id if detail is defined else view.stream_id %}
             <nav class="primary" aria-label="Lookout">
               <a href="{{ listing_href | default('/?stream=' ~ stream) }}"
-                 {% if not collection | default(false) and not security_page | default(false) %}aria-current="page"{% endif %}>Packages</a>
+                 {% if not collection | default(false) and not security_page | default(false) and not dependencies_page | default(false) %}aria-current="page"{% endif %}>Packages</a>
               {% if not summary_only %}
+                <a href="/dependencies?stream={{ stream }}"
+                   {% if dependencies_page | default(false) %}aria-current="page"{% endif %}>Dependencies</a>
                 <a href="{{ '/security?stream=' ~ stream }}"
                    {% if security_page | default(false) %}aria-current="page"{% endif %}>Security</a>
               {% endif %}

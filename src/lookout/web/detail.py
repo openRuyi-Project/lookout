@@ -36,6 +36,13 @@ from lookout.domains.requires.models import (
     RequiresFact,
     decode_requires_fact,
 )
+from lookout.domains.requires.repository import (
+    Issue,
+    ProviderMatch,
+    RepositoryView,
+    repository_states,
+    repository_views,
+)
 from lookout.domains.rpm_spec.models import (
     SourceIdentity,
     SpecFact,
@@ -60,6 +67,7 @@ from lookout.kernel.projection import MONITOR_DOMAINS
 from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
+from lookout.web.context import Dependent, probe_times, source_permalink, static_dependents
 from lookout.web.listing import DOMAIN_LABELS, PackageListItem, StreamTab, public_item
 from lookout.web.proposal import RuleProposalView, build_rule_proposal
 
@@ -215,7 +223,7 @@ class _Source:
 
 # A failed parse can retain both the previous SPEC and its commit. A changed
 # attempt invalidates dependent conclusions even before their own TTL expires.
-_SPEC_INPUT = """
+SPEC_INPUT_SQL = """
     NOT EXISTS (
         SELECT 1 FROM observation_checks src
         WHERE src.pkg_id=p.pkg_id AND src.domain='rpm_spec'
@@ -230,7 +238,7 @@ _BOUND_DOMAINS = ",".join(f"'{name}'" for name in sorted(MONITOR_DOMAINS - {"git
 # providers in the same snapshot as the detail or queue, not the whole stream.
 _CURRENT_INPUT = f"""
     c.attempt_fingerprint = c.input_fingerprint
-    AND (c.domain NOT IN ({_BOUND_DOMAINS}) OR {_SPEC_INPUT})
+    AND (c.domain NOT IN ({_BOUND_DOMAINS}, 'requires') OR {SPEC_INPUT_SQL})
     AND (c.domain NOT IN ('ecosystem_requires', 'toolchain') OR NOT EXISTS (
         SELECT 1 FROM json_each(f.fact_json, '$.providers') dep
         WHERE NOT EXISTS (
@@ -448,6 +456,8 @@ class PackageDetailView:
     obs_build: ObsDossierView | None
     upstream_version: UpstreamVersionFact | None
     requires: RequiresFact | None
+    published_providers: dict[str, RepositoryView]
+    rpm_names: dict[str, str]
     requires_disabled: bool
     requires_pending: bool
     upstream_requirements: UpstreamRequirementsFact | None
@@ -455,6 +465,9 @@ class PackageDetailView:
     monitoring: dict[str, MonitoringView]
     security: SecurityReview
     rule_proposal: RuleProposalView
+    spec_url: str | None
+    probe_checked_at: dict[str, int]
+    dependents: tuple[Dependent, ...]
     inventory_published: bool = False
 
     @property
@@ -568,7 +581,6 @@ def _decode_detail_facts(
 ) -> tuple[
     SpecFact | None,
     UpstreamVersionFact | None,
-    RequiresFact | None,
     UpstreamRequirementsFact | None,
 ]:
     try:
@@ -576,14 +588,6 @@ def _decode_detail_facts(
     except ValueError as exc:
         raise StorageError(f"invalid SPEC evidence for {name!r}") from exc
     version = _version_fact(name, facts)
-    try:
-        requires = (
-            decode_requires_fact(facts[REQUIRES_DOMAIN_ID], expected_name=name)
-            if REQUIRES_DOMAIN_ID in facts
-            else None
-        )
-    except ValueError as exc:
-        raise StorageError(f"invalid requires evidence for {name!r}") from exc
     try:
         upstream_reqs = (
             decode_upstream_requirements_fact(
@@ -594,13 +598,82 @@ def _decode_detail_facts(
         )
     except ValueError as exc:
         raise StorageError(f"invalid upstream_requirements evidence for {name!r}") from exc
-    return spec, version, requires, upstream_reqs
+    return spec, version, upstream_reqs
 
 
-def _requires_due(check: sqlite3.Row | None, ts: int) -> bool:
+def _current_names(
+    spec: SpecFact | None, item: PackageListItem, stream: StreamConfig,
+    head: str | None, checks: dict[str, sqlite3.Row], ts: int,
+) -> dict[str, str]:
+    if not _usable_spec(head, checks, ts):
+        return {}
+    if not spec or (spec.name, spec.spec_commit, spec.version) != (
+        item.name, item.spec_commit, item.packaged_version
+    ):
+        return {}
+    return {
+        tid: t.rpm_name for tid, t in spec.targets.items()
+        if t.status == "ok" and t.rpm_name and tid in stream.targets
+        and t.architecture == stream.targets[tid].architecture
+    }
+
+
+def _dependency_evidence(
+    stream: StreamConfig, item: PackageListItem, raw: str | None,
+) -> tuple[RequiresFact | None, bool]:
+    if raw is None:
+        return None, False
+    try:
+        fact = decode_requires_fact(raw, expected_name=item.name)
+    except ValueError as exc:
+        raise StorageError(f"invalid requires evidence for {item.name!r}") from exc
+    return fact, not fact.applies_to(item.requires_state, item.spec_commit, stream.targets)
+
+
+def _pending(check: sqlite3.Row | None, ts: int) -> bool:
     if check is None or check["check_state"] == "not_applicable":
         return False
-    return check["check_state"] == "untracked" or check["next_due_at"] <= ts
+    return check["next_due_at"] <= ts or not _current(check, ts)
+
+
+def _publication(
+    conn: sqlite3.Connection, stream: StreamConfig, states: dict[str, str],
+    head: str | None, names: dict[str, str], fact: RequiresFact | None, historical: bool,
+) -> dict[str, RepositoryView]:
+    # Delivery is independent of any missing, disabled or overdue dependency check.
+    if not head:
+        return {}
+    return repository_views(conn, stream, states, None if historical else fact, names)
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyLine:
+    issue: Issue
+    match: ProviderMatch | None
+    declared_by: tuple[str, ...]
+
+
+def dependency_lines(view: PackageDetailView) -> dict[DependencyLine, list[str]]:
+    """Fold identical display evidence only. The API retains each target's artifact hashes."""
+    lines: dict[DependencyLine, list[str]] = {}
+    if not view.requires:
+        return lines
+    for tid, t in view.requires.targets.items():
+        repo = view.published_providers.get(tid)
+        spec = view.spec.targets.get(tid) if view.spec and tid in view.rpm_names else None
+        for issues, results in (
+            (t.unmet, repo.gaps if repo else ()), (t.unknown, repo.unknown if repo else ())
+        ):
+            for pos, issue in enumerate(issues):
+                hit = replace(results[pos], provider_checksums=()) if results else None
+                owners = (
+                    spec.owners_for(issue.capability_name, issue.version_constraint)
+                    if spec and issue.relation == "requires_run"
+                    and not (view.requires_pending or view.requires_disabled)
+                    else ()
+                )
+                lines.setdefault(DependencyLine(issue, hit, owners), []).append(tid)
+    return lines
 
 
 def _candidate_release(
@@ -734,16 +807,16 @@ def detail_snapshot(
         }
         obs, match = _obs_evidence(conn, stream, name, checks.get("obs_build"), ts)
         statuses = tuple(_status(r, ts) for r in checks.values())
-        # A dependency can become due before its previous evidence expires.
         disabled = REQUIRES_DOMAIN_ID in policy.disabled_monitors
-        requires_due = not disabled and _requires_due(checks.get(REQUIRES_DOMAIN_ID), ts)
+        requires_due = _pending(checks.get(REQUIRES_DOMAIN_ID), ts)
+        states = repository_states(conn, stream, ts)
         feed = _advisory_feed(conn, checks.get("security"), ts)
         # Host overrides can mask edits to the public declaration in catalog_digest.
         etag = entity_tag(
             meta.revision,
             catalog,
             stream.stream_id,
-            f"{representation}:stream-versions",
+            f"{representation}:delivery-v2",
             theme,
             name,
             row.is_stale,
@@ -751,6 +824,7 @@ def detail_snapshot(
             tuple((s.domain, s.is_stale, checks[s.domain]["current_input"]) for s in statuses),
             match,
             requires_due,
+            states,
             policy.notes,
             catalog.declarations.package_json.get(name),
             name in catalog.declarations.track_ids,
@@ -760,7 +834,7 @@ def detail_snapshot(
             return etag, None
         head = read_published_head(conn, catalog, stream.stream_id)
         streams = _stream_peers(conn, catalog, name)
-        bound = bound_build_targets(conn, stream)
+        item = public_item(row, stream, bound_build_targets(conn, stream), ts)
         # A matching validator must not fetch a potentially long SPEC changelog.
         facts: dict[str, str] = dict(
             conn.execute(
@@ -769,16 +843,20 @@ def detail_snapshot(
                 (row.pkg_id,),
             )
         )
+        spec, version, upstream_reqs = _decode_detail_facts(name, facts)
+        probes = probe_times(conn, catalog, version)
+        dependents = static_dependents(conn, row.pkg_id) if item.reverse_dep_count else ()
+        rpm_names = _current_names(spec, item, stream, head, checks, ts)
+        requires, different_inputs = _dependency_evidence(
+            stream, item, facts.get(REQUIRES_DOMAIN_ID)
+        )
+        providers = _publication(
+            conn, stream, states, head, rpm_names, requires,
+            disabled or requires_due or different_inputs,
+        )
 
-    spec, version, requires, upstream_reqs = _decode_detail_facts(name, facts)
-    item = public_item(row, stream, bound, ts)
     source = _Source(item.name, item.spec_commit, item.packaged_version)
     candidate = _candidate_release(source, catalog, policy, version, checks, ts)
-    different_inputs = requires is not None and (
-        requires.fact_state != item.requires_state
-        or requires.spec_commit != item.spec_commit
-        or requires.targets.keys() != stream.targets.keys()
-    )
     proposal = build_rule_proposal(
         catalog,
         stream_id=stream.stream_id,
@@ -814,6 +892,8 @@ def detail_snapshot(
         obs_build=_obs_view(obs, match) if obs is not None else None,
         upstream_version=version,
         requires=requires,
+        published_providers=providers,
+        rpm_names=rpm_names,
         requires_disabled=disabled,
         requires_pending=not disabled and (requires_due or different_inputs),
         upstream_requirements=upstream_reqs,
@@ -823,6 +903,9 @@ def detail_snapshot(
         monitoring=monitoring,
         security=_security_review(state, signal, checks.get("security")),
         rule_proposal=proposal,
+        spec_url=source_permalink(stream, spec, name, item.spec_commit) if head else None,
+        probe_checked_at=probes,
+        dependents=dependents,
     )
 
 
@@ -849,7 +932,7 @@ def security_rows(
         f"""
         SELECT p.name, p.spec_commit, p.packaged_version, x.reverse_dep_count,
                c.domain, c.check_state, c.observed_at, c.checked_at, c.last_attempt_at,
-               c.stale_at, (c.attempt_fingerprint=c.input_fingerprint AND {_SPEC_INPUT})
+               c.stale_at, (c.attempt_fingerprint=c.input_fingerprint AND {SPEC_INPUT_SQL})
                    AS current_input,
                f.fact_json, sf.fact_json AS spec_json
         FROM packages p JOIN package_projection x USING(pkg_id)

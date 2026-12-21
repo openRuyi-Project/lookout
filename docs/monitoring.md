@@ -9,8 +9,8 @@ SPDX-License-Identifier: MulanPSL-2.0
 # Inspecting an inventory and checking releases
 
 Start from an inventory published by a full collection with the same catalog and
-database. The two read commands work offline. The third is a separate, opt-in
-writer. Neither a full collection nor an OBS tick contacts these additional
+database. The two read commands work offline. The other commands are separate,
+opt-in writers. Neither a full collection nor an OBS tick contacts these additional
 providers. No timer is installed by these commands. See [optional instances](deployment.md#optional-monitor-instances).
 
 ```sh
@@ -36,6 +36,74 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
   No entry in `outcomes` means no finding was produced, not a successful check.
   Public checks disclose project identifiers, exact versions or commit IDs to
   the respective provider. Do not use them for confidential inventories.
+
+## Cross-check a SPEC gap against published RPMs
+
+After a full collection, run the following with the same catalog and database.
+The HTTPS root is explicit: this command reads `<root>/<target_id>/repodata/repomd.xml`,
+not an OBS API endpoint. It never sends the package list to the server.
+
+```sh
+lookout repo-check --catalog-dir catalog/openruyi --overlay /config/collect.toml \
+  --stream creek --base-url https://boat.openruyi.cn/creek
+```
+
+* The default is direct HTTPS. On hosts that require a proxy, append `--host-proxy`
+  to use the OBS scheme proxy and bypass list. There is no automatic fallback.
+* Each target with recorded gaps, unknown paths or a current RPM name for
+  delivery comparison costs one index GET and
+  at most one gzip primary GET. `requested_names` and `names_seen` count distinct
+  names, **not** version matches. A new name forces a scan even on an unchanged
+  repository. An unchanged primary with sufficient coverage needs no download.
+* The collector uses the existing writer lock. Exit 1 means a target failed;
+  other targets can still publish. Exit 2 means setup failed and 75 means busy.
+  Refresh within 24 hours to keep evidence current. A failed check is reported
+  immediately; neither failed nor expired snapshots can supply a positive match.
+* On a package page, compare the required capability with the **provided** EVR.
+  For example, a `bzip2-devel` RPM at 1.0.8 can provide `pkgconfig(bzip2) = 1.0.6`.
+  [RPM generators](https://rpm.org/docs/6.0.x/manual/dependency_generators.html)
+  may add it during the build. Do not add a manual Provides just because the SPEC
+  lacks it. Check OBS build info for actual selections, not this repository index.
+
+Package-detail JSON adds `published_providers`, keyed by target. Its `gaps` and
+`unknown` entries correspond to the recorded SPEC issues in order. An empty
+target map means no applicable cross-check, not a clean bill of health.
+
+| Status | Meaning |
+| --- | --- |
+| `matched` | Binary metadata supplies the name and any requested constraint. |
+| `name_only` | The name exists but the provider declares no EVR for a versioned request. |
+| `incompatible` | All observed candidates expose incompatible versions. |
+| `not_seen` | The indexed capability was not found in this primary snapshot. |
+| `unknown` | Inconclusive, including a missing path: primary is not filelists. |
+| `not_checked` | The current request was outside the cached projection. Refresh the index. |
+
+### From a gap to an owner
+
+After upgrading, run one complete `lookout collect` (SPEC collector version 3)
+before `repo-check`. Recheck enabled source-based monitors against the refreshed
+inventory. No schema migration or alias table is needed. Until refreshed, old
+facts cannot establish an RPM binding and old repository indexes cannot supply
+new evidence.
+
+* Start at `/dependencies?stream=creek`. The JSON equivalent,
+  `/api/v1/dependencies?stream=creek`, reads one published inventory snapshot.
+  It groups unresolved, visible unmet requirements by result, relation, capability
+  and constraint. Each site retains the consumer, target and evidence. Counts of
+  matches, unchecked sites, unknown requirements, omitted entries and skipped
+  assessments are separate. Unknown file paths remain inspectable on the package.
+* `owners` is the published requester: a source RPM for a build requirement
+  or the declaring binaries for a runtime requirement. `owner_state=not_seen`
+  means this **exact** declaration was not found. Compare target macros and
+  publication times before changing a SPEC. A subpackage requirement is not an
+  installation verdict on its parent.
+* `provider_sources` and `provider_checksums` align positionally with `providers`.
+  Follow a source link only through an unambiguous current directory binding on
+  every requested target. Ambiguous or expired bindings return HTTP 409.
+* Compare the per-target SPEC version, last successful OBS build and published
+  source Version separately. None proves what is currently installed. Reverse
+  dependents are examples of static edges, not a list of broken packages.
+  A track probe time refers to matching shared evidence, not local recomputation.
 
 ## What a result means
 

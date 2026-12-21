@@ -25,6 +25,7 @@ from lookout.config import CatalogManager, ResolvedCatalog
 from lookout.config.runtime import DEFAULT_RULE_REPO_URL, parse_rule_repo_url
 from lookout.kernel import QueryError, StorageError, open_reader, read_meta_state
 from lookout.web import PROBLEM_MEDIA_TYPE, PROBLEM_RESPONSE, ProblemDetails
+from lookout.web.dependencies import router as dependencies_router
 from lookout.web.packages import create_jinja_env, resolve_theme
 from lookout.web.packages import router as packages_router
 from lookout.web.security import router as security_router
@@ -175,6 +176,7 @@ def create_app(
     _register_probe_routes(app)
     errors: dict[int | str, dict[str, object]] = dict.fromkeys((404, 422, 503), PROBLEM_RESPONSE)
     app.include_router(packages_router, responses=errors)
+    app.include_router(dependencies_router, responses=errors)
     app.include_router(status_router, responses=errors)
     app.include_router(security_router, responses=errors)
 

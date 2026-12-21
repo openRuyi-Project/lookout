@@ -61,11 +61,12 @@ historical row still exists. See [publication scope](storage.md#publication-scop
 
 ### Outbound requests
 
-OBS, PyPI and release monitors use synchronous HTTP pools without redirects.
+OBS, RPM repositories, PyPI and release monitors use synchronous HTTP pools without redirects.
 The shared reader accepts only identity encoding and bounds the bytes actually
 read. Each collector owns its deadlines, retries and cache policy. OBS uses the
 host proxy for the endpoint scheme and honors bypass rules, not `ALL_PROXY`.
-PyPI and monitor clients ignore environment proxies.
+The opt-in RPM repository check uses that same policy only with `--host-proxy`.
+By default it connects directly, as do PyPI and release monitors.
 
 For conditional GETs, keep strong or weak ASCII ETags with up to 256 characters
 inside the quotes, including the empty tag `""`. This is a local storage limit.

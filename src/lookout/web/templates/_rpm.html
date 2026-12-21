@@ -1,0 +1,33 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+{% macro provider(match, stream, targets) -%}
+  <span class="meta-text">
+    · {% if match.status == "matched" %}Published by
+    {% elif match.status == "name_only" %}Provides the name only; version unverified:
+    {% elif match.status == "incompatible" %}Published version mismatch:
+    {% elif match.status == "not_seen" %}Not seen in primary metadata
+    {% elif match.status == "not_checked" %}Repository not checked
+    {% else %}Repository inconclusive{% endif %}
+    {% for binary in match.providers %}
+      {% set source = match.provider_sources[loop.index0] %}
+      <code>{{ binary }}</code>
+      {% if source %}
+        → <a title="Look up source RPM in this stream" href="/rpm-source?stream={{ stream }}&amp;name={{ source | urlencode }}{% for tid in targets %}&amp;target={{ tid }}{% endfor %}">{{ source }}</a>
+      {% endif %}
+      {% if not loop.last %} · {% endif %}
+    {% endfor %}
+    {% if match.truncated %} (more candidates omitted){% endif %}
+    {% if match.owners %}
+      · Published requirement: <code>{{ match.owners | join(", ") }}</code>
+    {% elif match.owner_state == "not_seen" %}
+      · Exact requirement not seen in published headers
+    {% elif match.owner_state == "unknown" %}
+      · Published requester unresolved
+    {% endif %}
+  </span>
+{%- endmacro %}

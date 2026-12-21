@@ -1,0 +1,88 @@
+{#
+SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+
+SPDX-License-Identifier: MulanPSL-2.0
+#}
+{% extends "base.html" %}
+{% from "_rpm.html" import provider %}
+{% set dependencies_page = true %}
+{% set stream = view.stream_id %}
+{% set labels = {"incompatible": "Version conflict", "not_seen": "Not seen", "name_only": "Name only", "unknown": "Unclear"} %}
+{% block title %}Dependencies · {{ stream }} · openRuyi Lookout{% endblock %}
+{% block heading %}
+  <div class="heading">
+    <h1>Dependency worklist</h1>
+    <span class="scope">{{ stream }} · rev {{ view.revision }}</span>
+  </div>
+{% endblock %}
+{% block header_nav %}
+  <nav class="streams" aria-label="Streams">
+    {% for tab in view.streams %}
+      <a href="/dependencies?stream={{ tab.stream_id }}" {% if tab.stream_id == stream %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+    {% endfor %}
+  </nav>
+{% endblock %}
+{% block content %}
+  <section class="panel report rpm-work" aria-label="Published capability checks">
+    <div class="meta">
+      <strong>{{ view.groups | length }} questions</strong>
+      {{ view.assessed }} current assessments · {{ view.matched }} listed gaps matched
+      <a class="api" href="/api/v1/dependencies?stream={{ stream }}">JSON ↗</a>
+    </div>
+    <div class="breakdown">
+      {% for tid, state in view.repositories.items() %}
+        <span>{{ tid }} · {% if tid in view.published_at %}{{ view.published_at[tid] | utc_clock }}{% else %}{{ state }}{% endif %}</span>
+      {% endfor %}
+    </div>
+    <p class="notes">
+      {{ view.skipped }} assessments skipped · {{ view.unchecked }} gaps without current metadata ·
+      {{ view.unknown }} unknown SPEC requirements outside this queue.
+      A direct declaration does not establish installation or build failure.
+    </p>
+    {% if view.omitted %}
+      <details>
+        <summary>{{ view.omitted.values() | sum }} additional gaps omitted by the per-target limit</summary>
+        {% for name, count in view.omitted.items() %}
+          <a href="{{ detail_href(name, '?stream=' ~ stream) }}#requires-heading">{{ name }} ({{ count }})</a>
+        {% endfor %}
+      </details>
+    {% endif %}
+    {% if view.groups %}
+      <nav class="breakdown" aria-label="Jump to dependency groups">
+        {% for (status, relation), count in view.lanes().items() %}
+          <a href="#{{ status }}-{{ relation }}">{{ "Build" if relation == "requires_build" else "Run" }} · {{ labels[status] }} ({{ count }})</a>
+        {% endfor %}
+      </nav>
+      {% set providers = view.versionless_providers() %}
+      {% if providers %}
+        <p class="notes">
+          Most frequent sole providers without a capability version (target records):
+          {% for name, count in providers %}<code>{{ name }}</code> {{ count }}{% if not loop.last %} · {% endif %}{% endfor %}
+        </p>
+      {% endif %}
+    {% endif %}
+    {% for group in view.groups %}
+      <details{% if loop.changed(group.status, group.relation) %} id="{{ group.status }}-{{ group.relation }}"{% endif %}{% if group.status == "incompatible" or (group.status == "not_seen" and group.relation == "requires_build") %} open{% endif %}>
+        <summary>
+          <span class="badge">{{ labels[group.status] }}</span>
+          {{ "Build" if group.relation == "requires_build" else "Run" }} ·
+          <code>{{ group.capability }} {{ group.constraint or "" }}</code>
+          <small>· {{ group.packages }} package{% if group.packages != 1 %}s{% endif %} · {{ group.sites | length }} target records</small>
+        </summary>
+        <ul>
+          {% for (name, hit), tids in group.by_package().items() %}
+            <li>
+              <a href="{{ detail_href(name, '?stream=' ~ stream) }}#requires-heading">{{ name }}</a>
+              <span class="scope">{{ tids | join(" · ") }}</span>
+              {{ provider(hit, stream, tids) }}
+            </li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% else %}
+      <p class="notes">No grouped issues with current evidence. Check repository coverage and skipped assessments before drawing conclusions.</p>
+    {% endfor %}
+  </section>
+{% endblock %}

@@ -25,6 +25,7 @@ from httpx2 import Response
 from lookout.config import CatalogManager, ResolvedCatalog, StreamConfig, atomic_write_bytes
 from lookout.config.catalog import assemble_resolved_catalog
 from lookout.config.streams import BuildTarget
+from lookout.domains.contract import json_adapter
 from lookout.domains.obs_build._evidence import (
     ObsSourceEntry,
     ProjectMetadataSnapshot,
@@ -41,15 +42,24 @@ from lookout.domains.obs_build.models import (
     ObsTargetBuild,
     encode_obs_build_fact,
 )
+from lookout.domains.requires.collector import collect_stream_requires
 from lookout.domains.requires.models import (
     REQUIRES_DOMAIN_ID,
+    ProvidedCapability,
     RequiresFact,
     TargetRequiresSummary,
     UnknownRequirement,
     UnmetRequirement,
     encode_requires_fact,
 )
+from lookout.domains.requires.repository import (
+    BinaryProvider,
+    PublishedSource,
+    RepositoryIndex,
+    lookup_key,
+)
 from lookout.domains.rpm_spec.models import (
+    DisabledCheck,
     SpecChangelogEntry,
     SpecFact,
     SpecFileRef,
@@ -59,8 +69,10 @@ from lookout.domains.rpm_spec.models import (
 from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
     SourceRevisionEvidence,
+    TrackProbeEvidence,
     UpstreamVersionFact,
     WatchedTrackFact,
+    encode_track_probe_evidence,
     encode_upstream_version_fact,
 )
 from lookout.kernel import (
@@ -68,6 +80,7 @@ from lookout.kernel import (
     ObservationWrite,
     PackageBuildWrite,
     PackageSourceWrite,
+    SpecInventory,
     UpstreamEvidenceWrite,
     commit_package_batch,
     commit_upstream_evidence,
@@ -77,6 +90,7 @@ from lookout.kernel import (
     sync_catalog_streams,
 )
 from lookout.web.app import PROBLEM_MEDIA_TYPE, create_app
+from lookout.web.context import source_permalink
 
 
 def _make_catalog() -> ResolvedCatalog:
@@ -268,8 +282,8 @@ def impact_client(tmp_path: Path) -> Iterator[TestClient]:
                     packaged_release="1",
                     buildsystem="cmake",
                     capabilities=(
-                        CapabilitySpec("rva23", "provides", "libssl.so.3"),
-                        CapabilitySpec("x86_64", "provides", "libssl.so.3"),
+                        CapabilitySpec("libssl.so.3", "provides", "rva23"),
+                        CapabilitySpec("libssl.so.3", "provides", "x86_64"),
                     ),
                 ),
                 PackageSourceWrite(
@@ -280,7 +294,7 @@ def impact_client(tmp_path: Path) -> Iterator[TestClient]:
                     packaged_release="2",
                     buildsystem="autotools",
                     has_bundled_vendor=True,
-                    capabilities=(CapabilitySpec("rva23", "requires_run", "libssl.so.3"),),
+                    capabilities=(CapabilitySpec("libssl.so.3", "requires_run", "rva23"),),
                 ),
                 PackageSourceWrite("creek", "unprobed"),
             ),
@@ -355,7 +369,41 @@ def test_subpackage_search_and_escaped_source_history(impact_client: TestClient)
     assert [item["name"] for item in result.json()["items"]] == ["openssl"]
     history = impact_client.get("/packages/openssl").raise_for_status().text
     assert "Git changelog at SPEC evaluation" in history and "fix &lt;libssl&gt;" in history
+    assert "/packages/gcc-c%2B%2B?stream=creek" in history
+    assert "requires_run: libssl.so.3" in history
     _assert_valid_html(history)
+
+
+def test_dependents_are_distinct_target_matched_and_bounded(tmp_path: Path) -> None:
+    db = tmp_path / "degree.db"
+    catalog = _make_catalog()
+    edges = (
+        CapabilitySpec("ssl", "requires_run", "rva23"),
+        CapabilitySpec("ssl", "requires_build", "rva23"),
+    )
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite(
+                    "creek", "lib",
+                    capabilities=(*edges, CapabilitySpec("ssl", "provides", "rva23")),
+                ),
+                PackageSourceWrite(
+                    "creek", "aaa", capabilities=(CapabilitySpec("ssl", "requires_run", "x86_64"),)
+                ),
+                *(PackageSourceWrite("creek", f"p{i:02}", capabilities=edges) for i in range(21)),
+            ],
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        data = client.get("/api/v1/packages/lib").raise_for_status().json()
+        assert data["item"]["reverse_dep_count"] == 21
+        assert data["dependents"] == [
+            dict(name=f"p{i:02}", relation="requires_build", capability_name="ssl",
+                 target_id="rva23")
+            for i in range(20)
+        ]
 
 
 def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_path: Path) -> None:
@@ -449,6 +497,7 @@ def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_pa
         assert html_res.status_code == 200
         assert "Divergent across targets" in html_res.text
         assert "Mismatch / Failing" in html_res.text
+        assert "different digest" in html_res.text and "1970-01-01 00:01 UTC" in html_res.text
         assert "14.1.0" in html_res.text
         _assert_valid_html(html_res.text)
 
@@ -892,6 +941,62 @@ def test_web_renders_upstream_version_commit_and_watch_evidence(tmp_path: Path) 
         assert "Stale evidence" in stale.text and "2.40" in stale.text
 
 
+def test_track_probe_time_is_not_a_local_recheck_or_another_probe(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog
+) -> None:
+    db = tmp_path / "probes.db"
+    _seed_upstream_comparison(db, fixture_catalog)
+    primary, watch = (fixture_catalog.tracks[k] for k in ("glibc@commits", "glibc"))
+
+    def probe(evidence: TrackProbeEvidence) -> UpstreamEvidenceWrite:
+        return UpstreamEvidenceWrite.fresh(
+            domain=VERSION_DOMAIN_ID,
+            subject_key=evidence.track_id,
+            input_fingerprint=evidence.track_fingerprint,
+            evidence_json=encode_track_probe_evidence(evidence),
+            stale_after_sec=3600,
+            next_due_at=3600,
+        )
+
+    tip = TrackProbeEvidence(
+        primary.track_id, primary.source, primary.fingerprint, "master", "abcdef" + "b" * 34
+    )
+    release = TrackProbeEvidence(watch.track_id, watch.source, watch.fingerprint, "2.40")
+    with closing(open_writer(db)) as writer, TestClient(
+        create_app(db_path=db, catalog=fixture_catalog, clock=lambda: 420)
+    ) as client:
+        commit_upstream_evidence(writer, [probe(tip), probe(release)], now=60)
+        url = "/api/v1/packages/glibc"
+        first = client.get(url).raise_for_status()
+        assert first.json()["probe_checked_at"] == {"glibc@commits": 60, "glibc": 60}
+        commit_upstream_evidence(
+            writer,
+            [
+                UpstreamEvidenceWrite.revalidated(
+                    domain=VERSION_DOMAIN_ID,
+                    subject_key=primary.track_id,
+                    input_fingerprint=primary.fingerprint,
+                    stale_after_sec=3600,
+                    next_due_at=3600,
+                )
+            ],
+            now=240,
+        )
+        again = client.get(url, headers={"If-None-Match": first.headers["etag"]})
+        assert again.json()["probe_checked_at"] == {"glibc@commits": 240, "glibc": 60}
+        html = client.get("/packages/glibc").text
+        assert "1970-01-01 00:04 UTC" in html and "Local comparison checked" in html
+        commit_upstream_evidence(
+            writer,
+            [
+                probe(replace(tip, revision="e" * 40)),
+                probe(replace(release, track_fingerprint="reused-track")),
+            ],
+            now=360,
+        )
+        assert client.get(url).json()["probe_checked_at"] == {}
+
+
 def test_previous_spec_comparison_is_history_not_a_current_facet(tmp_path: Path) -> None:
     db = tmp_path / "lookout.db"
     catalog = _make_catalog()
@@ -991,7 +1096,7 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
 ) -> None:
     db = tmp_path / "untracked.db"
     spec = SpecFact(
-        spec_path="SPECS/python-demo/python-demo.spec",
+        spec_path="SPECS/python-demo/demo+pkg.spec",
         spec_sha256="c" * 64,
         spec_commit="d" * 40,
         name="python-demo",
@@ -1016,7 +1121,10 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
         vendor_artifacts=(),
         bundled_provides=(),
         targets={
-            "rva23": TargetSpecSummary("rva23", "riscv64", "ok", "1.2.0", "1"),
+            "rva23": TargetSpecSummary(
+                "rva23", "riscv64", "ok", "1.2.0", "1",
+                check_state="empty", disabled_by=DisabledCheck(76, "tests"),
+            ),
         },
     )
     with closing(open_writer(db, now=50)) as writer:
@@ -1032,6 +1140,9 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
                     packaged_release="1",
                 )
             ],
+            publication=SpecInventory(
+                "creek", fixture_catalog, None, "a" * 40, frozenset({"python-demo"})
+            ),
             observations=[
                 _fresh("python-demo", "rpm_spec", "ok", encode_spec_fact(spec), due=3650)
             ],
@@ -1046,7 +1157,20 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
         assert prop["edit_url"].endswith("/edit/main/catalog/openruyi/versions.toml")
         parsed_snippet = tomllib.loads(prop["toml_snippet"])
         assert parsed_snippet == {"python-demo": {"source": "pypi", "pypi": "demo-pkg"}}
-        _assert_valid_html(client.get("/packages/python-demo").raise_for_status().text)
+        expected = f"https://github.com/openRuyi-Project/openRuyi/blob/{spec.spec_commit}"
+        assert detail["spec_url"] == expected + "/SPECS/python-demo/demo%2Bpkg.spec"
+        html = client.get("/packages/python-demo").raise_for_status().text
+        assert f'href="{detail["spec_url"]}#L76"' in html
+        _assert_valid_html(html)
+    stream = fixture_catalog.streams["creek"]
+    for repo, path in (
+        ("https://github.com.evil.example/org/repo", spec.spec_path),
+        (stream.git_repo_url, "SPECS/python-demo/../other.spec"),
+    ):
+        assert source_permalink(
+            replace(stream, git_repo_url=repo), replace(spec, spec_path=path),
+            spec.name, spec.spec_commit,
+        ) is None
 
 
 def test_public_rule_change_beneath_overlay_invalidates_detail_only(
@@ -1215,3 +1339,223 @@ def test_requires_disable_and_reenable_keep_prior_evidence_historical(
         pending = client.get(url).raise_for_status().json()
         assert not pending["requires_disabled"] and pending["requires_pending"]
         assert pending["requires"]["fact_state"] == "unmet"
+
+
+def test_published_providers_follow_target_and_both_clocks(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog
+) -> None:
+    db = tmp_path / "providers.db"
+    stream = fixture_catalog.streams["creek"]
+    cap = "pkgconfig(bzip2)"
+    targets = ("rva20", "rva23")
+    edges = tuple(CapabilitySpec(cap, "requires_build", tid) for tid in targets)
+    perl = PackageSourceWrite(
+        "creek", "perl", capabilities=(*edges, CapabilitySpec("/bin/sh", "requires_run", "rva20"))
+    )
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, fixture_catalog)
+        commit_package_batch(
+            writer, sources=[perl], now=100,
+            publication=SpecInventory(
+                "creek", fixture_catalog, None, "a" * 40, frozenset({"perl"})
+            ),
+        )
+        collect_stream_requires(writer, fixture_catalog, "creek", now=100)
+        writes: list[UpstreamEvidenceWrite] = []
+        for tid in targets:
+            index = RepositoryIndex(
+                f"https://example.org/{tid}/repodata/repomd.xml", 90, "c" * 64,
+                {cap: (ProvidedCapability("bzip2-devel", "= 1.0.6"),),
+                 "/bin/sh": (ProvidedCapability("bash"),)} if tid == "rva20" else {cap: ()},
+            )
+            writes.append(UpstreamEvidenceWrite.fresh(
+                domain="rpmmd",
+                subject_key=lookup_key(stream, stream.targets[tid]),
+                input_fingerprint=tid,
+                evidence_json=json_adapter(RepositoryIndex).dump_json(index).decode(),
+                stale_after_sec=60 if tid == "rva20" else 86400,
+                next_due_at=160,
+            ))
+        commit_upstream_evidence(writer, writes, now=100)
+
+    now = 159
+    with TestClient(create_app(db_path=db, catalog=fixture_catalog, clock=lambda: now)) as client:
+        url = "/api/v1/packages/perl"
+        response = client.get(url).raise_for_status()
+        data = response.json()
+        assert data["requires"]["fact_state"] == data["item"]["requires_state"] == "unmet"
+        repos = data["published_providers"]
+        assert repos["rva20"]["gaps"][0]["providers"] == ["bzip2-devel (= 1.0.6)"]
+        assert repos["rva20"]["unknown"][0]["providers"] == ["bash"]
+        assert repos["rva23"]["gaps"][0]["status"] == "not_seen"
+        page = client.get("/packages/perl").raise_for_status().text
+        _assert_valid_html(page)
+        assert "bzip2-devel (= 1.0.6)" in page and "Not seen in primary metadata" in page
+
+        headers = {"If-None-Match": response.headers["etag"]}
+        assert client.get(url, headers=headers).status_code == 304
+        now = 160
+        expired = client.get(url, headers=headers)
+        assert expired.status_code == 200 and expired.json()["revision"] == data["revision"]
+        repo = expired.json()["published_providers"]["rva20"]
+        assert repo["state"] == "stale" and not repo["gaps"]
+        assert "bzip2-devel" not in client.get("/packages/perl").text
+        now = 100 + 21600
+        pending = client.get(url).raise_for_status().json()
+        assert pending["requires_pending"] and not pending["published_providers"]
+
+
+def _identity(
+    stream: StreamConfig, directory: str, rpm: str, *, version: str = "1"
+) -> ObservationWrite:
+    targets = {
+        tid: TargetSpecSummary(
+            tid,
+            t.architecture,
+            "ok",
+            version,
+            "1",
+            rpm_name=rpm,
+            subpackages=(rpm + "-gui",),
+            runtime_owners=(("tk", None, (rpm + "-gui",)),),
+        )
+        for tid, t in stream.targets.items()
+    }
+    spec = SpecFact(
+        spec_path=f"SPECS/{directory}/file.spec",
+        spec_sha256="a" * 64,
+        spec_commit="abc",
+        name=directory,
+        version=version,
+        release="1",
+        summary=None,
+        license=None,
+        url=None,
+        description=None,
+        buildsystem=None,
+        go_module=None,
+        sources=(),
+        subpackages=(rpm + "-gui",),
+        patch_cves=(),
+        changelog_cves=(),
+        lockfiles=(),
+        vendor_artifacts=(),
+        bundled_provides=(),
+        targets=targets,
+    )
+    return _fresh(directory, "rpm_spec", "ok", encode_spec_fact(spec))
+
+
+def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Path) -> None:
+    catalog = _make_catalog()
+    stream = catalog.streams["creek"]
+    db = tmp_path / "work.db"
+    pkg = "git-dir"
+    with closing(open_writer(db, now=100)) as w:
+        sync_catalog_streams(w, catalog, now=100)
+        edges = tuple(CapabilitySpec("tk", "requires_run", tid) for tid in stream.targets)
+        commit_package_batch(
+            w,
+            sources=[
+                PackageSourceWrite(
+                    "creek", pkg, spec_commit="abc", packaged_version="1", capabilities=edges
+                )
+            ],
+            publication=SpecInventory("creek", catalog, None, "a" * 40, frozenset({pkg})),
+            now=100,
+        )
+        commit_package_batch(w, observations=[_identity(stream, pkg, "git")], now=100)
+        collect_stream_requires(w, catalog, "creek", now=100)
+        for tid, target in stream.targets.items():
+            candidate = BinaryProvider("libtk", source_name="tk", checksum="b" * 64)
+            release = PublishedSource("git.src.rpm", "0.9", (("tk", None, "git-gui"),))
+            idx = RepositoryIndex(
+                "https://example.org/repomd.xml",
+                88,
+                "c" * 64,
+                {"tk": (candidate,) if tid == "x86_64" else ()},
+                sources={"git": (release,)},
+            )
+            commit_upstream_evidence(
+                w,
+                [
+                    UpstreamEvidenceWrite.fresh(
+                        domain="rpmmd",
+                        subject_key=lookup_key(stream, target),
+                        input_fingerprint=tid,
+                        evidence_json=json_adapter(RepositoryIndex).dump_json(idx).decode(),
+                        stale_after_sec=60 if tid == "x86_64" else 7200,
+                        next_due_at=160,
+                    )
+                ],
+                now=100,
+            )
+
+    now = 159
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
+        path = "/api/v1/dependencies?stream=creek"
+        work = client.get(path).raise_for_status().json()
+        assert (work["matched"], work["unchecked"], len(work["groups"])) == (1, 0, 1)
+        gap = work["groups"][0]
+        assert gap["status"] == "not_seen" and gap["packages"] == 1
+        assert [s["target"] for s in gap["sites"]] == ["rva23"]
+        assert gap["sites"][0]["evidence"]["owners"] == ["git-gui"]
+        page = client.get("/dependencies").raise_for_status().text
+        _assert_valid_html(page)
+        assert "git-gui" in page and "git-dir" in page
+        assert 'href="#not_seen-requires_run"' in page and 'id="not_seen-requires_run"' in page
+        dossier = client.get("/packages/git-dir").raise_for_status().text
+        _assert_valid_html(dossier)
+        assert "Delivery by target" in dossier and "0.9" in dossier and "git-gui" in dossier
+        assert "libtk" in dossier and "name=tk&amp;target=x86_64" in dossier
+
+        now = 160
+        expired = client.get(path).raise_for_status().json()
+        assert expired["revision"] == work["revision"] and expired["groups"] == work["groups"]
+        assert expired["matched"] == 0 and expired["unchecked"] == 1
+        assert expired["repositories"]["x86_64"] == "stale"
+        assert "libtk" not in client.get("/packages/git-dir").raise_for_status().text
+
+        now = 3700
+        overdue = client.get(path).raise_for_status().json()
+        assert overdue["skipped"] == 1 and not overdue["groups"]
+        assert not client.get("/api/v1/packages/git-dir").json()["rpm_names"]
+
+
+def test_rpm_redirect_requires_unique_current_binding(tmp_path: Path) -> None:
+    catalog = _make_catalog()
+    stream = catalog.streams["creek"]
+    db = tmp_path / "resolve.db"
+    now = 100
+    path = "/rpm-source?stream=creek&name=java-21-openjdk&target=rva23&target=x86_64"
+    with (
+        closing(open_writer(db, now=100)) as w,
+        TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client,
+    ):
+        sync_catalog_streams(w, catalog, now=100)
+        assert client.get(path).status_code == 503
+        names = frozenset({"openjdk-21", "other-dir"})
+        commit_package_batch(
+            w,
+            sources=[
+                PackageSourceWrite("creek", n, spec_commit="abc", packaged_version="1")
+                for n in names
+            ],
+            publication=SpecInventory("creek", catalog, None, "a" * 40, names),
+            now=100,
+        )
+        assert client.get(path).status_code == 409
+        commit_package_batch(
+            w, observations=[_identity(stream, "openjdk-21", "java-21-openjdk")], now=100
+        )
+        redirect = client.get(path, follow_redirects=False)
+        assert redirect.status_code == 303
+        assert redirect.headers["location"] == "/packages/openjdk-21?stream=creek"
+        assert client.get(path + "&target=unconfigured").status_code == 422
+        now = 3700
+        assert client.get(path).status_code == 409
+        now = 101
+        commit_package_batch(
+            w, observations=[_identity(stream, "other-dir", "java-21-openjdk")], now=101
+        )
+        assert client.get(path).status_code == 409

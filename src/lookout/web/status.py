@@ -15,6 +15,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import HTMLResponse
 
 from lookout.config import ResolvedCatalog
+from lookout.domains.requires.repository import lookup_key
 from lookout.kernel import read_meta_state, read_published_head, read_tx
 from lookout.web.detail import DOMAIN_LABELS
 from lookout.web.listing import StreamTab, stream_tabs
@@ -45,6 +46,14 @@ class ProbeFailures:
     keys: int
 
 
+def _active_repository(catalog: ResolvedCatalog, key: str) -> bool:
+    return any(
+        key == lookup_key(stream, target)
+        for stream in catalog.streams.values()
+        for target in stream.targets.values()
+    )
+
+
 def _probe_failures(
     conn: sqlite3.Connection, catalog: ResolvedCatalog
 ) -> tuple[ProbeFailures, ...]:
@@ -68,6 +77,8 @@ def _probe_failures(
             continue
         elif domain == "obs_build":
             source = "OBS checkpoints"
+        elif domain == "rpmmd" and _active_repository(catalog, key):
+            source = "RPM repositories"
         else:
             continue
         category = re.fullmatch(

@@ -40,6 +40,7 @@ from lookout.web.cache import CACHE_CONTROL_REVALIDATE
 from lookout.web.detail import (
     MonitoringView,
     PackageDetailView,
+    dependency_lines,
     detail_snapshot,
     release_comparison,
     worklist_monitoring,
@@ -67,7 +68,7 @@ def _spec_versions_diverge(fact: SpecFact) -> bool:
     return len(versions) > 1
 
 
-def _detail_href(package_name: str, query: str) -> str:
+def detail_href(package_name: str, query: str) -> str:
     return f"/packages/{quote(package_name, safe='')}{query}"
 
 
@@ -85,6 +86,7 @@ def create_jinja_env() -> Environment:
         lstrip_blocks=True,
     )
     filters = cast(dict[str, Any], env.filters)
+    filters["dependency_lines"] = dependency_lines
     filters["release_comparison"] = release_comparison
     filters["utc_clock"] = _utc_clock
     filters["github_link"] = github_link
@@ -96,7 +98,7 @@ def create_jinja_env() -> Environment:
     filters["upstream_requirements_status"] = describe_upstream_requirements_state
     filters["version_status"] = describe_version_state
     filters["spec_versions_diverge"] = _spec_versions_diverge
-    cast(dict[str, Any], env.globals).update(detail_href=_detail_href, summary_only=False)
+    cast(dict[str, Any], env.globals).update(detail_href=detail_href, summary_only=False)
     return env
 
 

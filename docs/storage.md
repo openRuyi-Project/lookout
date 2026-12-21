@@ -186,7 +186,7 @@ authority over the database. It is not an ordered script of edits.
 | `packages` | `pkg_id` (`UNIQUE(stream_id, name)`) | `PackageSourceWrite` | SPEC-owned package identity, version, `spec_commit`, `buildsystem`, and vendor flag. |
 | `package_capabilities` | None (indexed edges) | `PackageSourceWrite` | Target-scoped `provides`, `requires_build`, and `requires_run` edges with constraints. |
 | `package_builds` | `(pkg_id, target_id)` | `PackageBuildWrite` | OBS-owned per-target build state isolated from SPEC metadata. |
-| `upstream_evidence` | `(domain, subject_key)` | `UpstreamEvidenceWrite` | Stream-independent upstream probe payloads, `etag`, staleness, and failure backoff. |
+| `upstream_evidence` | `(domain, subject_key)` | `UpstreamEvidenceWrite` | Shared upstream probe payloads, `etag`, staleness, and failure backoff. |
 | `observation_checks` | `(pkg_id, domain)` | `ObservationWrite`, dependency scheduling | State, attempt and retained fingerprints, timing, retries. |
 | `observation_facts` | `(pkg_id, domain)` | `ObservationWrite` | Fact JSON. A child of the check, removed on cascade or explicit invalidation. |
 | `observations` | `(pkg_id, domain)` | Read-only view | Check with optional fact. Use this for details, not scheduling. |
@@ -259,6 +259,38 @@ A different packaged version at the same commit invalidates the comparison,
 not the upstream probe. The first pass after this change recomputes affected
 comparisons from cached evidence. This projection does not validate targets
 or history. Use the full SPEC decoder when consuming those fields.
+
+The directory name is the package key (`SpecFact.name`), even when librpm
+reports a different `rpm_name`. Only successful targets supply RPM names.
+Runtime edge owners belong to the target fact, not to the deduplicated static
+graph. Do not relabel retained facts from a failed evaluation.
+
+### Published binary capabilities
+
+The optional [repository check](monitoring.md#cross-check-a-spec-gap-against-published-rpms)
+stores one sparse `upstream_evidence` row per stream/target and OBS coordinate
+under `rpmmd`. The HTTPS endpoint belongs to the input fingerprint. If present,
+the OBS project and repository tag must agree with the catalog. Match only the
+configured architecture and noarch binaries. Never pool two targets by CPU.
+
+The supported [RPM-MD](https://en.opensuse.org/openSUSE:Standards_Rpm_Metadata)
+profile requires SHA-256, byte lengths for compressed and expanded primary XML,
+and gzip. The limits are 256 KiB for repomd, 16 MiB compressed, 160 MiB expanded
+and 8 MiB for the saved projection. The checksums bind the data to the fetched
+manifest, not to a signing identity. No partial scan is published.
+
+The `rpmmd-v2` projection joins a binary's `rpm:sourcerpm` to a unique
+source location basename in the same target; no suffix stripping or package
+alias inference. Keep all declarations for each indexed capability, not just
+the current requesters: another consumer can appear before the next scan.
+Source Version lists are independent of missing dependencies. Unbound or
+ambiguous owners do not erase known providers.
+
+An empty provider list records a scanned name. An absent key says nothing.
+Only listed issues are projected, never those hidden by the per-target cap.
+The detail read joins current evidence after ETag validation; snapshot expiry
+also invalidates the validator without a write. No binary observation mutates
+`requires_state`, SPEC edges, impact counts, or the OBS fast path.
 
 ### OBS status and source evidence
 

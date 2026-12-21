@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lookout.config import load_catalog_dir
+from lookout.domains.requires.repository import lookup_key
 from lookout.kernel import (
     ObservationWrite,
     PackageSourceWrite,
@@ -207,6 +208,8 @@ def test_shared_probe_failures_do_not_publish_diagnostics(tmp_path: Path) -> Non
     catalog = load_catalog_dir(_CATALOG)
     db = tmp_path / "sources.db"
     track = next(iter(catalog.tracks.values()))
+    creek = catalog.streams["creek"]
+    repo = lookup_key(creek, creek.targets["rva20"])
     with closing(open_writer(db)) as writer:
         sync_catalog_streams(writer, catalog)
         commit_upstream_evidence(
@@ -224,6 +227,8 @@ def test_shared_probe_failures_do_not_publish_diagnostics(tmp_path: Path) -> Non
                     ("upstream_version", track.track_id, track.fingerprint, "nvchecker HTTP 429"),
                     ("upstream_version", "retired", "old", "nvchecker HTTP 429"),
                     ("upstream_requirements", "pypi:test@1", "x", "private-value"),
+                    ("rpmmd", repo, "x", "private-value"),
+                    ("rpmmd", "retired", "x", "private-value"),
                 )
             ],
             now=100,
@@ -236,5 +241,6 @@ def test_shared_probe_failures_do_not_publish_diagnostics(tmp_path: Path) -> Non
         assert {(g["source"], g["reason"], g["keys"]) for g in groups} == {
             (track.source, "HTTP 429", 1),
             ("PyPI releases", "other", 1),
+            ("RPM repositories", "other", 1),
         }
         assert "Upstream probe failures" in client.get("/status").text
