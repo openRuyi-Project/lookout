@@ -17,11 +17,18 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from lookout.cli._common import add_catalog_arguments
-from lookout.cli.collect import CollectorBusy, collection_writer
+from lookout.cli.collect import CollectorBusy, collection_writer, exclusive_run
 from lookout.config import CatalogManager, ResolvedCatalog
 from lookout.domains.monitoring.inventory import Entry, load_inventory, monitor_scope
 from lookout.domains.monitoring.models import SCOPES, effective_disabled
-from lookout.kernel import StorageError, open_reader, read_meta_state, read_tx
+from lookout.kernel import (
+    StalePublicationError,
+    StorageError,
+    open_reader,
+    read_meta_state,
+    read_published_head,
+    read_tx,
+)
 from lookout.kernel.db import now_sec
 from lookout.kernel.projection import MONITOR_DOMAINS
 
@@ -126,20 +133,23 @@ def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
     feed_only = args.check == "kev"
     if feed_only and args.package:
         raise ValueError("--check kev refreshes a global catalog; omit --package")
+    # Only overlap probes that cannot replace each other's HTTP cache entries.
+    scope_key = {"license": "registry", "kev": "security"}.get(args.check, args.check)
+    db = manager.settings.db_path
+    publish = collection_writer(db, catalog, [] if feed_only else [stream], status_only=True)
     with (
-        collection_writer(
-            manager.settings.db_path, catalog, [] if feed_only else [stream], status_only=True
-        ) as conn,
+        closing(open_reader(db)) as conn,
+        exclusive_run(db, f"monitor-{scope_key}"),
         open_client(DEFAULT_TIMEOUT) as http,
     ):
         now = now_sec(None)
         client = EvidenceClient(conn, http, now, args.max_requests, args.max_seconds)
         if feed_only:
-            return refresh_kev(client)
+            return refresh_kev(client, publish=publish)
         selected: frozenset[str] = frozenset(args.package)
         scope = monitor_scope(args.check, selected, catalog)
         inv = load_inventory(conn, catalog, stream.stream_id, now, selected=scope)
-        return run_checks(conn, inv, catalog, args.check, selected, client)
+        return run_checks(conn, inv, catalog, args.check, selected, client, publish=publish)
 
 
 def _repository(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
@@ -150,12 +160,19 @@ def _repository(manager: CatalogManager, args: argparse.Namespace) -> dict[str, 
     catalog = manager.current
     stream = catalog.streams[args.stream]
     base = repository_url(args.base_url)
+    db = manager.settings.db_path
     with (
-        collection_writer(manager.settings.db_path, catalog, [stream], status_only=True) as conn,
+        closing(open_reader(db)) as conn,
+        exclusive_run(db, "repo-check"),
         (open_host_client(TIMEOUT, urlsplit(base)) if args.host_proxy else open_client(TIMEOUT))
         as client,
     ):
-        reports = check_repositories(conn, client, stream, base, now_sec(None))
+        if not read_published_head(conn, catalog, stream.stream_id):
+            raise StorageError(f"{stream.stream_id}: no published SPEC inventory")
+        reports = check_repositories(
+            conn, client, stream, base, now_sec(None),
+            publish=collection_writer(db, catalog, [stream], status_only=True),
+        )
         return {
             "stream": stream.stream_id,
             "revision": read_meta_state(conn).revision,
@@ -184,7 +201,7 @@ def run(manager: CatalogManager, args: argparse.Namespace) -> int:
             or any(key.endswith((":error", ":partial")) for key in data.get("outcomes", {}))
             else 0
         )
-    except CollectorBusy as exc:
+    except (CollectorBusy, StalePublicationError) as exc:
         print(exc, file=sys.stderr)
         return os.EX_TEMPFAIL
     except (StorageError, sqlite3.Error, OSError, ValueError) as exc:

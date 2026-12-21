@@ -8,6 +8,7 @@
 
 import sqlite3
 import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING
 
@@ -171,7 +172,8 @@ def _refresh(
 
 
 def check_repositories(
-    conn: sqlite3.Connection, client: httpx2.Client, stream: StreamConfig, base_url: str, now: int
+    conn: sqlite3.Connection, client: httpx2.Client, stream: StreamConfig, base_url: str, now: int,
+    *, publish: AbstractContextManager[sqlite3.Connection] | None = None,
 ) -> dict[str, TargetReport]:
     """Only the final small evidence batch holds a SQLite write transaction."""
     base = repository_url(base_url)
@@ -183,5 +185,8 @@ def check_repositories(
             continue
         reports[tid], write = _refresh(conn, client, stream, stream.targets[tid], base, names, now)
         writes.append(write)
-    commit_upstream_evidence(conn, writes, now=now)
+    if writes:
+        # The proof covers a fixed set of names. New demand remains unchecked.
+        with publish or nullcontext(conn) as writer:
+            commit_upstream_evidence(writer, writes, now=now)
     return reports

@@ -31,6 +31,10 @@ class FetchError(Exception):
     """Redacted upstream failure; never treat a failed request as negative evidence."""
 
 
+class FetchNotFound(FetchError):
+    """A missing exact document, not a provider outage."""
+
+
 class Fetch(Protocol):
     def __call__(
         self, url: str, *, body: dict[str, Any] | None = None, ttl: int = 21600

@@ -8,7 +8,7 @@
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 from urllib.parse import quote
@@ -21,7 +21,16 @@ from lookout.domains.upstream_version.models import (
     semver_sort_key,
 )
 
-from .models import Fetch, FetchError, FetchPool, Finding, Subject, mapped_package, monitor_disabled
+from .models import (
+    Fetch,
+    FetchError,
+    FetchNotFound,
+    FetchPool,
+    Finding,
+    Subject,
+    mapped_package,
+    monitor_disabled,
+)
 
 _DOMAIN = "ecosystem_requires"
 _INVALID = (ValueError, TypeError, KeyError, IndexError, RecursionError)
@@ -158,7 +167,18 @@ def _go(s: Subject, project: str, fetch: Fetch, value: str) -> Finding:
     else:
         tag = _tag(s.candidate or s.version)
         base = _proxy(project)
-        floors = {project: _floor(fetch(base + _escaped(tag) + ".mod"), project)}
+        try:
+            document = fetch(base + _escaped(tag) + ".mod")
+        except FetchNotFound as exc:
+            # A normalized v2+ tag cannot distinguish /vN from +incompatible.
+            # Do not synthesize another module path or assume a minimum.
+            major = tag.partition(".")[0]
+            if major in {"v0", "v1"} or project.endswith("/" + major) or (
+                project.startswith("gopkg.in/") and project.endswith("." + major)
+            ):
+                raise
+            return Finding(_DOMAIN, "unknown", f"{project} {tag}: no exact go.mod ({exc})")
+        floors = {project: _floor(document, project)}
         scope = tag
     floor = max(floors.values(), key=Version)
     state = "unknown"
@@ -306,22 +326,34 @@ class _Packages:
         )
 
 
-def check_many(
-    subjects: Sequence[Subject], pool: FetchPool,
-    *, selected: frozenset[str] = frozenset()
-) -> dict[str, tuple[Finding, ...]]:
-    """Selected packages may reference component evidence from elsewhere in the same stream."""
+def prepare(
+    subjects: Sequence[Subject], pool: FetchPool, *, explicit: bool
+) -> Callable[[Subject], tuple[Finding, ...]]:
+    """Index providers once. A sampled consumer can depend on any package in this stream."""
     groups: dict[str, list[Subject]] = {}
     for item in subjects:
         if item.ecosystem == "CPAN" and item.project:
             groups.setdefault(item.project, []).append(item)
     inventory = {item.name: item for item in subjects}
-    return {
-        s.name: _check(
+
+    def assess(s: Subject) -> tuple[Finding, ...]:
+        if s.ecosystem not in {"Go", "CPAN"}:
+            return ()
+        return _check(
             s, _Packages(inventory, groups, pool.for_signals((s.name, _DOMAIN))),
-            pool.for_signals((s.name, "yanked")), bool(selected),
+            pool.for_signals((s.name, "yanked")), explicit,
         )
-        for s in subjects
+
+    return assess
+
+
+def check_many(
+    subjects: Sequence[Subject], pool: FetchPool,
+    *, selected: frozenset[str] = frozenset()
+) -> dict[str, tuple[Finding, ...]]:
+    assess = prepare(subjects, pool, explicit=bool(selected))
+    return {
+        s.name: assess(s) for s in subjects
         if s.ecosystem in {"Go", "CPAN"} and (not selected or s.name in selected)
     }
 

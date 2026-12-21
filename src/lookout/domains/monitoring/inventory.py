@@ -53,6 +53,21 @@ class Inventory:
     entries: dict[str, Entry]
     total: int
 
+    def same_inputs(self, other: Inventory) -> bool:
+        if self.head != other.head or self.entries.keys() != other.entries.keys():
+            return False
+        # versions is derived from every entry below. Comparing that shared
+        # mapping once per package would make the drift check quadratic.
+        for name, entry in self.entries.items():
+            fresh = other.entries[name]
+            subject = replace(entry.subject, versions=fresh.subject.versions)
+            # Renewal alone cannot invalidate a release check. A shorter lease can.
+            if fresh.deadline < entry.deadline:
+                return False
+            if replace(entry, subject=subject, deadline=fresh.deadline) != fresh:
+                return False
+        return True
+
 
 def _candidate(row: sqlite3.Row, policy: PackagePolicy, track: VersionTrack | None) -> str | None:
     if not track or not row["version_json"]:

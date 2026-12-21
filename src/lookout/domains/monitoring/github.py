@@ -15,6 +15,9 @@ from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
 
 from .models import BudgetReached, FetchError, Finding
 
+POLL_SECONDS = 600
+LINK_SECONDS = 3600
+
 
 class _Fetch(Protocol):
     def __call__(self, url: str, *, ttl: int, revision: str | None = None) -> bytes: ...
@@ -50,7 +53,7 @@ def _issues(api: str, fetch: _Fetch) -> tuple[list[_Issue], str | None]:
     for page in range(1, 21):
         url = f"{api}/issues?state=open&per_page=100&page={page}"
         try:
-            batch = _ISSUES.validate_json(fetch(url, ttl=600), strict=True)
+            batch = _ISSUES.validate_json(fetch(url, ttl=POLL_SECONDS), strict=True)
         except (BudgetReached, FetchError) as exc:
             if not issues:
                 raise
@@ -73,7 +76,7 @@ def _paths(api: str, item: _Issue, fetch: _Fetch) -> Iterator[str]:
     # GitHub only returns the first 3,000 files. A full 30th page cannot prove absence.
     for page in range(1, 31):
         url = f"{api}/pulls/{item.number}/files?per_page=100&page={page}"
-        raw = fetch(url, ttl=86400 if stamp else 600, revision=stamp)
+        raw = fetch(url, ttl=86400 if stamp else POLL_SECONDS, revision=stamp)
         files = _FILES.validate_json(raw, strict=True)
         for change in files:
             for path in (change.filename, change.previous_filename):

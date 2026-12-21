@@ -16,6 +16,7 @@ import httpx2
 import pytest
 
 from lookout.cli import main
+from lookout.cli.collect import collection_writer
 from lookout.config import ResolvedCatalog
 from lookout.domains.contract import json_adapter
 from lookout.domains.requires.collector import collect_stream_requires
@@ -209,6 +210,8 @@ def test_repository_cli_rechecks_each_target_independently(
     downloads: list[str] = []
 
     def reply(req: httpx2.Request) -> httpx2.Response:
+        with collection_writer(db, fixture_catalog, [stream], status_only=True):
+            pass  # Even slow primary downloads must leave the OBS writer available.
         _, branch, target, folder, filename = req.url.path.split("/")
         assert (req.url.host, branch, folder) == ("repo.example", "creek", "repodata")
         if filename == "repomd.xml":

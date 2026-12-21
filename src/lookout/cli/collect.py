@@ -295,6 +295,17 @@ class CollectorBusy(RuntimeError):
 
 
 @contextmanager
+def exclusive_run(db: Path, scope: str, *, wait: bool = False) -> Generator[None]:
+    # Never unlink the inode: another process may already be waiting on it.
+    with Path(f"{db.resolve()}.{scope}.lock").open("ab") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError as err:
+            raise CollectorBusy("collection in progress") from err
+        yield
+
+
+@contextmanager
 def collection_writer(
     db: Path,
     catalog: ResolvedCatalog,
@@ -303,7 +314,6 @@ def collection_writer(
     status_only: bool,
 ) -> Generator[sqlite3.Connection]:
     # SQLite only serializes individual transactions, not the requests between them.
-    # Never unlink the shared lock inode: another process may already be waiting on it.
     db = db.resolve()
     if status_only:
         try:
@@ -312,11 +322,7 @@ def collection_writer(
             raise StorageError(f"{db}: no inventory database; run a full collection first") from err
     else:
         db.parent.mkdir(parents=True, exist_ok=True)
-    with Path(f"{db}.collect.lock").open("ab") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if status_only else 0))
-        except BlockingIOError as err:
-            raise CollectorBusy("collection in progress") from err
+    with exclusive_run(db, "collect", wait=not status_only):
         if status_only:
             # The fast path must not bootstrap a database or advance catalog watermarks.
             with closing(open_reader(db)) as reader:

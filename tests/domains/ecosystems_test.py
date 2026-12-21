@@ -7,13 +7,18 @@
 """Offline protocol examples for source-scoped Go and CPAN checks."""
 
 import json
+from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
+from lookout.domains.monitoring.collector.http import EvidenceClient
 from lookout.domains.monitoring.ecosystems import check_many
-from lookout.domains.monitoring.models import FetchError, Subject
+from lookout.domains.monitoring.models import BudgetReached, FetchError, FetchNotFound, Subject
+from lookout.kernel import commit_package_batch, open_writer
 
 _BASE = "https://proxy.golang.org/example.com/!lib/@v/"
 _GO = Subject(
@@ -224,3 +229,54 @@ def test_candidate_fetch_error_does_not_discard_current_declarations() -> None:
     (candidate,) = check_many([_PERL], fixture)[_PERL.name]
     assert candidate.state == "error" and "current 2.4: compatible" in candidate.summary
     assert any("perl requires 5.030" in d for d in candidate.details)
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_go_proxy_missing_major_is_short_lived_evidence(tmp_path: Path, status: int) -> None:
+    item = replace(_GO, candidate="2.3.1", disabled=frozenset({"yanked"}))
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        if str(req.url) == _BASE + "v1.2.0.mod":
+            return httpx2.Response(
+                200, stream=httpx2.ByteStream(b"module example.com/Lib\ngo 1.21\n")
+            )
+        assert str(req.url) == _BASE + "v2.3.1.mod"
+        return httpx2.Response(status, content=b"private detail")
+
+    with (
+        closing(open_writer(tmp_path / "go.db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        fresh = EvidenceClient(conn, http, 100, 2, 10)
+        (floor,) = check_many([item], fresh)["pkg"]
+        assert floor.state == "unknown" and "current 1.2.0: compatible" in floor.summary
+        assert f"HTTP {status}" in floor.details[-1] and "private detail" not in str(floor)
+        assert fresh.expires("pkg", "ecosystem_requires") == 3700
+        assert all(w.kind == "fresh" for w in fresh.writes.values())
+        assert check_many([item], fresh)["pkg"] == (floor,)
+        commit_package_batch(conn, upstream_evidence=tuple(fresh.writes.values()), now=100)
+        hot = EvidenceClient(conn, http, 3699, 0, 10)
+        assert check_many([item], hot)["pkg"] == (floor,)
+        assert hot.expires("pkg", "ecosystem_requires") == 3700
+        with pytest.raises(BudgetReached):
+            check_many([item], EvidenceClient(conn, http, 3700, 0, 10))
+
+
+@pytest.mark.parametrize(
+    ("module", "version", "failure"),
+    [
+        ("example.com/Lib", "2.3.1", FetchError("network")),
+        ("example.com/Lib", "1.3.1", FetchNotFound("HTTP 404")),
+        ("example.com/Lib/v2", "2.3.1", FetchNotFound("HTTP 404")),
+        ("gopkg.in/Lib.v2", "2.3.1", FetchNotFound("HTTP 410")),
+    ],
+)
+def test_go_unrelated_failures_are_still_errors(
+    module: str, version: str, failure: FetchError
+) -> None:
+    class Missing(_Fixture):
+        def __call__(self, url: str, **kwargs: Any) -> bytes:
+            raise failure
+
+    item = replace(_GO, project=module, candidate=version, disabled=frozenset({"yanked"}))
+    assert check_many([item], Missing({}))["pkg"][0].state == "error"

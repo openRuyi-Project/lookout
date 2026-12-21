@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lookout.cli import main
+from lookout.cli.collect import collection_writer
 from lookout.config import CatalogManager
 from lookout.domains.monitoring import advisory
 from lookout.domains.monitoring.collector import run_checks
@@ -49,11 +50,12 @@ from lookout.kernel import (
     open_writer,
     sync_catalog_streams,
 )
+from lookout.kernel.db import read_meta_state, write_tx
 from lookout.kernel.projection import MONITOR_DOMAINS, MonitorPoll, StalePublicationError
 from lookout.kernel.query import PackageQuery
 from lookout.web.actions import action_scope
 from lookout.web.app import create_app
-from lookout.web.detail import DOMAIN_LABELS
+from lookout.web.detail import DOMAIN_LABELS, worklist_monitoring
 
 _HEAD = "b" * 40
 _NAMES = ("rust-syn-1", "rust-syn-2")
@@ -302,7 +304,7 @@ def test_go_queue_depends_only_on_this_manifest_and_its_compiler(
         assert poll("a") == 0 and queue(now) == ("a",)
         compiler = replace(_spec("go", "1.21.0", now), stale_after_sec=10)
         commit_package_batch(conn, now=now, observations=[compiler])
-        assert poll("a") == 1
+        assert poll("a") == 0  # Only the local compiler lease changed.
         assert queue(now + 9) == ("a",) and queue(now + 10) == ()
         with TestClient(create_app(db_path=db, catalog=cat, clock=lambda: now)) as web:
             url = "/api/v1/packages/a?stream=creek"
@@ -645,7 +647,9 @@ def test_github_budget_resumes_and_only_complete_passes_retire_links(
     with closing(open_reader(db)) as reader:
         query = PackageQuery("creek")
         assert set(action_scope(reader, catalog, query, "open_pr", now).names or ()) == set(_NAMES)
-        assert action_scope(reader, catalog, query, "open_pr", now + 599).names == ()
+        assert action_scope(reader, catalog, query, "open_pr", now + 599).names
+        assert action_scope(reader, catalog, query, "open_pr", now + 3598).names
+        assert action_scope(reader, catalog, query, "open_pr", now + 3599).names == ()
 
     now += 601
     stamp = "2026-01-02T00:00:00Z"
@@ -749,3 +753,130 @@ def test_kev_rejects_non_calendar_day() -> None:
     record = dict(cveID="CVE-2026-0001", vendorProject="V", product="P", dateAdded="2026-02-30")
     with pytest.raises(ValueError):
         parse_catalog(json.dumps(dict(count=1, catalogVersion="v1", vulnerabilities=[record])))
+
+
+def _expiry_reply(request: httpx2.Request) -> httpx2.Response:
+    if request.url.host == "index.crates.io":
+        data = '{"name":"syn","vers":"1.0.0","yanked":true}'
+    elif request.url.host == "crates.io":
+        data = json.dumps({"versions": [
+            {"crate": "syn", "num": version, "yanked": False, "license": "MIT"}
+            for version in ("1.0.0", "1.1.0")
+        ]})
+    else:
+        assert request.url.host == "proxy.golang.org"
+        data = "v1.0.0" if request.url.path.endswith("/list") else "module example.org/syn"
+    return httpx2.Response(200, stream=httpx2.ByteStream(data.encode()))
+
+
+@pytest.mark.parametrize(
+    ("scope", "budget", "expected"),
+    [("registry", 1, "yanked:yanked"), ("license", 1, "license:same"),
+     ("ecosystems", 2, "yanked:available")],
+)
+def test_hot_keys_survive_a_cold_miss_in_either_order(
+    tmp_path: Path, fixture_catalog_dir: Path, scope: str, budget: int, expected: str
+) -> None:
+    catalog = CatalogManager(fixture_catalog_dir).current
+    db, _ = _publish(tmp_path, fixture_catalog_dir, dict.fromkeys(("a", "b", "c"), "1.0.0"))
+    now = int(time.time())
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(_expiry_reply)) as http,
+    ):
+        for elapsed, limit, count in [(0, budget, 2), (60, 0, 0)]:
+            tick = now + elapsed
+            inv = load_inventory(conn, catalog, "creek", tick)
+            for name, entry in inv.entries.items():
+                project = "cold" if name == "b" else "syn"
+                go = scope == "ecosystems"
+                subject = replace(
+                    entry.subject, ecosystem="Go" if go else "crates.io",
+                    project=f"example.org/{project}" if go else project,
+                    candidate="1.1.0" if scope == "license" else None,
+                )
+                inv.entries[name] = replace(entry, subject=subject, candidate_deadline=now + 900000)
+            report = run_checks(
+                conn, inv, catalog, scope, frozenset(), EvidenceClient(conn, http, tick, limit, 10)
+            )
+            assert report["interrupted"] and report["outcomes"] == {expected: 2}
+            assert sum(report["requests"].values()) == limit
+            assert report["observations_written"] == count
+            rows = conn.execute(
+                "SELECT name FROM observations JOIN packages USING(pkg_id) "
+                "WHERE domain!='rpm_spec' ORDER BY name"
+            )
+            assert [r[0] for r in rows] == ["a", "c"]
+
+
+def test_revalidating_spec_revives_a_matching_finding_without_rewriting_it(
+    tmp_path: Path, fixture_catalog_dir: Path,
+) -> None:
+    catalog = CatalogManager(fixture_catalog_dir).current
+    db, _ = _publish(tmp_path, fixture_catalog_dir)
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(_expiry_reply)) as http,
+    ):
+        due = conn.execute(
+            "SELECT min(stale_at) FROM observations WHERE domain='rpm_spec'"
+        ).fetchone()[0]
+
+        def poll(ts: int, budget: int) -> int:
+            report = run_checks(
+                conn, load_inventory(conn, catalog, "creek", ts), catalog, "registry",
+                frozenset({_NAMES[0]}), EvidenceClient(conn, http, ts, budget, 10),
+            )
+            assert not report["interrupted"]
+            return int(report["observations_written"])
+
+        def active(ts: int) -> bool:
+            signals = worklist_monitoring(conn, catalog, "creek", (_NAMES[0],), ts)
+            return not signals[_NAMES[0]]["yanked"].historical
+
+        assert poll(due - 1, 1) == 1
+        assert active(due - 1) and not active(due)
+        commit_package_batch(conn, observations=[_spec(_NAMES[0], "1.0.0", due)], now=due)
+        assert active(due) and poll(due + 1, 0) == 0
+        assert conn.execute(
+            "SELECT stale_at FROM observations WHERE domain='yanked'"
+        ).fetchone()[0] == due - 1 + 21600
+
+
+@pytest.mark.parametrize("replace_source", [True, False])
+def test_monitor_only_locks_for_publication(
+    published: tuple[Path, list[str]], fixture_catalog_dir: Path,
+    monkeypatch: pytest.MonkeyPatch, replace_source: bool,
+) -> None:
+    db, args = published
+    catalog = CatalogManager(fixture_catalog_dir).current
+    tick = int(time.time()) + 30
+    calls = 0
+
+    def serve(_: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        # Take the real writer from inside the probe, not a simulated lock flag.
+        with (
+            collection_writer(db, catalog, [catalog.streams["creek"]], status_only=True) as w,
+            write_tx(w, now=tick),
+        ):
+            w.execute("UPDATE package_projection SET updated_at=?", (tick,))
+            if replace_source:
+                w.execute("UPDATE packages SET spec_commit=?", ("c" * 40,))
+        body = b'{"name":"syn","vers":"1.0.0","yanked":true}'
+        return httpx2.Response(200, stream=httpx2.ByteStream(body))
+
+    def mock(timeout: float) -> httpx2.Client:
+        return httpx2.Client(transport=httpx2.MockTransport(serve), timeout=timeout)
+
+    monkeypatch.setattr("lookout.kernel.http.open_client", mock)
+    rc = main(["monitor", *args, "--check", "registry", "--package", _NAMES[0]])
+    assert calls == 1
+    assert rc == (75 if replace_source else 0)
+    with closing(open_reader(db)) as r:
+        assert read_meta_state(r).updated_at == tick
+        assert r.execute("SELECT min(updated_at) FROM package_projection").fetchone()[0] == tick
+        for table, domain in (("observations", "yanked"), ("upstream_evidence", "monitor_http")):
+            count = r.execute(f"SELECT count(*) FROM {table} WHERE domain=?", (domain,))
+            assert count.fetchone()[0] == int(not replace_source)

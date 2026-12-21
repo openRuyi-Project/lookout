@@ -9,6 +9,8 @@
 import json
 import sqlite3
 from collections import Counter
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -16,6 +18,7 @@ from typing import Any
 from lookout.config import ResolvedCatalog, canonical_digest
 from lookout.kernel import (
     ObservationWrite,
+    StalePublicationError,
     commit_package_batch,
     commit_upstream_evidence,
     read_meta_state,
@@ -23,7 +26,7 @@ from lookout.kernel import (
 from lookout.kernel.projection import MonitorPoll
 
 from .. import advisory, ecosystems, github, lifecycle, registry
-from ..inventory import Entry, Inventory, package_selection
+from ..inventory import Entry, Inventory, load_inventory, monitor_scope, package_selection
 from ..kev import KEV_URL, read_kev
 from ..models import (
     REVIEW_STATES,
@@ -39,24 +42,19 @@ from .http import EvidenceClient
 type Results = dict[tuple[str, str], Finding]
 
 
-def _single_packages(
-    check: str, subjects: list[Subject], fetch: EvidenceClient, now: int
-) -> Results:
-    today = datetime.fromtimestamp(now, UTC).date()
-    results: Results = {}
-    for s in subjects:
-        read = fetch.for_signals(*((s.name, d) for d in SCOPES[check]))
-        if check in {"registry", "license"}:
-            # The sparse index does not need the lower-rate crates.io license endpoint.
-            skipped = SCOPES["license" if check == "registry" else "registry"]
-            for f in registry.check(replace(s, disabled=s.disabled.union(skipped)), read):
-                results[s.name, f.domain] = f
-        elif check == "eol":
-            if result := lifecycle.check(s, read, today):
-                results[s.name, check] = result
-        else:
-            raise ValueError("Unknown monitor scope")
-    return results
+def _single_package(
+    check: str, s: Subject, fetch: EvidenceClient
+) -> tuple[Finding, ...]:
+    read = fetch.for_signals(*((s.name, d) for d in SCOPES[check]))
+    if check in {"registry", "license"}:
+        # The sparse index does not need the lower-rate crates.io license endpoint.
+        skipped = SCOPES["license" if check == "registry" else "registry"]
+        return registry.check(replace(s, disabled=s.disabled.union(skipped)), read)
+    if check == "eol":
+        today = datetime.fromtimestamp(fetch.now, UTC).date()
+        result = lifecycle.check(s, read, today)
+        return (result,) if result else ()
+    raise ValueError("Unknown monitor scope")
 
 
 def _by_domain(domain: str, findings: dict[str, Finding]) -> Results:
@@ -89,13 +87,32 @@ def _evaluate(
         return _by_domain(check, links), reason
 
     usable = [e.subject for e in inventory.entries.values() if e.subject.version]
-    if check == "ecosystems":
-        grouped = ecosystems.check_many(usable, fetch, selected=selected)
-        return {(n, f.domain): f for n, facts in grouped.items() for f in facts}, None
     subjects = [s for s in usable if s.name in names]
     if check == "security":
         return _security(subjects, fetch)
-    return _single_packages(check, subjects, fetch, fetch.now), None
+    if check == "ecosystems":
+        assess = ecosystems.prepare(usable, fetch, explicit=bool(selected))
+        return _independent(subjects, fetch, assess)
+    return _independent(subjects, fetch, lambda s: _single_package(check, s, fetch))
+
+
+def _independent(
+    subjects: list[Subject], fetch: EvidenceClient,
+    assess: Callable[[Subject], tuple[Finding, ...]],
+) -> tuple[Results, str | None]:
+    results: Results = {}
+    reason = None
+    for s in subjects:
+        try:
+            findings = assess(s)
+        except BudgetReached as exc:
+            # One cold key must not starve warm packages later in the stream.
+            reason = reason or str(exc)
+            fetch.remaining = 0
+            continue
+        for finding in findings:
+            results[s.name, finding.domain] = finding
+    return results, reason
 
 
 def _anchors(entry: Entry, domain: str) -> dict[str, str | None]:
@@ -166,11 +183,9 @@ def _observation(
     if result.uses_spec:
         anchors = _anchors(entry, domain)
         fp = _release_fingerprint(s, result, anchors)
-        until = min(entry.deadline, deadline)
     else:
         anchors = {}
         fp = canonical_digest((domain, s.name, s.monitors.get(domain)))
-        until = deadline
     if result.state == "error":
         return _failure(stream, s.name, domain, fp, now, result.summary, prior)
     fields = {k: v for k, v in asdict(result).items() if v is not None}
@@ -179,8 +194,9 @@ def _observation(
     if not result.providers:
         del fields["providers"]
     payload = json.dumps(fields | anchors, ensure_ascii=False, separators=(",", ":"))
-    for provider, _ in result.providers:
-        until = min(until, inv.entries[provider].deadline)
+    # SPEC and local provider leases are checked at read time. A renewal of
+    # either does not change when the remote evidence was last checked.
+    until = deadline
     if anchors.get("candidate"):
         until = min(until, entry.candidate_deadline)
     if domain == "eol":
@@ -292,7 +308,9 @@ def _writes(
     return writes, deferred
 
 
-def refresh_kev(client: EvidenceClient) -> dict[str, Any]:
+def refresh_kev(
+    client: EvidenceClient, *, publish: AbstractContextManager[sqlite3.Connection] | None = None
+) -> dict[str, Any]:
     """Refresh a single global source, even if no local package has a known CVE."""
     reason = None
     try:
@@ -300,7 +318,8 @@ def refresh_kev(client: EvidenceClient) -> dict[str, Any]:
     except (BudgetReached, FetchError) as exc:
         reason = str(exc)
     if client.writes:
-        commit_upstream_evidence(client.conn, tuple(client.writes.values()), now=client.now)
+        with publish or nullcontext(client.conn) as writer:
+            commit_upstream_evidence(writer, tuple(client.writes.values()), now=client.now)
     feed = read_kev(client.conn, client.now)
     return {
         "check": "kev",
@@ -318,6 +337,22 @@ def refresh_kev(client: EvidenceClient) -> dict[str, Any]:
     }
 
 
+def _publication_revision(
+    conn: sqlite3.Connection, inv: Inventory, catalog: ResolvedCatalog,
+    check: str, selected: frozenset[str], now: int,
+) -> int:
+    if read_meta_state(conn).revision == inv.revision:
+        return inv.revision
+    # An OBS tick advances the database clock but supplies no release input.
+    # Compare the same scope outside the lock; MonitorPoll fences the last race.
+    current = load_inventory(
+        conn, catalog, inv.stream_id, now, selected=monitor_scope(check, selected, catalog)
+    )
+    if not inv.same_inputs(current):
+        raise StalePublicationError("monitor inputs changed during collection; rerun the pass")
+    return current.revision
+
+
 def run_checks(
     conn: sqlite3.Connection,
     inventory: Inventory,
@@ -325,6 +360,7 @@ def run_checks(
     check: str,
     selected: frozenset[str],
     client: EvidenceClient,
+    *, publish: AbstractContextManager[sqlite3.Connection] | None = None,
 ) -> dict[str, Any]:
     if not selected.issubset(inventory.entries):
         raise ValueError("Package not in the published inventory")
@@ -344,13 +380,15 @@ def run_checks(
         # Keep bounded warm-up work. An interrupted scan proves no negative findings.
         reason = str(exc)
     if writes or client.writes:
-        commit_package_batch(
-            conn,
-            observations=writes,
-            upstream_evidence=tuple(client.writes.values()),
-            publication=MonitorPoll(sid, inventory.revision),
-            now=now,
-        )
+        revision = _publication_revision(conn, inventory, catalog, check, selected, now)
+        with publish or nullcontext(conn) as writer:
+            commit_package_batch(
+                writer,
+                observations=writes,
+                upstream_evidence=tuple(client.writes.values()),
+                publication=MonitorPoll(sid, revision),
+                now=now,
+            )
     return {
         "stream": sid,
         "check": check,
