@@ -245,7 +245,7 @@ _CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "No
 @router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "matrix-page-v10", theme)
+    etag, view = _listing(request, params, "matrix-page-v11", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)

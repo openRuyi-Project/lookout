@@ -8,48 +8,93 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% extends "base.html" %}
 {% block title %}{{ view.stream_display_name }} Packages - openRuyi Lookout{% endblock %}
 {% block header_nav %}
-  <nav class="streams" aria-label="Streams">
-    {% for tab, href in stream_links %}
-      <a href="{{ href }}" {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
-    {% endfor %}
-  </nav>
+  {% if view.collection_issues %}
+    <details class="stream-health">
+      <summary>Collection attention · {{ view.collection_issues | length }} {{ "domain" if view.collection_issues | length == 1 else "domains" }} · stream-wide</summary>
+      <div class="meta" role="region" aria-label="Collection health">
+        {% for issue in view.collection_issues %}
+          <span>
+            {{ issue.label }}:
+            {% if issue.stale %}{{ issue.stale }} stale{% endif -%}
+            {%- if issue.stale and issue.errors %}, {% endif -%}
+            {%- if issue.errors %}{{ issue.errors }} {{ "error" if issue.errors == 1 else "errors" }}{% endif %}
+          </span>
+        {% endfor %}
+        <a href="/status?stream={{ view.stream_id }}">Inspect Collection</a>
+      </div>
+    </details>
+  {% endif %}
 {% endblock %}
 {% block heading %}
   <div class="heading">
     <h1>Packages</h1>
-    <span class="sr">{{ view.stream_display_name }}</span>
+    {% if stream_links | length == 1 %}
+      <span class="scope">{{ view.stream_display_name }}</span>
+    {% else %}
+      <nav class="streams" aria-label="Streams">
+        {% for tab, href in stream_links %}
+          <a href="{{ href }}" {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+        {% endfor %}
+      </nav>
+    {% endif %}
   </div>
 {% endblock %}
 {% block content %}
-  <section class="panel workspace" aria-label="Package explorer">
-    <form id="package-filter-form" class="toolbar" action="/" method="get">
-      {% if view.action %}<input type="hidden" name="action" value="{{ view.action }}">{% endif %}
-      {% for sel in view.select_params %}
-        <input type="hidden" name="select" value="{{ sel }}">
-      {% endfor %}
-      <input type="hidden" name="stream" value="{{ view.stream_id }}">
-      <input type="hidden" name="per_page" value="{{ view.per_page }}">
-      <label class="search">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-          <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
-        </svg>
-        <span class="sr">Search packages</span>
-        <input id="package-search" type="search" name="q" value="{{ view.q }}"
-               maxlength="100" placeholder="{{ 'Package name' if summary_only else 'Package, subpackage or upstream' }}"
-               title="One or two characters match package prefixes.">
-      </label>
+  <div class="explorer">
+    <aside class="index" aria-label="Package navigation">
+      <a class="skip-link" href="#package-search">Skip to search</a>
+      <nav class="presets" aria-label="Package views">
+        <h2>Last reported</h2>
+        {% for title, href, active, count in presets %}
+          <a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>
+            {{ title }}{% if count is not none %} <span>{{ count }}</span>{% endif %}
+          </a>
+        {% endfor %}
+      </nav>
       {% if not summary_only %}
-      <label class="sort">
-        Sort by
-        <select id="package-sort" name="sort">
-          <option value="name" {% if view.sort == "name" %}selected{% endif %}>Name</option>
-          <option value="impact" {% if view.sort == "impact" %}selected{% endif %}>Most dependents</option>
-        </select>
-      </label>
+        <nav class="presets" aria-label="Maintenance queues">
+          <h2>Current work</h2>
+          {% for label, href, active in work_queues %}
+            <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
+          {% endfor %}
+        </nav>
+        <nav class="presets" aria-label="Security references">
+          <h2>Security</h2>
+          <a href="/kev?stream={{ view.stream_id }}">KEV bulletin</a>
+          <a href="/security?stream={{ view.stream_id }}&amp;state=missing">Security coverage gaps</a>
+        </nav>
       {% endif %}
-      <button type="submit">Search</button>
-      <a class="reset" href="{{ reset_href }}">Reset</a>
-    </form>
-    <div id="package-results">{% include "_package_results.html" %}</div>
-  </section>
+    </aside>
+    <section class="panel workspace" aria-label="Package explorer">
+      <form id="package-filter-form" class="toolbar" action="/" method="get">
+        {% if view.action %}<input type="hidden" name="action" value="{{ view.action }}">{% endif %}
+        {% for sel in view.select_params %}
+          <input type="hidden" name="select" value="{{ sel }}">
+        {% endfor %}
+        <input type="hidden" name="stream" value="{{ view.stream_id }}">
+        <input type="hidden" name="per_page" value="{{ view.per_page }}">
+        <label class="search">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
+          </svg>
+          <span class="sr">Search packages</span>
+          <input id="package-search" type="search" name="q" value="{{ view.q }}"
+                 maxlength="100" placeholder="{{ 'Package name' if summary_only else 'Package, subpackage or upstream' }}"
+                 title="One or two characters match package prefixes.">
+        </label>
+        {% if not summary_only %}
+        <label class="sort">
+          Sort by
+          <select id="package-sort" name="sort">
+            <option value="name" {% if view.sort == "name" %}selected{% endif %}>Name</option>
+            <option value="impact" {% if view.sort == "impact" %}selected{% endif %}>Most dependents</option>
+          </select>
+        </label>
+        {% endif %}
+        <button type="submit">Search</button>
+        <a class="reset" href="{{ reset_href }}">Reset</a>
+      </form>
+      <div id="package-results">{% include "_package_results.html" %}</div>
+    </section>
+  </div>
 {% endblock %}

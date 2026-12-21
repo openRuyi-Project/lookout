@@ -789,21 +789,19 @@ def test_listing_isolates_domain_freshness_and_exposes_bookmark_queues(tmp_path:
         )
         expired_html = client.get("/", headers={"If-None-Match": partial.headers["etag"]})
         assert expired_html.status_code == 200
-        assert 'class="quality">Advisory</a>' in expired_html.text
+        assert 'class="history">History: Advisory</a>' in expired_html.text
         assert "Security:" in expired_html.text
 
         queues = expired_html.text.split('aria-label="Maintenance queues">', 1)[1].split(
             "</nav>", 1
         )[0]
-        for expected in (
-            "select=version%3Duntracked",
-            "select=build%3Dbroken",
-            "action=yanked",
-            "select=upstream_requirements%3Dblocked",
-            "action=kev",
-            "/kev?stream=creek",
-            "/security?stream=creek&amp;state=missing",
-        ):
-            assert expected in queues
+        assert "select=" not in queues
+        reported = expired_html.text.split('aria-label="Package views"', 1)[1].split("</nav>", 1)[0]
+        assert "action=" not in reported
+        assert "action=yanked" in queues and "action=kev" in queues
+        assert "/kev?stream=creek" in expired_html.text
+        assert "/security?stream=creek&amp;state=missing" in expired_html.text
+        assert "stream-wide" in expired_html.text
         untracked = client.get("/?stream=creek&select=version=untracked&sort=impact")
-        assert untracked.status_code == 200 and "Untracked by impact" in untracked.text
+        assert untracked.status_code == 200
+        assert "select=version%3Duntracked" in untracked.text and "Untracked" in untracked.text

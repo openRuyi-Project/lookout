@@ -71,7 +71,8 @@ def test_issue_views_keep_search_but_replace_filters(tmp_path: Path) -> None:
             ],
             now=100,
         )
-    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: 120)) as client:
+    now = 120
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
         page = client.get(
             "/",
             params={
@@ -111,6 +112,12 @@ def test_issue_views_keep_search_but_replace_filters(tmp_path: Path) -> None:
         assert parse_qs(urlsplit(switch).query)["select"] == ["buildsystem=cmake"]
         assert client.get(switch).status_code == 200
         assert "matching packages: 1" in client.get(preset).text
+        assert 'aria-label="OBS Build: stale"' not in page
+        now = 401
+        stale = client.get("/", params={"q": "gcc-c++"}).raise_for_status().text
+        row = stale.split("<tbody>", 1)[1].split("</tr>", 1)[0]
+        assert 'aria-label="OBS Build: stale"' in row
+        assert 'aria-label="Upstream Version: stale"' not in row
 
 
 def test_build_queues_count_packages_and_keep_mixed_outcomes(tmp_path: Path) -> None:

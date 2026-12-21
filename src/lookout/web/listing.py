@@ -379,48 +379,29 @@ def review_signals(item: PackageListItem) -> list[tuple[str, str, bool]]:
     ]
 
 
-_QUEUES = (
+_SUMMARY_REPORTS = (
     ("Build errors", "build", _BUILD_ERRORS),
     ("Blocked", "build", ("blocked",)),
     ("Upstream changes", "version", ("changed", "outdated")),
+)
+_REPORTED_VIEWS = (
+    *_SUMMARY_REPORTS,
     ("New upgrade gaps", "upstream_requirements", ("blocked",)),
     ("SPEC conflicts", "requires", ("conflict",)),
     *((title, key, (value,)) for key, (value, title) in _MONITOR_QUEUES.items()),
-)
-_BOOKMARK_FACETS = (
-    ("Untracked by impact", ("version=untracked",), True),
-    ("Build failures", tuple(f"build={v}" for v in _BUILD_ERRORS), False),
-    ("Upgrade dependency gaps", ("upstream_requirements=blocked",), False),
+    ("Untracked", "version", ("untracked",)),
 )
 
 
 def _work_queues(
     view: PackageListView, priority: SortOrder, href: Callable[..., str]
 ) -> dict[str, object]:
-    params = view.select_params
-    entries: list[tuple[str, str, bool]] = []
-    active_title: str | None = ACTIONS[view.action][0] if view.action else None
-    for title, tokens, needs_impact in _BOOKMARK_FACETS:
-        active = (
-            not view.action
-            and params == tokens
-            and (not needs_impact or view.sort == priority)
-        )
-        if active:
-            active_title = title
-        entries.append((title, href(tokens, sort=priority, action=None), active))
-    for key, (title, _) in ACTIONS.items():
-        entries.append((title, href((), sort=priority, action=key), view.action == key))
-    entries.append(("KEV bulletin", "/kev?" + urlencode({"stream": view.stream_id}), False))
-    entries.append(
-        (
-            "Security coverage gaps",
-            "/security?" + urlencode({"stream": view.stream_id, "state": "missing"}),
-            False,
-        )
-    )
+    active_title = ACTIONS[view.action][0] if view.action else None
     return {
-        "work_queues": entries,
+        "work_queues": [
+            (title, href((), sort=priority, action=key), view.action == key)
+            for key, (title, _) in ACTIONS.items()
+        ],
         "active_queue": active_title,
         "action_target": (
             ACTIONS[view.action] if view.action and view.action not in _MONITOR_QUEUES else None
@@ -477,22 +458,20 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
     clear = href((), action=None)
 
     def issue_views() -> list[tuple[str, str, bool, int | None]]:
-        if view.action:
-            return [("All", clear, False, None)]
+        filtered = bool(params or view.action)
         presets: list[tuple[str, str, bool, int | None]] = [
-            ("All", clear, not params, view.total if not params else None)
+            ("All", clear, not filtered, None if filtered else view.total)
         ]
-        for title, facet, values in _QUEUES:
-            if summary_only and facet not in {"build", "version"}:
-                continue
+        for title, facet, values in _SUMMARY_REPORTS if summary_only else _REPORTED_VIEWS:
             tokens = tuple(f"{facet}={value}" for value in values)
             # One aggregate state per package. Target counts would double-count mixed failures.
             buckets = view.facet_counts.get(facet, {})
-            if facet in _MONITOR_QUEUES and not buckets.get(values[0]):
+            if not view.action and facet in _MONITOR_QUEUES and not buckets.get(values[0]):
                 continue
-            count = None if params else sum(buckets.get(value, 0) for value in values)
+            count = None if filtered else sum(buckets.get(value, 0) for value in values)
             if count != 0:
-                presets.append((title, href(tokens, sort=priority), params == tokens, count))
+                link = href(tokens, sort=priority, action=None)
+                presets.append((title, link, not view.action and params == tokens, count))
         return presets
 
     def target_failures() -> dict[str, tuple[int, str]]:

@@ -5,6 +5,11 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 
 SPDX-License-Identifier: MulanPSL-2.0
 #}
+{% macro freshness(pkg, domain, url) -%}
+  {% if domain in pkg.stale_domains -%}
+    <a class="history" href="{{ url }}#checks-heading" aria-label="{{ domain | domain_label }}: stale">Stale</a>
+  {%- endif %}
+{%- endmacro %}
 {% macro pager() %}
   <nav class="pager" aria-label="Pagination">
     {% if prev_href %}<a href="{{ prev_href }}">Previous</a>{% endif %}
@@ -12,31 +17,13 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% if next_href %}<a href="{{ next_href }}">Next</a>{% endif %}
   </nav>
 {% endmacro %}
-<div class="controls">
-  <nav class="presets" aria-label="Package views" title="Last reported states, including historical results. Switch views to replace filters, keeping your search.">
-    {% for title, href, active, count in presets %}
-      <a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>
-        {{ title }}
-        {% if count is not none %}<span>{{ count }}</span>{% endif %}
-      </a>
-    {% endfor %}
-  </nav>
-  {% if not summary_only %}
-    <details class="queues"{% if active_queue %} open{% endif %}>
-      <summary>Maintenance queues{% if active_queue %} · {{ active_queue }}{% endif %}</summary>
-      <nav class="presets" aria-label="Maintenance queues">
-        {% for label, href, active in work_queues %}
-          <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
-        {% endfor %}
-      </nav>
-    </details>
-  {% endif %}
-  <details class="filters">
-    <summary>
-      <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
-        <path d="M2 5h4m4 0h8M2 15h8m4 0h4" /><circle cx="8" cy="5" r="2" /><circle cx="12" cy="15" r="2" />
-      </svg>
-      Filters{% if active_chips %} ({{ active_chips | length }}){% endif %}
+<details class="filters">
+  <summary>
+    <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+      <path d="M2 5h4m4 0h8M2 15h8m4 0h4" /><circle cx="8" cy="5" r="2" /><circle cx="12" cy="15" r="2" />
+    </svg>
+    Filters
+{% if active_chips %} ({{ active_chips | length }}){% endif %}
     </summary>
     <div class="filter-grid">
       {% for facet, options in facet_groups %}
@@ -59,7 +46,6 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% endfor %}
     </div>
   </details>
-</div>
 {% if active_chips %}
   <div class="chips" role="group" aria-label="Active filters">
     {% for chip in active_chips %}
@@ -70,27 +56,14 @@ SPDX-License-Identifier: MulanPSL-2.0
   </div>
 {% endif %}
 {% if last_reported and not summary_only %}
-  <p class="meta">Last reported states include historical evidence. Use Maintenance queues for current findings.</p>
-{% endif %}
-{% if view.collection_issues %}
-  <div class="meta" role="region" aria-label="Collection health">
-    <span class="quality">Collection attention</span>
-    {% for issue in view.collection_issues %}
-      <span>
-        {{ issue.label }}:
-        {% if issue.stale %}{{ issue.stale }} stale{% endif -%}
-        {%- if issue.stale and issue.errors %}, {% endif -%}
-        {%- if issue.errors %}{{ issue.errors }} {{ "error" if issue.errors == 1 else "errors" }}{% endif %}
-      </span>
-    {% endfor %}
-    <a href="/status?stream={{ view.stream_id }}">Inspect Collection</a>
-  </div>
+  <p class="meta">Last reported states include historical evidence. Current work excludes expired and unverified findings.</p>
 {% endif %}
 <div class="meta">
   {% if view.exact_match and view.items and view.items[0].name != view.q %}
     <a href="{{ detail_href(view.q, detail_query) }}">Exact package: <strong>{{ view.q }}</strong></a>
   {% endif %}
   <span role="status" aria-label="matching packages: {{ view.total }}">
+    {% if active_queue %}{{ active_queue }} · {% endif %}
     <strong>{{ view.total }} {{ "package" if view.total == 1 else "packages" }}</strong>
 
   </span>
@@ -111,7 +84,8 @@ SPDX-License-Identifier: MulanPSL-2.0
         <th scope="col">Package</th>
         <th scope="col" title="Declared version and release">SPEC version</th>
         <th scope="col" title="Latest observed comparison, not an upgrade recommendation">Upstream</th>
-        <th scope="col" title="Last OBS results, grouped by target status">OBS builds <span class="hint">All targets unless named</span></th>
+        <th scope="col" title="Last OBS results, grouped by target status">OBS builds <span class="hint">All unless named</span></th>
+        <th scope="col" class="checks">Checks</th>
       </tr>
     </thead>
     <tbody>
@@ -120,33 +94,8 @@ SPDX-License-Identifier: MulanPSL-2.0
         <tr>
           <th scope="row" class="package">
             <a href="{{ url }}">{{ pkg.name }}</a>
-            {% if action_target %}
-              <a class="quality" href="{{ url }}#{{ action_target[1] }}">{{ action_target[0] }}</a>
-            {% endif %}
             {% if view.sort == "impact" and pkg.reverse_dep_count %}
               <small>{{ pkg.reverse_dep_count }} dependents</small>
-            {% endif %}
-            {% if pkg.requires_state in ("unmet", "conflict") %}
-              {% set rpm = pkg.requires_state | requires_status %}
-              <a class="state {{ rpm.kind }}" title="Last dependency check · SPEC declarations only" href="{{ url }}#requires-heading">{{ rpm.text }}</a>
-            {% endif %}
-            {% if pkg.upstream_requirements_state in ("blocked", "existing_gap", "clears_gap") %}
-              {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
-              <a class="state {{ impact.kind }}" href="{{ url }}#upstream-reqs-heading">{{ impact.text }}</a>
-            {% endif %}
-            {% if not summary_only %}
-              {% for domain, label, is_fresh in pkg | review_signals %}
-                <a href="{{ url }}#monitor-{{ domain }}"
-                   title="{{ 'Current ' if is_fresh else 'Expired or unverified ' }}{{ domain }} evidence"
-                   class="{{ 'state warn' if is_fresh else 'quality' }}">{{ label }}</a>
-                {% if not is_fresh %}<small>Historical · verify before acting</small>{% endif %}
-              {% endfor %}
-            {% endif %}
-            {% if pkg.has_check_error %}
-              <a class="quality" href="{{ url }}#checks-heading">Check error: {{ pkg.error_domains | map("domain_label") | join(", ") }}</a>
-            {% endif %}
-            {% if pkg.is_stale and "stale" in view.selections.get("check", ()) %}
-              <a class="quality" href="{{ url }}#checks-heading">Stale: {{ pkg.stale_domains | map("domain_label") | join(", ") }}</a>
             {% endif %}
           </th>
           <td data-key="SPEC">
@@ -156,11 +105,12 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% if pkg.source_state != "ok" or not pkg.packaged_version -%}
               <a href="{{ url }}#spec-heading" class="quality">{{ pkg.source_state if pkg.packaged_version else "Unresolved" }}</a>
             {%- endif -%}
+            {{ freshness(pkg, "rpm_spec", url) }}
           </td>
           <td data-key="Upstream">
             {%- set ver = pkg.version_state | version_status -%}
             {%- if pkg.version_state == "current" and pkg.upstream_version == pkg.packaged_version and pkg.packaged_version -%}
-              <span class="quiet">Current</span>
+              <span class="quiet">{{ "Last matched" if "upstream_version" in pkg.stale_domains else "Current" }}</span>
             {%- elif pkg.upstream_version -%}
               <a class="upstream" href="{{ url }}#version-heading" title="{{ ver.text }}">
                 {%- if pkg.version_state == "outdated" -%}
@@ -172,9 +122,10 @@ SPDX-License-Identifier: MulanPSL-2.0
             {%- else -%}
               <span class="quiet">{{ ver.text }}</span>
             {%- endif -%}
+            {{ freshness(pkg, "upstream_version", url) }}
           </td>
-          <td data-key="OBS builds">
-            {%- set groups = pkg.target_builds | build_groups -%}
+          {% set groups = pkg.target_builds | build_groups %}
+          <td class="builds" data-key="OBS builds{% if groups | length == 1 %} · all targets{% endif %}">
             {%- if groups -%}
               {% for result, names in groups -%}
                 <span class="build-group">
@@ -189,6 +140,33 @@ SPDX-License-Identifier: MulanPSL-2.0
             {%- else -%}
               <span class="quiet">No targets</span>
             {%- endif -%}
+            {{ freshness(pkg, "obs_build", url) }}
+          </td>
+          <td class="checks" data-key="Checks">
+            {% if action_target %}
+              <a class="quality" href="{{ url }}#{{ action_target[1] }}">{{ action_target[0] }}</a>
+            {% endif %}
+            {% if pkg.requires_state in ("unmet", "conflict") %}
+              {% set rpm = pkg.requires_state | requires_status %}
+              <a class="{{ 'history' if 'requires' in pkg.stale_domains else 'state ' ~ rpm.kind }}" title="Last dependency check · SPEC declarations only" href="{{ url }}#requires-heading">{% if "requires" in pkg.stale_domains %}History: {% endif %}{{ rpm.text }}</a>
+            {% endif %}
+            {% if pkg.upstream_requirements_state in ("blocked", "existing_gap", "clears_gap") %}
+              {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
+              <a class="{{ 'history' if 'upstream_requirements' in pkg.stale_domains else 'state ' ~ impact.kind }}" href="{{ url }}#upstream-reqs-heading">{% if "upstream_requirements" in pkg.stale_domains %}History: {% endif %}{{ impact.text }}</a>
+            {% endif %}
+            {% if not summary_only %}
+              {% for domain, label, is_fresh in pkg | review_signals %}
+                <a href="{{ url }}#monitor-{{ domain }}"
+                   title="{{ 'Current ' if is_fresh else 'Expired or unverified ' }}{{ domain }} evidence"
+                   class="{{ 'state warn' if is_fresh else 'history' }}">{% if not is_fresh %}History: {% endif %}{{ label }}</a>
+              {% endfor %}
+            {% endif %}
+            {% if pkg.has_check_error %}
+              <a class="quality" href="{{ url }}#checks-heading">Check error: {{ pkg.error_domains | map("domain_label") | join(", ") }}</a>
+            {% endif %}
+            {% if pkg.is_stale and (view.q == pkg.name or "stale" in view.selections.get("check", ())) %}
+              <a class="quality" href="{{ url }}#checks-heading">Stale: {{ pkg.stale_domains | map("domain_label") | join(", ") }}</a>
+            {% endif %}
           </td>
         </tr>
       {% endfor %}
