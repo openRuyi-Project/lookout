@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+[Unit]
+Description=Refresh openRuyi Creek RPM metadata within its 24-hour lease
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:08:15 UTC
+Persistent=true
+RandomizedDelaySec=30s
+AccuracySec=1s
+Unit=lookout-ng-repocheck.service
+
+[Install]
+WantedBy=timers.target

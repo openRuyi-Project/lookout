@@ -55,7 +55,8 @@ lookout repo-check --catalog-dir catalog/openruyi --overlay /config/collect.toml
   at most one gzip primary GET. `requested_names` and `names_seen` count distinct
   names, **not** version matches. A new name forces a scan even on an unchanged
   repository. An unchanged primary with sufficient coverage needs no download.
-* The collector uses the existing writer lock. Exit 1 means a target failed;
+* Only publication uses the collection writer. A separate repo-check lock
+  prevents duplicate downloads. Exit 1 means a target failed;
   other targets can still publish. Exit 2 means setup failed and 75 means busy.
   Refresh within 24 hours to keep evidence current. A failed check is reported
   immediately; neither failed nor expired snapshots can supply a positive match.
@@ -141,12 +142,24 @@ the Go/CPAN requirements check, not Go retractions.
 
 ## Cost and publication
 
-The writer shares the collection lock. Start with a small sample outside the
-OBS window. Defaults: 100 requests, 45 seconds of request budget, 8 MiB per
+HTTP probes use a read-only connection, with no open transaction while waiting
+on the network. Only publication takes the collection writer. A separate probe
+lock excludes competing users of the same cache (registry/license and
+security/KEV share locks). An OBS tick can finish during a probe. If the
+revision changes, the monitor rereads its input scope outside the writer,
+checks the published HEAD and entries, then fences that revision inside
+the write transaction. A displaced input or busy writer means exit 75;
+retry from a new inventory. Failed publication stores neither cache nor results.
+
+Defaults: 100 requests, 45 seconds of request budget, 8 MiB per
 response. These are not wall-clock guarantees for the entire command.
 Zero requests permits cache reads and **can publish** local decisions. It is
 not a dry run. An interrupted pass retains completed HTTP work. It never
-retires unseen rows. Two checks can also publish verified work on exit 1:
+retires unseen rows. Completed work can publish on exit 1:
+
+* Registry, license, ecosystem and EOL checks retain completed packages.
+  After a budget stop they continue with cached responses only. A skipped
+  check is not a negative observation.
 
 * Security sends registry releases and exact commits before repository tags.
   Separate batches of up to 128 keys keep slow tag lookups out of otherwise
@@ -173,11 +186,15 @@ GETs using ETags. A fresh PyPI requirement response can supply the file list
 and license fields for six hours. A cached response lacking those fields cannot
 produce them from a 304. GitHub listings expire after ten minutes. PR file pages
 use the activity timestamp when available, with a one-day ceiling, otherwise
-ten minutes. Replaying fresh pages does not consume the request budget. Release checks are bounded
-by their SPEC and, where relevant, comparison deadlines; EOL also expires at
-UTC midnight. A batch shares transport and budget, not a single expiry.
-Each registry, advisory or ecosystem decision expires with the first input
-it used. A Go retraction and a compiler check can use different manifests.
+ten minutes. Confirmed links may live for one hour from the original listing
+check. Cache replay cannot roll this deadline forward. Over an hour without
+confirmation can still make the links stale; do not hide that in soak reports.
+
+Each signal uses the earliest of its remote evidence, applicable candidate
+deadline and (for EOL) UTC midnight. A SPEC or local provider renewal does not
+extend remote evidence or force an identical write. Local validity is checked
+when reading actions and details. /status describes the check's own lease;
+a historical finding is not actionable even if its HTTP input is fresh. A Go retraction and a compiler check can use different manifests.
 GitHub activity belongs to a package name in the stream's repository, not to
 an RPM release. A SPEC expiry or revision alone cannot retire its open items.
 Repository changes require a new stream while packages exist. GitHub expiry,
@@ -189,6 +206,10 @@ the SPEC is unchanged. For example, changing an EOL cycle width does not
 invalidate a withdrawal. Facets still show the last observation. After upgrading,
 rerun checks with explicit rules before removing any: older records cannot
 distinguish a removed rule from automatic discovery.
+
+A 404/410 for an unqualified Go v2+ module file is cached for an hour.
+The exact module identity is unresolved (see [Go module compatibility](https://go.dev/ref/mod#incompatible-versions)).
+Do not append a major suffix, infer a compiler floor or treat timeouts the same way.
 
 Toolchain and ecosystem findings record local `providers` as RPM name/version
 pairs and `bindings` as the dependency keys and package mappings actually used.

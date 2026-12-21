@@ -355,7 +355,17 @@ cells. SPEC target removal still invalidates the corresponding capability edges.
 
 * **Distinct-package unit**: Consumer discovery deduplicates `pkg_id` per capability before applying `FANOUT_INLINE_LIMIT` or `DIRTY_DRAIN_BATCH_SIZE`, so packages declaring multiple version constraints or relations on the same capability never truncate fan-out slices.
 * **Inline path (`|D| <= FANOUT_INLINE_LIMIT`)**: `commit_package_batch()` pulls `observations.next_due_at` forward to `ts` for active future `requires` observations (`next_due_at > ts`) and reports the exact number of rows advanced in `invalidated_downstream_count`.
-* **Queued cursor path (`|D| > FANOUT_INLINE_LIMIT`)**: `commit_package_batch()` upserts one cursor row per changed `(stream_id, capability_name, target_id)` into `dirty_capabilities` (`meta_state.dirty_count` tracks pending capability cursors). If a capability mutates again while `cursor_pkg_id > 0`, `enqueue_dirty_capabilities()` sets `replay_required = 1` without resetting `cursor_pkg_id`, preventing tail starvation. `drain_dirty_capabilities(conn, batch_size=DIRTY_DRAIN_BATCH_SIZE)` advances up to `batch_size` distinct consumer packages per transaction until `dirty_capabilities` empties.
+* **Queued cursor path**: one cursor per changed (stream, capability, target).
+  Process up to 500 cursors and at most `batch_size` consumer visits per write
+  transaction. Count visits before deduplication, but mark a package due only
+  once per slice. A repeated change during a scan schedules a replay after
+  the tail. Zero visits are returned only after the queue is empty.
+* **Broad SPEC replacement**: only an inventory publication replacing more
+  than half its packages and changing at least max(500, stream size) provider
+  coordinates may mark all active stream checks due in one statement. Retire
+  that stream's cursors in the same transaction. Neither branch writes a new
+  conclusion. Evaluation, including rechecking provider leases after SPEC
+  renewal, runs separately. OBS is not an input to this evaluation.
 * **Due discovery**: `query_due_dependency_checks` lists edge-bearing packages
   missing an applicable check and active checks that are due. It cannot by itself
   discover policy changes or a retained provider that expired without an edge edit.

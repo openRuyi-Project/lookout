@@ -292,6 +292,31 @@ and completed JSON reports: exit 75 is a skipped tick even if systemd treats it
 as success. Stop optional timers and OBS if full collection stops. Do not
 extend evidence deadlines to hide missed refreshes.
 
+### Optional published repository refresh
+
+Keep the optional `lookout-ng-repocheck` unit on the **same** published
+catalog, database and pinned image as the chosen shadow. The example
+below stages the pair without installing, starting or enabling it.
+
+```sh
+TRIAL="$ROOT/exp-monitors"
+unit=lookout-ng-repocheck
+sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|@MONITOR_ROOT@|$TRIAL|g"   "$BUILD/deploy/optional/$unit.container" > "$BUILD/$unit.container"
+cp "$BUILD/deploy/optional/$unit.timer" "$BUILD/$unit.timer"
+systemd-analyze calendar '*-*-* 00,06,12,18:08:15 UTC'
+loginctl show-user "$USER" -p Linger
+```
+
+After a full collection, install the rendered container in the user Quadlet
+directory and the timer in the user systemd directory. Use Quadlet dry-run,
+daemon-reload, then run the service twice manually. Verify all three targets
+and no repeated primary download when scope and metadata are unchanged.
+The timer runs every six hours UTC with catch-up; the index expires after
+24 hours. A skipped writer (75) is not a refresh. Check the next firing
+and RPM metadata health, not just the timer state. If Linger=no, have an
+administrator approve and run `loginctl enable-linger <service-user>` on
+the shadow host, then verify a post-logout tick before unattended operation.
+
 ## 6. Measure the shadow window before cutover
 
 Record the actual image IDs of the running Web and writer units, full preflight,
