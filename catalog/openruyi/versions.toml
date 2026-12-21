@@ -81,7 +81,7 @@ brotli = {source = "anitya_stable", anitya_id = 15235, prefix = "v"}
 btrbk = {source = "anitya_stable", anitya_id = 15582, prefix = "v"}
 btrfs-progs = {source = "regex", url = "https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/", regex = "href=[\"\\'](?:[^\"\\'<>]*/)?btrfs\\-progs[-_]v?([0-9]+(?:\\.[0-9]+){0,3})(?:\\.tar\\.(?:xz|gz|bz2|lz|zst)|\\.tgz)[\"\\']"}
 bubblewrap = {source = "anitya_stable", anitya_id = 10937, prefix = "v"}
-buildah = {source = "anitya_stable", anitya_id = 14974, prefix = "v"}
+buildah = {source = "git", git = "https://github.com/podman-container-tools/buildah.git", prefix = "v", include_regex = "^v[0-9]+[.][0-9]+[.][0-9]+$"}
 busybox = {source = "anitya_stable", anitya_id = 230, prefix = "v"}
 bzip2 = {source = "anitya_stable", anitya_id = 237, prefix = "v"}
 c-ares = {source = "anitya_stable", anitya_id = 5840, prefix = "v"}
@@ -1671,7 +1671,7 @@ libarchive = {source = "anitya_stable", anitya_id = 1558, prefix = "v"}
 libass = {source = "anitya_stable", anitya_id = 1560, prefix = "v"}
 libassuan = {source = "regex", url = "https://www.gnupg.org/download/index.html", regex = "(?<![A-Za-z0-9_.+-])libassuan-([0-9]+(?:\\.[0-9]+)+)\\.tar\\.(?:bz2|gz|xz)"}
 libatomic_ops = {source = "anitya_stable", anitya_id = 1561, prefix = "v"}
-libavif = {source = "anitya_stable", anitya_id = 383516, prefix = "v"}
+libavif = {source = "git", git = "https://github.com/AOMediaCodec/libavif.git", prefix = "v", include_regex = "^v[0-9]+[.][0-9]+[.][0-9]+$"}
 libblockdev = {source = "anitya_stable", anitya_id = 9397, prefix = "v"}
 libbluray = {source = "regex", url = "https://download.videolan.org/pub/videolan/libbluray/", regex = "href=\"([0-9]+\\.[0-9]+\\.[0-9]+)/\""}
 libbpf = {source = "anitya_stable", anitya_id = 141355, prefix = "v"}
@@ -1870,7 +1870,7 @@ linux-lts-kmhv2 = {source = "jq", url = "https://www.kernel.org/releases.json", 
 lksctp-tools = {source = "anitya_stable", anitya_id = 21497, prefix = "v"}
 llama-cpp = {source = "git", git = "https://github.com/ggml-org/llama.cpp", include_regex = "^b[0-9]+$"}
 lldpad = {source = "git", git = "https://github.com/openSUSE/lldpad", include_regex = "^v[0-9]+(?:\\.[0-9]+){0,3}$", prefix = "v"}
-llhttp = {source = "anitya_stable", anitya_id = 241543, prefix = "v"}
+llhttp = {source = "git", git = "https://github.com/nodejs/llhttp.git", prefix = "v", include_regex = "^v[0-9]+[.][0-9]+[.][0-9]+$"}
 llvm22 = {source = "git", git = "https://github.com/llvm/llvm-project.git", prefix = "llvmorg-", include_regex = "^llvmorg\\-22\\.[0-9]+\\.[0-9]+$"}
 llvmir-converter = {source = "git", git = "https://github.com/openRuyi-Project/llvmir-converter", use_commit = true, branch = "master"}
 lm_sensors = {source = "git", git = "https://github.com/lm-sensors/lm-sensors", include_regex = "^V[0-9]+-[0-9]+-[0-9]+$", prefix = "V", from_pattern = "-", to_pattern = "."}
@@ -1988,7 +1988,7 @@ olm = {source = "jq", include_regex = "^[0-9]+(?:\\.[0-9]+){0,3}$", url = "https
 oniguruma = {source = "anitya_stable", anitya_id = 11184, prefix = "v"}
 onnx = {source = "github", github = "onnx/onnx", use_latest_release = true, prefix = "v"}
 onnx-optimizer = {source = "github", github = "onnx/optimizer", use_latest_release = true, prefix = "v"}
-onnxruntime = {source = "anitya_stable", anitya_id = 388902, prefix = "v"}
+onnxruntime = {source = "git", git = "https://github.com/microsoft/onnxruntime.git", prefix = "v", include_regex = "^v[0-9]+[.][0-9]+[.][0-9]+$"}
 open-iscsi = {source = "anitya_stable", anitya_id = 10861, prefix = "v"}
 open-isns = {source = "anitya_stable", anitya_id = 9393, prefix = "v"}
 open-vmdk = {source = "anitya_stable", anitya_id = 370511, prefix = "v"}
@@ -2955,7 +2955,6 @@ python-opentelemetry-exporter-otlp-proto-grpc = {source = "pypi", pypi = "opente
 python-opentelemetry-exporter-otlp-proto-http = {source = "pypi", pypi = "opentelemetry-exporter-otlp-proto-http"}
 python-opentelemetry-proto = {source = "pypi", pypi = "opentelemetry-proto"}
 python-opentelemetry-sdk = {source = "pypi", pypi = "opentelemetry-sdk"}
-python-opentelemetry-semantic-conventions = {source = "pypi", pypi = "opentelemetry-semantic-conventions"}
 python-opentelemetry-semantic-conventions-ai = {source = "pypi", pypi = "opentelemetry-semantic-conventions-ai"}
 "python-opentelemetry-semantic-conventions@prerelease" = {source = "pypi", pypi = "opentelemetry-semantic-conventions", use_pre_release = true}
 python-opt-einsum = {source = "pypi", pypi = "opt-einsum"}
@@ -5498,7 +5497,7 @@ seatd = {source = "anitya_stable", anitya_id = 234932, prefix = "v"}
 sed = {source = "anitya_stable", anitya_id = 4789, prefix = "v"}
 serf = {source = "anitya_stable", anitya_id = 19294, prefix = "v"}
 setools = {source = "anitya_stable", anitya_id = 8951, prefix = "v"}
-sg3_utils = {source = "regex", url = "https://sg.danny.cz/sg/p/", regex = "(?<![A-Za-z0-9_.+-])sg3_utils\\-([0-9]+(?:\\.[0-9]+){0,3})\\.tar\\.xz"}
+sg3_utils = {source = "regex", url = "https://doug-gilbert.github.io/sg3_utils.html", regex = "(?<![A-Za-z0-9_.+-])sg3_utils\\-([0-9]+(?:\\.[0-9]+){0,3})\\.tar\\.xz"}
 sgml-common = {source = "regex", url = "https://www.sourceware.org/pub/docbook-tools/new-trials/SOURCES/", regex = "sgml-common-(\\d+.\\d+.\\d+)", include_regex = "^[0-9]+(?:\\.[0-9]+){0,3}$"}
 shaderc = {source = "anitya_stable", anitya_id = 19047, prefix = "v"}
 shadow = {source = "anitya_stable", anitya_id = 4802, prefix = "v"}

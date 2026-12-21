@@ -54,7 +54,13 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
     assert {"creek", "2027"} <= set(shipped_catalog.streams.keys())
     assert all(stream.targets for stream in shipped_catalog.streams.values())
     assert "__config__" not in shipped_catalog.tracks
-    assert len(shipped_catalog.tracks) >= 5716
+    assert len(shipped_catalog.tracks) >= 5715
+    # The packaged release series itself is beta-only. Probe it once, not
+    # alongside an empty stable channel that would mask the actual update.
+    otel = "python-opentelemetry-semantic-conventions"
+    policy = shipped_catalog.policy_for(otel, "creek")
+    assert policy.comparison_track == otel + "@prerelease" and not policy.watch
+    assert shipped_catalog.tracks[policy.comparison_track].options["use_pre_release"] is True
     assert len(shipped_catalog.packages) >= 184
     assert all(is_permitted_track(t) for t in shipped_catalog.tracks.values())
     assert shipped_catalog.track_options["max_concurrency"] == 16

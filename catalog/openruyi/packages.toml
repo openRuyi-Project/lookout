@@ -135,7 +135,7 @@ python = {monitors = {security = {vendor = "python", product = "python"}, eol = 
 python-ansible-core = {monitors = {eol = {product = "ansible-core", cycle_parts = 2}}}
 python-django = {monitors = {eol = {product = "django", cycle_parts = 2}}}
 python-numpy = {monitors = {eol = {product = "numpy", cycle_parts = 2}}}
-python-opentelemetry-semantic-conventions = {watch = ["python-opentelemetry-semantic-conventions@prerelease"]}
+python-opentelemetry-semantic-conventions = {compare = "python-opentelemetry-semantic-conventions@prerelease"}
 qqc2-breeze-style = {monitors = {eol = {product = "kde-plasma", cycle_parts = 2}}}
 qt6-qt3d = {monitors = {eol = {product = "qt", cycle_parts = 2}}}
 qt6-qt5compat = {monitors = {eol = {product = "qt", cycle_parts = 2}}}

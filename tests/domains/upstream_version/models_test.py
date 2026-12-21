@@ -81,7 +81,6 @@ def _make_spec(
 def test_nvchecker_output_preserves_track_types_and_overrides_file_paths(
     shipped_catalog: ResolvedCatalog,
 ) -> None:
-    assert len(shipped_catalog.tracks) >= 5716
     rendered = render_nvchecker_toml(
         shipped_catalog.tracks,
         {
