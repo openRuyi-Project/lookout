@@ -21,7 +21,7 @@ KEV_URL = (
     "https://raw.githubusercontent.com/cisagov/kev-data/main/"
     "known_exploited_vulnerabilities.json"
 )
-_KEY = resource_key(urlsplit(KEV_URL).netloc, KEV_URL)
+KEV_KEY = resource_key(urlsplit(KEV_URL).netloc, KEV_URL)
 CveId = Annotated[str, Field(pattern=r"^CVE-[0-9]{4}-[0-9]{4,}$")]
 type FeedState = Literal["missing", "failed", "stale", "current", "invalid"]
 
@@ -81,7 +81,7 @@ def read_kev(conn: sqlite3.Connection, now: int) -> KevFeed:
         """SELECT check_state, checked_at, last_attempt_at, stale_at, evidence_json
            FROM upstream_evidence
            WHERE domain='monitor_http' AND subject_key=? AND input_fingerprint=?""",
-        (_KEY, _KEY),
+        (KEV_KEY, KEV_KEY),
     ).fetchone()
     if not row:
         return KevFeed("missing")

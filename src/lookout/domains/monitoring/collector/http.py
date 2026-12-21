@@ -12,7 +12,7 @@ import sqlite3
 import time
 from collections import Counter
 from functools import partial
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import unquote, urlsplit
 
 import httpx2
@@ -24,7 +24,7 @@ from lookout.kernel.http import InvalidResponse, read_conditional, request_heade
 from ..advisory import OSV_BATCH_URL
 from ..github import LINK_SECONDS, POLL_SECONDS
 from ..kev import KEV_URL, cached_catalog, parse_catalog
-from ..models import BudgetReached, Fetch, FetchError, FetchNotFound, resource_key
+from ..models import BudgetReached, Fetch, FetchError, FetchNotFound, ProbeDeferred, resource_key
 
 _HOSTS = frozenset(
     {
@@ -43,6 +43,11 @@ _HOSTS = frozenset(
 _SPACING = {"services.nvd.nist.gov": 6.5, "crates.io": 1.05, "api.github.com": 1.0}
 DEFAULT_TIMEOUT = 12.0
 _MAX_BYTES = 8 * 1024 * 1024
+_RETRY_SECONDS = 600
+_DEFAULT_TTL = 21600
+_TRANSPORT = (httpx2.TimeoutException, httpx2.NetworkError, httpx2.RemoteProtocolError, OSError)
+_HOST_FAILURE = "Provider unavailable"
+_KEY_FAILURE = "Transport failure"
 
 
 def _host(url: str) -> str:
@@ -58,6 +63,17 @@ def _host(url: str) -> str:
 # Successful documents are JSON strings. A short-lived Go proxy miss is
 # stored as a status number, never as a fabricated go.mod response body.
 type _Document = bytes | int
+
+
+class _Cached(NamedTuple):
+    payload: str
+    deadline: int
+    etag: str | None = None
+
+
+def _profile_key(url: str) -> str | None:
+    match = re.fullmatch(r"https://pypi.org/pypi/([^/]+)/([^/]+)/json", url)
+    return pypi_subject_key(match[1], unquote(match[2])) if match else None
 
 
 def _document(payload: str) -> _Document:
@@ -98,35 +114,96 @@ class EvidenceClient:
         self.sent: Counter[str] = Counter()
         self.hits = 0
         self._resume: dict[str, float] = {}
-        self._cooldown: set[str] = set()
+        self._failures: dict[str, set[str]] = {}
+        self._early: set[str] = set()
+        # A prior pass may have failed on a different key at the same host.
+        # Bound this lookup by the retry window, not the whole HTTP history.
+        self._cooldown: set[str] = {
+            key.partition(":")[0]
+            for key, in conn.execute(
+                """
+                SELECT subject_key FROM upstream_evidence WHERE domain='monitor_http'
+                    AND next_due_at > ? AND next_due_at <= ? AND last_error=?
+                """,
+                (now, now + _RETRY_SECONDS, _HOST_FAILURE),
+            )
+        }
         self.writes: dict[str, UpstreamEvidenceWrite] = {}
-        self.deadline = now + 21600
+        self.deadline = now + _DEFAULT_TTL
         self._deadlines: dict[tuple[str, str], int] = {}
         self._size = 0
         self._memory: dict[str, tuple[_Document, int]] = {}
 
-    def _from_pypi(self, url: str, ttl: int) -> tuple[bytes, int] | None:
-        match = re.fullmatch(r"https://pypi.org/pypi/([^/]+)/([^/]+)/json", url)
-        if not match:
-            return None
-        key = pypi_subject_key(match[1], unquote(match[2]))
+    def registry_order(self, urls: set[str]) -> dict[str, tuple[bool, int]]:
+        """Cold first; use spare capacity for a stable early slot, never a longer lease."""
+        # Failed keys have no package observation. Schedule by HTTP resource,
+        # shared by all maintenance lines, and only load the requested slice.
+        keys = {resource_key(_host(url), url): url for url in urls}
+        profiles = {k: key for key, url in keys.items() if (k := _profile_key(url))}
+        rows = self.conn.execute(
+            """
+            SELECT subject_key, last_attempt_at, check_state, stale_at, stale_after_sec
+            FROM upstream_evidence
+            WHERE domain='monitor_http' AND subject_key IN (SELECT value FROM json_each(?))
+            UNION ALL
+            SELECT subject_key, checked_at, check_state, min(stale_at, checked_at + ?), ?
+            FROM upstream_evidence
+            WHERE domain='upstream_requirements' AND subject_key IN (SELECT value FROM json_each(?))
+                AND check_state='ok' AND stale_at > ? AND checked_at > ?
+                AND json_type(evidence_json, '$.registry_json')='text'
+            """,
+            (
+                json.dumps(list(keys)), _DEFAULT_TTL, _DEFAULT_TTL,
+                json.dumps(list(profiles)), self.now, self.now - _DEFAULT_TTL,
+            ),
+        )
+        # A PyPI release can be newer than its direct HTTP entry. Rank both
+        # by the same clock as the read path, without retaining response bodies.
+        latest: dict[str, tuple[int, int, int]] = {}
+        for source, attempted, state, deadline, ttl in rows:
+            key = profiles.get(source) or source
+            if key not in latest or attempted > latest[key][0]:
+                latest[key] = (attempted, deadline if state == "ok" else 0, ttl)
+        order: dict[str, tuple[bool, int]] = {}
+        for key, (attempted, deadline, ttl) in latest.items():
+            left = deadline - self.now
+            # Stagger the last hour across twelve slots. The hard expiry does not move.
+            if ttl == _DEFAULT_TTL and 0 < left <= (1 + int(key[-8:], 16) % 12) * 300:
+                self._early.add(key)
+            order[keys[key]] = (left > 0, attempted)
+        return order
+
+    def _from_pypi(self, url: str, ttl: int, after: int) -> _Cached | None:
+        # Never send a validator for borrowed metadata: a 304 can renew only
+        # a matching body in monitor_http, not the independently owned release.
         row = self.conn.execute(
             """
-            SELECT json_extract(evidence_json,'$.registry_json'), checked_at, stale_at
-            FROM upstream_evidence WHERE domain='upstream_requirements' AND subject_key=?
-                AND check_state='ok' AND checked_at > ? AND stale_at > ?
-        """,
-            (key, self.now - ttl, self.now),
+            SELECT json_quote(json_extract(evidence_json, '$.registry_json')), checked_at, stale_at
+            FROM upstream_evidence
+            WHERE domain='upstream_requirements' AND subject_key=? AND check_state='ok'
+                AND checked_at > ? AND stale_at > ?
+                AND json_type(evidence_json, '$.registry_json')='text'
+            """,
+            (_profile_key(url), max(self.now - ttl, after), self.now),
         ).fetchone()
-        if row and isinstance(row[0], str):
-            return row[0].encode(), min(row[1] + ttl, row[2])
-        return None
+        return _Cached(row[0], min(row[1] + ttl, row[2])) if row else None
 
     def _request(
         self, url: str, host: str, body: dict[str, Any] | None, tag: str | None
     ) -> tuple[_Document | None, str | None]:
+        try:
+            return self._attempt(url, host, body, tag, DEFAULT_TIMEOUT)
+        except _TRANSPORT:
+            # Never replay a POST. The second GET consumes a normal slot and spacing.
+            if body is not None or not self.remaining or time.monotonic() >= self.stop:
+                raise
+        return self._attempt(url, host, None, tag, 3.0)
+
+    def _attempt(
+        self, url: str, host: str, body: dict[str, Any] | None, tag: str | None, cap: float
+    ) -> tuple[_Document | None, str | None]:
         if host in self._cooldown:
-            raise BudgetReached("Provider cooling down")
+            raise ProbeDeferred("Provider cooling down: " + host)
         delay = max(0.0, self._resume.get(host, 0.0) - time.monotonic())
         if self.remaining <= 0 or time.monotonic() + delay >= self.stop:
             raise BudgetReached("request or time budget exhausted")
@@ -135,7 +212,7 @@ class EvidenceClient:
         remaining = self.stop - time.monotonic()
         if remaining <= 0:
             raise BudgetReached("request or time budget exhausted")
-        timeout = min(DEFAULT_TIMEOUT, remaining)
+        timeout = min(cap, remaining)
         read = min(30.0, remaining) if body is not None and url == OSV_BATCH_URL else timeout
         self.remaining -= 1
         self.sent[host] += 1
@@ -149,13 +226,19 @@ class EvidenceClient:
             headers=headers,
             follow_redirects=False,
         ) as response:
-            return self._response(response, host, url, headers.get("If-None-Match"))
+            try:
+                result = self._response(response, host, url, headers.get("If-None-Match"))
+            except FetchError:
+                self._failures.pop(host, None)
+                raise
+        self._failures.pop(host, None)
+        return result
 
     def _response(
         self, response: httpx2.Response, host: str, url: str, sent_etag: str | None
     ) -> tuple[_Document | None, str | None]:
         code = response.status_code
-        if code in (403, 429) or code >= 500:
+        if code in (403, 429) or 500 <= code < 600:
             self._cooldown.add(host)
         if code in (404, 410) and host == "proxy.golang.org" and url.endswith(".mod"):
             return code, None
@@ -168,32 +251,46 @@ class EvidenceClient:
         except InvalidResponse as exc:
             raise FetchError(str(exc)) from None
 
-    def _cached(self, key: str, fp: str, url: str, host: str) -> sqlite3.Row | None:
+    def _check_deferred(self, host: str, reason: str | None) -> None:
+        if host in self._cooldown or reason == _HOST_FAILURE:
+            raise ProbeDeferred("Provider cooling down: " + host) from None
+        if reason == _KEY_FAILURE:
+            raise ProbeDeferred("Transport failure: " + host) from None
+
+    def _cached(
+        self, key: str, fp: str, url: str, host: str, ttl: int,
+    ) -> _Cached | None:
         cached = self.conn.execute(
             """
-            SELECT evidence_json, checked_at, etag, next_due_at, check_state, last_error
+            SELECT evidence_json, checked_at, etag, next_due_at, check_state,
+                   last_error, last_attempt_at
             FROM upstream_evidence
             WHERE domain='monitor_http' AND subject_key=? AND input_fingerprint=?
-        """,
+            """,
             (key, fp),
         ).fetchone()
-        if cached and cached[3] > self.now and cached[4] != "ok":
-            if cached[5] == "Provider unavailable":
-                raise BudgetReached("Provider cooling down: " + host)
-            raise FetchError("Retry pending")
-        if url == KEV_URL and cached and cached[0] and cached_catalog(cached[0]) is None:
+        if host == "pypi.org":
+            profile = self._from_pypi(url, ttl, cached["last_attempt_at"] if cached else 0)
+            if profile:
+                return profile
+        if not cached:
             return None
-        return cached
+        if cached["next_due_at"] > self.now and cached["check_state"] != "ok":
+            self._check_deferred(host, cached["last_error"])
+            raise FetchError("Retry pending")
+        payload = cached["evidence_json"]
+        if not payload or (url == KEV_URL and cached_catalog(payload) is None):
+            return None
+        until = min(cached["next_due_at"], cached["checked_at"] + ttl)
+        return _Cached(payload, until, cached["etag"])
 
     def _lookup(
         self, key: str, fp: str, url: str, host: str, body: dict[str, Any] | None, ttl: int
     ) -> tuple[_Document, int]:
-        cached = self._cached(key, fp, url, host)
-        if cached and cached[3] > self.now and cached[1] + ttl > self.now:
-            return _document(cached[0]), min(cached[3], cached[1] + ttl)
-        if host == "pypi.org" and (profile := self._from_pypi(url, ttl)):
-            return profile
-        tag = cached[2] if cached and cached[0] else None
+        cached = self._cached(key, fp, url, host, ttl)
+        if cached and cached.deadline > self.now and not self._refresh_early(key, host):
+            return _document(cached.payload), cached.deadline
+        tag = cached.etag if cached else None
         raw, tag = self._request(url, host, body, tag)
         until = self.now + ttl
         if raw is None and cached:
@@ -205,7 +302,7 @@ class EvidenceClient:
                 stale_after_sec=ttl,
                 next_due_at=until,
             )
-            return _document(cached[0]), until
+            return _document(cached.payload), until
         if not raw:
             raise FetchError("Empty response")
         if isinstance(raw, int):
@@ -227,17 +324,26 @@ class EvidenceClient:
         )
         return (text if isinstance(text, int) else text.encode()), until
 
-    def _failure(self, host: str, exc: Exception) -> str:
-        # A short operator budget must not impose a ten-minute provider cooldown.
-        if isinstance(exc, httpx2.TimeoutException) and time.monotonic() >= self.stop:
+    def _refresh_early(self, key: str, host: str) -> bool:
+        return (
+            key in self._early and self.remaining > 0 and host not in self._cooldown
+            and max(time.monotonic(), self._resume.get(host, 0.0)) < self.stop
+        )
+
+    def _failure(self, host: str, key: str, exc: Exception) -> str:
+        if host in self._cooldown:
+            return _HOST_FAILURE
+        if not isinstance(exc, _TRANSPORT):
+            return str(exc) if isinstance(exc, FetchError) else "Invalid response"
+        if time.monotonic() >= self.stop:
             raise BudgetReached("request or time budget exhausted") from None
-        if (
-            isinstance(exc, (httpx2.HTTPError, httpx2.InvalidURL, OSError))
-            or host in self._cooldown
-        ):
-            self._cooldown.add(host)
-            return "Provider unavailable"
-        return str(exc) if isinstance(exc, FetchError) else "Invalid response"
+        # A retry and several package lines can all refer to the same HTTP resource.
+        failed = self._failures.setdefault(host, set())
+        failed.add(key)
+        if len(failed) < 3:
+            return _KEY_FAILURE
+        self._cooldown.add(host)
+        return _HOST_FAILURE
 
     def for_signals(self, *signals: tuple[str, str]) -> Fetch:
         return partial(self, consumers=signals)
@@ -246,7 +352,7 @@ class EvidenceClient:
         # A repository scan is one shared inventory, unlike independent registry reads.
         if domain == "github":
             return self.deadline
-        return self._deadlines.get((name, domain), self.now + 21600)
+        return self._deadlines.get((name, domain), self.now + _DEFAULT_TTL)
 
     def _record_expiry(self, consumers: tuple[tuple[str, str], ...], deadline: int) -> None:
         if not consumers:
@@ -260,7 +366,7 @@ class EvidenceClient:
         url: str,
         *,
         body: dict[str, Any] | None = None,
-        ttl: int = 21600,
+        ttl: int = _DEFAULT_TTL,
         revision: str | None = None,
         consumers: tuple[tuple[str, str], ...] = (),
     ) -> bytes:
@@ -271,8 +377,7 @@ class EvidenceClient:
         if fp in self._memory:
             data, deadline = self._memory[fp]
         elif key in self.writes and self.writes[key].error:
-            if host in self._cooldown:
-                raise BudgetReached("Provider cooling down: " + host)
+            self._check_deferred(host, self.writes[key].error)
             raise FetchError("Retry pending")
         else:
             try:
@@ -286,16 +391,17 @@ class EvidenceClient:
                 FetchError,
             ) as exc:
                 if self.remaining != before:
-                    msg = self._failure(host, exc)
+                    msg = self._failure(host, key, exc)
                     self.writes[key] = UpstreamEvidenceWrite.failed(
                         domain="monitor_http",
                         subject_key=key,
                         input_fingerprint=fp,
                         error=msg,
                         stale_after_sec=ttl,
-                        next_due_at=self.now + 600,
+                        next_due_at=self.now + _RETRY_SECONDS,
                     )
-                if host in self._cooldown or url.endswith(("/identifiers/purl", "/querybatch")):
+                    self._check_deferred(host, msg)
+                if url.endswith(("/identifiers/purl", "/querybatch")):
                     raise BudgetReached("Provider unavailable: " + host) from None
                 raise FetchError("Provider unavailable") from None
             if self.remaining != before and isinstance(data, bytes):

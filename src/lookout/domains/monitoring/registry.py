@@ -70,9 +70,30 @@ def _license(current: object, candidate: object) -> Finding:
     )
 
 
+def _pypi_url(project: str, version: str) -> str:
+    return f"https://pypi.org/pypi/{project}/{quote(version, safe='')}/json"
+
+
+def _index_url(project: str) -> str:
+    return resolve_plugin_request_url({"source": "crates_index", "cratesio": project})
+
+
+def registry_url(subject: Subject) -> str | None:
+    """Key for ordering only; eligibility is still decided by check()."""
+    if not subject.project:
+        return None
+    try:
+        if subject.ecosystem == "PyPI":
+            return _pypi_url(canonicalize_name(subject.project, validate=True), subject.version)
+        if subject.ecosystem == "crates.io":
+            return _index_url(subject.project)
+    except (InvalidName, ValueError):
+        return None
+    return None
+
+
 def _pypi(fetch: Fetch, project: str, version: str) -> tuple[_Row, _Row]:
-    url = f"https://pypi.org/pypi/{project}/{quote(version, safe='')}/json"
-    payload = _row(json.loads(fetch(url)))
+    payload = _row(json.loads(fetch(_pypi_url(project, version))))
     info = _row(payload.get("info"))
     name, published = info.get("name"), info.get("version")
     if not (
@@ -215,7 +236,7 @@ def _cargo(s: Subject, project: str, fetch: Fetch) -> list[Finding]:
     msrv = candidate if "toolchain" not in s.disabled else None
     results: list[Finding] = []
     if yanked or msrv:
-        url = resolve_plugin_request_url({"source": "crates_index", "cratesio": project})
+        url = _index_url(project)
         try:
             records = [_row(json.loads(line)) for line in fetch(url).splitlines()]
             versions = _crate_versions(records, "name", "vers", project)

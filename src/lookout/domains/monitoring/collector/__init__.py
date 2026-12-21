@@ -34,6 +34,7 @@ from ..models import (
     BudgetReached,
     FetchError,
     Finding,
+    ProbeDeferred,
     Subject,
     rule_fingerprint,
 )
@@ -69,8 +70,17 @@ def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, 
             findings[name] = finding
     except BudgetReached as exc:
         reason = str(exc)
-        fetch.remaining = 0  # Only cached KEV evidence may enrich an interrupted pass.
+        if not isinstance(exc, ProbeDeferred):
+            fetch.remaining = 0  # A real budget stop allows only cached KEV evidence.
     return _by_domain("security", advisory.prioritize(findings, fetch)), reason
+
+
+def _order_registry(subjects: list[Subject], fetch: EvidenceClient) -> None:
+    urls = {s.name: url for s in subjects if (url := registry.registry_url(s))}
+    order = fetch.registry_order(set(urls.values()))
+    # Stable ties preserve impact order. A retrying high-impact crate
+    # cannot consume the first slot on every timer tick.
+    subjects.sort(key=lambda s: order.get(urls.get(s.name, ""), (False, 0)))
 
 
 def _evaluate(
@@ -93,6 +103,8 @@ def _evaluate(
     if check == "ecosystems":
         assess = ecosystems.prepare(usable, fetch, explicit=bool(selected))
         return _independent(subjects, fetch, assess)
+    if check == "registry" and fetch.remaining:
+        _order_registry(subjects, fetch)
     return _independent(subjects, fetch, lambda s: _single_package(check, s, fetch))
 
 
@@ -108,7 +120,8 @@ def _independent(
         except BudgetReached as exc:
             # One cold key must not starve warm packages later in the stream.
             reason = reason or str(exc)
-            fetch.remaining = 0
+            if not isinstance(exc, ProbeDeferred):
+                fetch.remaining = 0
             continue
         for finding in findings:
             results[s.name, finding.domain] = finding

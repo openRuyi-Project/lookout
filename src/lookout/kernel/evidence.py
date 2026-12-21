@@ -550,6 +550,31 @@ def commit_upstream_evidence(
             apply_upstream_write(conn, item, ts)
 
 
+def prune_failed_http_keys(
+    conn: sqlite3.Connection, *, keep: str, now: int | None = None
+) -> int:
+    """Retire a bounded batch of empty, old attempts; never evict a reusable response."""
+    ts = now_sec(now)
+    # Batch identities change as releases move. A failed key with no body is
+    # disposable only after both its retry window and any longer lease have elapsed.
+    candidates = """
+        SELECT rowid FROM upstream_evidence
+        WHERE domain='monitor_http' AND check_state='error' AND subject_key != :keep
+          AND last_attempt_at < :cutoff AND next_due_at <= :now
+          AND last_attempt_at + stale_after_sec <= :now
+          AND evidence_json IS NULL AND etag IS NULL AND stale_at IS NULL
+        ORDER BY next_due_at LIMIT 256
+    """
+    params = {"keep": keep, "cutoff": ts - 7 * 86400, "now": ts}
+    # Empty maintenance must not advance the publication revision.
+    if not conn.execute(candidates, params).fetchone():
+        return 0
+    with write_tx(conn, now=ts):
+        return conn.execute(
+            f"DELETE FROM upstream_evidence WHERE rowid IN ({candidates})", params
+        ).rowcount
+
+
 def _retain_after_failure(
     conn: sqlite3.Connection, pkg_id: int, write: ObservationWrite, ts: int
 ) -> bool:

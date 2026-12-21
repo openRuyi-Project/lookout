@@ -458,6 +458,14 @@ Because a package can be both `error` (`degraded`) and `stale`, and unprobed pac
   `conflict` means confirmed declarations have incompatible constraints.
   Both count toward the collector's aggregate `unmet_packages`.
 
+`shared_probe_failures` counts unresolved errors and degraded keys whose
+last attempt falls in `(now - 24h, now]`. These are recent attempts, not a
+list of outages or affected packages. The window applies independently of
+revision. A full collection can retire up to 256 failed `monitor_http` keys
+older than seven days after their retry and lease windows close. It does not
+delete payloads, validators, retained evidence, the KEV feed or non-HTTP keys.
+This is not a general cache size limit; a cache read is not a new attempt.
+
 ## PyPI release comparison
 
 The release cache holds stream-independent declarations. A package fact stores

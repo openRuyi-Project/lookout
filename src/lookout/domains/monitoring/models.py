@@ -27,6 +27,10 @@ class BudgetReached(RuntimeError):
     """Stop a pass without turning unattempted requests into negative results."""
 
 
+class ProbeDeferred(BudgetReached):
+    """Skip this resource without publishing a package error or stopping unrelated probes."""
+
+
 class FetchError(Exception):
     """Redacted upstream failure; never treat a failed request as negative evidence."""
 

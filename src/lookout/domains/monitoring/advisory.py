@@ -29,6 +29,7 @@ from .models import (
     FetchPool,
     Finding,
     FixEvent,
+    ProbeDeferred,
     Subject,
     is_advisory_url,
 )
@@ -433,6 +434,8 @@ def _batches(keys: Iterable[_Key]) -> Iterator[tuple[_Key, ...]]:
 
 def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Finding]]:
     """Yield only finished decisions. An interruption is not a negative OSV result."""
+    # A deferred NVD lookup must not discard OSV work (or vice versa).
+    deferred = None
     grouped: dict[_Key, list[Subject]] = defaultdict(list)
     for subject in subjects:
         if "security" in subject.disabled:
@@ -443,7 +446,10 @@ def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Fi
         cfg = subject.monitors.get("security", {})
         if provider == "NVD":
             read = pool.for_signals((subject.name, "security"))
-            yield subject.name, _nvd(subject, cfg, read)
+            try:
+                yield subject.name, _nvd(subject, cfg, read)
+            except ProbeDeferred as exc:
+                deferred = deferred or str(exc)
         elif key := _subject_key(subject, cfg):
             grouped[key].append(subject)
         else:
@@ -453,10 +459,17 @@ def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Fi
         return pool.for_signals(*((s.name, "security") for k in keys for s in grouped[k]))
 
     for keys in _batches(grouped):
-        complete = _osv(keys, reader)
+        try:
+            complete = _osv(keys, reader)
+        except ProbeDeferred as exc:
+            deferred = deferred or str(exc)
+            continue
         for key in keys:
             for s in grouped[key]:
                 yield s.name, _finding(s, key, complete[key]) if key in complete else _ERROR
+
+    if deferred:
+        raise ProbeDeferred(deferred)
 
 
 def prioritize(findings: dict[str, Finding], pool: FetchPool) -> dict[str, Finding]:

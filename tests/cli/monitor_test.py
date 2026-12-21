@@ -27,7 +27,7 @@ from lookout.domains.monitoring.collector import run_checks
 from lookout.domains.monitoring.collector.http import BudgetReached, EvidenceClient, FetchError
 from lookout.domains.monitoring.inventory import load_inventory, monitor_scope
 from lookout.domains.monitoring.kev import KEV_URL, parse_catalog, read_kev
-from lookout.domains.monitoring.models import REVIEW_STATES, SCOPES, Finding
+from lookout.domains.monitoring.models import REVIEW_STATES, SCOPES, Finding, resource_key
 from lookout.domains.rpm_spec.models import (
     DisabledCheck,
     SpecFact,
@@ -809,6 +809,60 @@ def test_hot_keys_survive_a_cold_miss_in_either_order(
             assert [r[0] for r in rows] == ["a", "c"]
 
 
+def test_registry_cooldown_keeps_other_hosts_and_next_due_key_runnable(
+    tmp_path: Path, fixture_catalog_dir: Path
+) -> None:
+    catalog = CatalogManager(fixture_catalog_dir).current
+    db, _ = _publish(tmp_path, fixture_catalog_dir, dict.fromkeys(("a", "b", "c"), "1.0.0"))
+    now = int(time.time())
+    requests: list[str] = []
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("/bad"):
+            return httpx2.Response(503)
+        if request.url.host == "index.crates.io":
+            return _expiry_reply(request)
+        data = {
+            "info": {"name": "demo", "version": "1.0.0"},
+            "urls": [{"filename": "demo-1.0.0.tar.gz", "yanked": False}],
+        }
+        return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps(data).encode()))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        def poll(elapsed: int, budget: int) -> dict[str, Any]:
+            tick = now + elapsed
+            inv = load_inventory(conn, catalog, "creek", tick)
+            for name, project in zip(("a", "b", "c"), ("bad", "syn", "demo"), strict=True):
+                entry = inv.entries[name]
+                subject = replace(
+                    entry.subject, project=project,
+                    ecosystem="PyPI" if name == "c" else "crates.io",
+                    source_url="https://files.pythonhosted.org/demo-1.0.0.tar.gz",
+                )
+                inv.entries[name] = replace(entry, subject=subject)
+            return run_checks(
+                conn, inv, catalog, "registry", frozenset(),
+                EvidenceClient(conn, http, tick, budget, 10),
+            )
+
+        # A bad Cargo lookup must not suppress PyPI or hammer the same provider.
+        first = poll(0, 3)
+        assert first["interrupted"] and first["outcomes"] == {"yanked:available": 1}
+        assert requests == ["/3/b/bad", "/pypi/demo/1.0.0/json"]
+        assert poll(599, 3)["requests"] == {}
+        # At the retry boundary, one slot must go to the unattempted crate.
+        resumed = poll(600, 1)
+        assert resumed["interrupted"] and resumed["outcomes"] == {
+            "yanked:yanked": 1, "yanked:available": 1,
+        }
+        assert requests == ["/3/b/bad", "/pypi/demo/1.0.0/json", "/3/s/syn"]
+        assert resumed["observations_written"] == 1
+
+
 def test_revalidating_spec_revives_a_matching_finding_without_rewriting_it(
     tmp_path: Path, fixture_catalog_dir: Path,
 ) -> None:
@@ -880,3 +934,135 @@ def test_monitor_only_locks_for_publication(
         for table, domain in (("observations", "yanked"), ("upstream_evidence", "monitor_http")):
             count = r.execute(f"SELECT count(*) FROM {table} WHERE domain=?", (domain,))
             assert count.fetchone()[0] == int(not replace_source)
+
+
+@pytest.mark.parametrize(("names", "failed", "calls", "successes"), [
+    ("abcde", "c", "abccde", "abde"),
+    ("abbcd", "abcd", "aabbcc", ""),
+    ("abcdef", "abde", "aabbcddeef", "cf"),
+])
+def test_transport_streak_counts_distinct_resources_not_attempts(
+    tmp_path: Path,
+    names: str, failed: str, calls: str, successes: str,
+) -> None:
+    sent: list[str] = []
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        sent.append(req.url.path[-1])
+        if sent[-1] in failed:
+            raise httpx2.ReadTimeout("private diagnostic", request=req)
+        return _expiry_reply(req)
+
+    with (
+        closing(open_writer(tmp_path / "http.db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as client,
+    ):
+        read = EvidenceClient(conn, client, 100, 10, 30)
+        ok: list[str] = []
+        for name in names:
+            try:
+                read("https://index.crates.io/" + name)
+            except BudgetReached:
+                continue
+            ok.append(name)
+        assert ("".join(sent), "".join(ok), read.remaining) == (calls, successes, 10 - len(calls))
+        commit_package_batch(conn, upstream_evidence=tuple(read.writes.values()), now=100)
+        replay = EvidenceClient(conn, client, 699, 1, 10)
+        with pytest.raises(BudgetReached):
+            replay("https://index.crates.io/" + failed[0])
+        assert replay.remaining == 1 and not replay.writes
+
+
+def test_retry_is_charged_and_never_replays_post(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        calls.append(req.method)
+        if len(calls) != 2:
+            raise ConnectionResetError
+        return _expiry_reply(req)
+
+    with (
+        closing(open_writer(tmp_path / "http.db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as client,
+    ):
+        read = EvidenceClient(conn, client, 100, 5, 30)
+        assert read("https://index.crates.io/syn")
+        with pytest.raises(BudgetReached):
+            read("https://api.osv.dev/v1/querybatch", body={"queries": []})
+        assert calls == ["GET", "GET", "POST"] and read.remaining == 2
+        assert [w.error for w in read.writes.values()] == [None, "Transport failure"]
+
+
+def test_early_refresh_needs_spare_capacity_and_never_extends_an_offline_lease(
+    tmp_path: Path,
+) -> None:
+    url = "https://index.crates.io/3/s/syn"
+    with (
+        closing(open_writer(tmp_path / "http.db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(_expiry_reply)) as http,
+    ):
+        seed = EvidenceClient(conn, http, 100, 1, 30)
+        raw = seed(url)
+        commit_package_batch(conn, upstream_evidence=tuple(seed.writes.values()), now=100)
+        end = 100 + 21600
+        for tick, budget, renewed in (
+            (end - 3601, 1, False), (end - 1, 0, False), (end - 1, 1, True),
+        ):
+            read = EvidenceClient(conn, http, tick, budget, 30)
+            read.registry_order({url})
+            assert read(url) == raw
+            assert bool(read.sent) is renewed
+            assert read.deadline == (tick + 21600 if renewed else end)
+        with pytest.raises(BudgetReached):
+            EvidenceClient(conn, http, end, 0, 30)(url)
+
+
+@pytest.mark.parametrize("prior", ["older", "cooldown", "absent"])
+def test_new_pypi_profile_supersedes_direct_cache_and_gets_an_early_slot(
+    tmp_path: Path, prior: str,
+) -> None:
+    url = "https://pypi.org/pypi/demo/1/json"
+    data = {"info": {"name": "demo", "version": "1"}, "urls": [{"yanked": True}]}
+
+    def reply(request: httpx2.Request) -> httpx2.Response:
+        assert "if-none-match" not in request.headers
+        return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps(data).encode()))
+
+    with (
+        closing(open_writer(tmp_path / "db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        if prior != "absent":
+            key = resource_key("pypi.org", url)
+            old = (
+                UpstreamEvidenceWrite.failed(
+                    domain="monitor_http", subject_key=key, input_fingerprint=key,
+                    next_due_at=700, stale_after_sec=21600, error="Provider unavailable",
+                )
+                if prior == "cooldown"
+                else UpstreamEvidenceWrite.fresh(
+                    domain="monitor_http", subject_key=key, input_fingerprint=key,
+                    next_due_at=21700, stale_after_sec=21600, etag='"old"',
+                    evidence_json=json.dumps('{"urls":[{"yanked":false}]}'),
+                )
+            )
+            commit_package_batch(conn, upstream_evidence=[old], now=100)
+        release = fetch_pypi_release_requirements(http, "demo", "1").release
+        assert release
+        new = UpstreamEvidenceWrite.fresh(
+            domain="upstream_requirements", subject_key=pypi_subject_key("demo", "1"),
+            input_fingerprint="release", next_due_at=90000, stale_after_sec=90000,
+            evidence_json=encode_release_requirements(release), etag='"borrowed"',
+        )
+        commit_package_batch(conn, upstream_evidence=[new], now=200)
+        offline = EvidenceClient(conn, http, 201, 0, 10)
+        assert json.loads(offline(url))["urls"][0]["yanked"] is True
+        assert not offline.writes and offline.deadline == 21800
+
+        early = EvidenceClient(conn, http, 21799, 1, 10)
+        early.registry_order({url})
+        early(url)
+        assert early.sent == {"pypi.org": 1} and early.deadline == 43399

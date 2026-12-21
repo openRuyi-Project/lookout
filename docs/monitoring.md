@@ -176,9 +176,23 @@ retires unseen rows. Completed work can publish on exit 1:
   earlier link, the partial result counts in `outcomes` but appears in
   `github_deferred`, not `review`. The stored links keep their original expiry.
 
-Repeat the same selection to advance from cached pages. Rate
-limits, transport outages and HTTP 5xx stop the pass; shared failures appear
-on /status. A busy writer exits 75. Interruption or error/partial outcomes
+Repeat the same selection to advance from cached pages. For independent
+checks, a cooling provider blocks new requests to that host, not other
+providers. A transport failure gets at most one extra GET (three-second
+timeout cap, charged to the same budget and rate limits). Never retry a POST
+in this path. Defer an exhausted key for ten minutes. HTTP 403, 429 or 5xx,
+or three distinct failed resources without an intervening HTTP response on
+that host in one pass, trigger a ten-minute host cooldown. Cache hits do not
+reset this streak. Local time exhaustion is not a provider failure.
+
+Registry reads prioritize new and expired keys, oldest attempt first, with
+impact breaking ties. When both direct HTTP and exact PyPI release evidence exist, a newer
+usable release can supersede an older response or retry marker. A borrowed
+profile never supplies the HTTP validator for a direct request. Both direct
+and borrowed six-hour registry entries become eligible
+for spare requests in one of twelve deterministic five-minute slots before
+expiry. Only a successful fetch or validation moves the deadline. Offline
+replay does not prefetch. See /status for recent shared probe failures. A busy writer exits 75. Interruption or error/partial outcomes
 exit 1. Invalid configuration or absent published inventory exits 2.
 
 Cache by URL and request body, not by branch or package. Revalidate supported
@@ -258,7 +272,13 @@ negative. A disabled domain with no record appears in detail only. Without
 the flag the map is empty.
 List and worklist retain the existing security, license, yanked and EOL columns;
 they are last observations. Verify freshness, scope and details before acting.
-Use `/api/v1/packages?stream=creek&select=yanked%3Dyanked` for withdrawn items.
+Use `select=yanked%3Dyanked` for the last reported withdrawals and
+`action=yanked` for current evidence only. The list, dossier and worklist
+derive `fresh_signals` from the same rule, identity, candidate and lease checks.
+The matrix links to a case-exact name inside the current selection without
+changing pagination or sort order. The `stale_domains` and `error_domains`
+arrays identify checks, not findings. They can overlap; use `select=check=stale`
+to see direct diagnostic links without labelling unrelated results as stale.
 The other signals live in detail, not in additional matrix columns.
 
 ### Two separate daily reports
@@ -274,9 +294,13 @@ The other signals live in detail, not in additional matrix columns.
 * [CISA additions](/kev?stream=creek) uses the [public KEV catalog](https://github.com/cisagov/kev-data)
   even before inventory publication. `GET /api/v1/kev?stream=creek&since=2026-12-16`
   includes the specified calendar day (CISA `dateAdded`), not the local poll
-  time. Events stay visible without a package. `packages: []` means no match
-  **among assessed packages**; `null` means no reliable comparison. Never
-  infer absence of exposure. A failed refresh can still show historical rows.
+  time. Events stay visible without a package. `assessed` counts current security
+  results, while `cve_compared` counts only packages with a current advisory
+  and a CVE ID. `kev_unverified` counts advisory packages without a CVE ID.
+  These counts are null when the feed or inventory is unavailable.
+  `packages: []` means no match among the compared IDs; `null` means no
+  comparison was possible. Neither rules out exposure. A failed refresh can
+  still show historical rows.
 
 Refresh the global catalog independently in an initialized database:
 
@@ -304,13 +328,16 @@ a revision change. An unpublished inventory returns 503, not an empty queue.
 
 | action | Evidence required |
 | --- | --- |
+| `security`, `yanked`, `eol`, `license` | Current advisory, withdrawal, end of support or license change, respectively. |
 | `open_pr`, `open_issue` | An open GitHub item of the corresponding kind. A package can appear in both. Follow the link to distinguish changed paths from title or label hints. |
 | `kev` | An advisory with a verified KEV ID. No KEV data is not an all-clear. |
 | `toolchain` | A blocked compiler requirement for the current upgrade candidate. |
 | `ecosystem_requires` | A blocked ecosystem check. This is separate from SPEC closure and PyPI upgrade gaps. |
 | `tests_disabled` | At least one configured target with a confirmed disabling directive. |
 
-These are positive selections, not a coverage denominator. Disabled, expired,
+The HTML export includes supporting monitor evidence for these actions
+(except `tests_disabled`, which is a SPEC check). API clients can opt in with
+`monitoring=true`. These are positive selections, not a coverage denominator. Disabled, expired,
 failed and displaced monitor evidence remains historical in the dossier.
 A candidate must still be supported by the current version check and track.
 

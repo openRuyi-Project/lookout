@@ -59,6 +59,7 @@ from lookout.kernel import (
     read_published_head,
     sync_catalog_streams,
 )
+from lookout.kernel.evidence import prune_failed_http_keys
 from lookout.kernel.sandbox import SandboxError, SandboxPool
 
 HELP = "Collect SPEC, OBS, upstream versions, and direct dependencies once"
@@ -365,6 +366,8 @@ def collect_once(
         )
         drained = 0
         if not obs_status_only:
+            from lookout.domains.monitoring.kev import KEV_KEY
+
             reports = _attach_upstream_versions(
                 writer, catalog, reports, version_runner_factory, settings.github_token
             )
@@ -372,6 +375,8 @@ def collect_once(
                 drained = drain_pending_requires(writer)
                 reports = _attach_requires(writer, catalog, reports)
             reports = _attach_upstream_requirements(writer, catalog, reports)
+            # The KEV bulletin reads even an empty failed key to distinguish missing from failed.
+            prune_failed_http_keys(writer, keep=KEV_KEY)
         meta = read_meta_state(writer)
 
     return CollectRunReport(

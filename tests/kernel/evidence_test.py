@@ -32,6 +32,36 @@ from lookout.kernel import (
     open_writer,
     read_meta_state,
 )
+from lookout.kernel.evidence import prune_failed_http_keys
+
+
+def test_cache_cleanup_only_reclaims_empty_expired_retry_keys(writer: sqlite3.Connection) -> None:
+    week = 7 * 86400
+    empty = UpstreamEvidenceWrite.failed(
+        domain="monitor_http", subject_key="old", input_fingerprint="fp", error="offline",
+        stale_after_sec=600, next_due_at=700,
+    )
+    prior = UpstreamEvidenceWrite.fresh(
+        domain="monitor_http", subject_key="has-body", input_fingerprint="fp", evidence_json="{}",
+        stale_after_sec=600, next_due_at=700,
+    )
+    commit_upstream_evidence(writer, [prior], now=50)
+    commit_upstream_evidence(writer, [
+        empty,
+        replace(empty, subject_key="has-body"),
+        replace(empty, subject_key="protected"),
+        replace(empty, subject_key="pending", next_due_at=week + 102),
+        replace(empty, subject_key="long-lease", stale_after_sec=2 * week),
+        replace(empty, subject_key="other", domain="upstream_version"),
+    ], now=100)
+    before = read_meta_state(writer).revision
+    assert prune_failed_http_keys(writer, keep="protected", now=week + 100) == 0
+    assert read_meta_state(writer).revision == before
+    assert prune_failed_http_keys(writer, keep="protected", now=week + 101) == 1
+    assert read_meta_state(writer).revision == before + 1
+    kept = dict(writer.execute("SELECT subject_key, check_state FROM upstream_evidence"))
+    assert set(kept) == {"protected", "has-body", "pending", "long-lease", "other"}
+    assert kept["has-body"] == "degraded"
 
 
 def test_duplicate_upstream_subjects_are_rejected_before_publication(tmp_path: Path) -> None:

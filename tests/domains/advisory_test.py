@@ -12,6 +12,8 @@ from datetime import date
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
+
 from lookout.domains.monitoring import advisory, lifecycle
 from lookout.domains.monitoring.models import (
     AdvisoryEvidence,
@@ -19,6 +21,7 @@ from lookout.domains.monitoring.models import (
     FetchError,
     Finding,
     FixEvent,
+    ProbeDeferred,
     Subject,
     is_advisory_url,
 )
@@ -323,3 +326,13 @@ def test_git_tag_key_and_kev_prioritization_are_independent_of_build_diagnosis()
     assert advisory.prioritize(findings, Replay(BudgetReached()))["app"].kev_ids is None
     clean = _check([pkg], Replay({"results": [{}]}))
     assert advisory.prioritize(clean, Replay()) == clean
+
+
+def test_nvd_cooldown_does_not_discard_an_independent_osv_batch() -> None:
+    replay = Replay(ProbeDeferred("NVD cooldown"), {"results": [{}]})
+    rpm = Subject("kernel", "1.1", monitors={"security": {"vendor": "demo", "product": "pkg"}})
+    work = advisory.scan([rpm, Subject("lib", "1.0", "PyPI", "lib")], replay)
+    name, result = next(work)
+    assert name == "lib" and result.state == "no_match"
+    with pytest.raises(ProbeDeferred, match="NVD cooldown"):
+        next(work)
