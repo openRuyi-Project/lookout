@@ -11,19 +11,26 @@ import subprocess
 from pathlib import Path
 from shutil import copyfile
 
+import pytest
+
 from lookout.cli import build_parser
 from lookout.domains.monitoring.models import SCOPES
 
 
+@pytest.mark.parametrize("trial", [False, True])
 def test_monitor_units_follow_the_cli_and_isolate_trial_data(
-    tmp_path: Path, repo_root: Path
+    tmp_path: Path, repo_root: Path, trial: bool
 ) -> None:
     render = repo_root / "deploy/optional/render-monitors.sh"
     stage = tmp_path / "units"
     image = "f" * 64
     command = ["bash", str(render), image, "/isolated/trial", str(stage)]
+    assert subprocess.run([*command, "--typo"], capture_output=True).returncode == 2
+    if trial:
+        command.append("--capacity-trial")
     subprocess.run(command, check=True)
     parser = build_parser()
+    expected = {"registry": 120, "ecosystems": 90} if trial else {}
     scopes: set[str] = set()
     for unit in stage.glob("*.container"):
         lines = unit.read_text(encoding="utf-8").splitlines()
@@ -34,7 +41,8 @@ def test_monitor_units_follow_the_cli_and_isolate_trial_data(
         ]
         (cmd,) = [line.removeprefix("Exec=") for line in lines if line.startswith("Exec=")]
         args = parser.parse_args(shlex.split(cmd)[1:])
-        assert args.command == "monitor" and args.max_seconds > 0 and args.max_requests > 0
+        assert args.command == "monitor" and args.max_requests == 100
+        assert args.max_seconds == expected.get(args.check, 30)
         assert f"TimeoutStartSec={args.max_seconds + 90}" in lines
         assert unit.stem == "lookout-ng-monitor-" + args.check
         timer = unit.with_suffix(".timer").read_text(encoding="utf-8")

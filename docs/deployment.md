@@ -296,6 +296,20 @@ into the table only after at least 12 hours of stable shadow measurements;
 review schedule overlap and rerender the committed revision. The service
 timeout reserves 90 seconds beyond its HTTP budget.
 
+For an isolated throughput comparison only, use a new staging directory:
+
+```sh
+bash "$BUILD/deploy/optional/render-monitors.sh" "$IMAGE" "$ROOT/exp-monitors" \
+  "$BUILD/capacity-trial" --capacity-trial
+```
+
+The trial changes only registry (120 seconds) and ecosystems (90 seconds)
+plus their derived service timeouts. Registry and license share a process
+lock; keep license at 30 seconds and check for skipped ticks. Compare
+per-host `http_renewals`, overdue keys and service wall time, not just
+`requests`. Break down `yanked` by ecosystem: registry owns Rust and PyPI;
+ecosystems owns Go. Do not mix profiles in one soak window or run both schedules.
+
 The renderer produces concrete `lookout-ng-monitor-<scope>` names so old
 `lookout-ng-monitor@<scope>.container.d/budget.conf` files cannot override
 them. Stop and disable the old instance timers before installing replacements;
@@ -305,8 +319,8 @@ in the user Quadlet directory, dry-run, reload and compare the generated
 `ExecStart` and timeouts against staging. Exercise each service manually,
 e.g. `lookout-ng-monitor-registry.service`. Use the stream's published
 catalog, not a separate trial DB, when preparing a full shadow window.
-Check request counts, warm replay, expired
-inputs and writer contention. Exit 75 skips an occupied writer; 1 requires
+Check request counts, warm replay, expired inputs and writer contention.
+Exit 75 means lock contention or changed publication inputs; 1 requires
 review, even when HTTP cache warm-up made progress. A completed scan must
 fit the cache lifetime and provider quota: if progress stalls, narrow the
 selection or adjust the measured budget, not the correctness checks.
@@ -345,6 +359,10 @@ The timer runs every six hours UTC with catch-up; the index expires after
 and RPM metadata health, not just the timer state. If Linger=no, have an
 administrator approve and run `loginctl enable-linger <service-user>` on
 the shadow host, then verify a post-logout tick before unattended operation.
+
+The P1 RPM preflight requires an audited stream profile with explicit
+`spec_macros.dist` and `spec_macros.__python`. It checks both expansions
+on every configured target. This is not proof of buildroot contents.
 
 ## 6. Measure the shadow window before cutover
 

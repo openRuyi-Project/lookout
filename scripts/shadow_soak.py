@@ -140,12 +140,14 @@ class _Recovery:
             # A disappearing or failed observation can also reduce stale to zero.
             if self.pending and (row.last_ok_at or 0) <= self.success_at:
                 self.unconfirmed = True
-            self.fresh_at, self.pending = now, 0
+            self.fresh_at, self.pending, self.success_at = now, 0, 0
             return
         self.peak = max(self.peak, row.stale)
         success = row.last_ok_at or 0
         if not self.pending or (row.stale < self.pending and success > self.success_at):
-            self.pending, self.progress_at, self.success_at = row.stale, now, success
+            self.pending, self.progress_at = row.stale, now
+        # A success on a plateau must not later certify a disappearing check.
+        self.success_at = max(self.success_at, success)
 
 
 def _health(

@@ -145,11 +145,13 @@ def test_cli_rejects_incomplete_and_malformed_files(
     assert main([str(path)]) == 2
 
 
-def test_a_disappearing_check_is_not_a_recovery() -> None:
+@pytest.mark.parametrize("end", [2, 3])
+def test_a_disappearing_check_is_not_a_recovery(end: int) -> None:
     samples = [_status(t) for t in range(3600, 90001, 300)]
-    samples[1] = _backlog(samples[1], "toolchain", 1)
-    samples[2] = replace(samples[2], domains=tuple(
-        replace(row, last_ok_at=samples[1].now) if row.domain == "toolchain" else row
-        for row in samples[2].domains
+    for i in range(1, end):
+        samples[i] = _backlog(samples[i], "toolchain", 1)
+    samples[end] = replace(samples[end], domains=tuple(
+        replace(row, last_ok_at=samples[end - 1].now) if row.domain == "toolchain" else row
+        for row in samples[end].domains
     ))
     assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["unconfirmed_recovery:toolchain"]
