@@ -154,7 +154,12 @@ def test_release_evidence_links_queues_and_deadline(tmp_path: Path) -> None:
         assert not data["security"]["historical"]
         assert data["toolchain"]["historical"]
         _assert_reviews(client, alerts)
+        for domain in alerts:
+            assert client.get("/api/v1/packages?action=" + domain).json()["total"] == 1
         now = 160
+        for domain, last in alerts.items():
+            assert client.get("/api/v1/worklist?action=" + domain).json()["total"] == 0
+            assert client.get(f"/api/v1/packages?select={domain}={last}").json()["total"] == 1
         expired = client.get(_API, headers={"If-None-Match": response.headers["etag"]})
         assert expired.raise_for_status().json()["security"]["state"] == "stale"
         previous = expired.json()["monitoring"]["security"]
@@ -224,6 +229,14 @@ def test_explicit_monitor_rules_retire_automatic_findings_only(tmp_path: Path) -
                 assert work["monitoring"]["demo"] == checks
                 assert not checks["eol"]["is_stale"] and "yanked" in checks
                 historical = {domain for domain, fact in checks.items() if fact["historical"]}
+                # A changed rule retires a finding even within its original lease.
+                expected = ["yanked"] if previous else ["security", "yanked", "eol"]
+                for item in (
+                    detail["item"], work["items"][0],
+                    client.get("/api/v1/packages").json()["items"][0],
+                    client.get("/api/v1/worklist").json()["items"][0],
+                ):
+                    assert item["fresh_signals"] == expected
                 kev = client.get("/api/v1/worklist?action=kev").raise_for_status().json()
                 assert (historical, kev["total"]) == (
                     (set(), 1) if previous is None else ({"eol", "security"}, 0)
@@ -508,6 +521,7 @@ def test_action_scope_is_shared_by_facets_export_and_html(tmp_path: Path) -> Non
             assert client.get("/api/v1/worklist?action=" + key + "&q=demo-no").json()["total"] == 0
             page = client.get("/" + params).raise_for_status().text
             assert f'name="action" value="{key}"' in page and "Export worklist" in page
+            assert ("&amp;monitoring=true" in page) == (key != "tests_disabled")
         now = 120
         assert client.get("/api/v1/packages?action=kev&q=de").json()["total"] == 0
         # GitHub, unlike a release advisory, is not bound to the expired SPEC.
@@ -575,6 +589,9 @@ def test_feed_before_inventory_then_independent_expiry(tmp_path: Path) -> None:
         assert report["selected"] == report["kev_matches"] == 1
         assert report["items"][0]["kev_ids"] == ["CVE-2026-1234"]
         assert client.get("/api/v1/worklist?action=kev").json()["total"] == 1
+        # A bookmarked page may disappear when coverage changes between requests.
+        for path in ("/kev?since=2026-12-16", "/security?state=kev"):
+            assert client.get(path + "&page=2").text == client.get(path).raise_for_status().text
         assert "CVE-2026-5678" in client.get("/kev").raise_for_status().text
         assert "&lt;source&gt;" in client.get("/kev").text
         assert "#monitor-security" in client.get("/security").raise_for_status().text
@@ -594,6 +611,43 @@ def test_feed_before_inventory_then_independent_expiry(tmp_path: Path) -> None:
         assert stale["feed_state"] == "current" and stale["assessed"] == 0
         assert all(e["packages"] is None for e in stale["items"])
         assert client.get(daily + "?state=stale").json()["selected"] == 1
+
+
+def test_kev_linkage_needs_cve_ids_not_just_current_checks(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "linkage.db"
+    app = create_app(db_path=db, catalog=catalog, clock=lambda: 110)
+    with closing(open_writer(db)) as writer, TestClient(app) as client:
+        sync_catalog_streams(writer, catalog)
+        commit_upstream_evidence(writer, [_feed()], now=110)
+        names = ("demo", "other", "miss")
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", n, spec_commit=_HEAD, packaged_version="1.0")
+                     for n in names],
+            publication=SpecInventory("creek", catalog, None, _HEAD, frozenset(names)),
+            now=110,
+        )
+        advisory = _signal("security", "advisory")
+        assert advisory.fact_json
+        payload = json.loads(advisory.fact_json)
+        payload.update(advisory_ids=["RUSTSEC-2026-0649"], kev_ids=None, advisories=None)
+        alias_only = replace(advisory, name="other", fact_json=json.dumps(payload))
+        payload.update(state="no_match", advisory_ids=[], query=["PyPI", "miss", "1.0"])
+        miss = replace(advisory, name="miss", fact_state="no_match", fact_json=json.dumps(payload))
+        commit_package_batch(writer, observations=[alias_only, miss], now=110)
+        bulletin = client.get("/api/v1/kev").raise_for_status().json()
+        assert all(event["packages"] is None for event in bulletin["items"])
+        assert bulletin["assessed"] == 2 and bulletin["cve_compared"] == 0
+        assert bulletin["kev_unverified"] == 1
+        commit_package_batch(writer, observations=[advisory], now=110)
+        bulletin = client.get("/api/v1/kev").raise_for_status().json()
+        coverage = client.get("/api/v1/security").raise_for_status().json()
+        assert bulletin["assessed"] == coverage["assessed"] == 3
+        assert bulletin["kev_unverified"] == coverage["kev_unverified"] == 1
+        assert bulletin["cve_compared"] == 1
+        assert [event["packages"] for event in bulletin["items"]] == [[], ["demo"]]
+        assert "/security?stream=creek&amp;state=unverified" in client.get("/kev").text
 
 
 def test_failed_spec_replacement_retires_current_advisory(tmp_path: Path) -> None:
@@ -720,6 +774,8 @@ def test_listing_isolates_domain_freshness_and_exposes_bookmark_queues(tmp_path:
         assert "Collection attention" in partial.text and "Yanked:" in partial.text
         assert "2 stale" in partial.text and "#checks-heading\">Stale" not in partial.text
         assert 'class="state warn">Advisory</a>' in partial.text
+        expired = client.get("/?select=check=stale").raise_for_status()
+        assert expired.text.count('#checks-heading">Stale: Yanked</a>') == 2
         api_partial = client.get("/api/v1/packages").raise_for_status()
         demo_row = next(i for i in api_partial.json()["items"] if i["name"] == "demo")
         assert demo_row["is_stale"] and demo_row["fresh_signals"] == ["security"]
@@ -742,7 +798,7 @@ def test_listing_isolates_domain_freshness_and_exposes_bookmark_queues(tmp_path:
         for expected in (
             "select=version%3Duntracked",
             "select=build%3Dbroken",
-            "select=yanked%3Dyanked",
+            "action=yanked",
             "select=upstream_requirements%3Dblocked",
             "action=kev",
             "/kev?stream=creek",

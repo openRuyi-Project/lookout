@@ -300,7 +300,8 @@ def test_sparse_index_preserves_artifact_identity_and_declaration_owners() -> No
     runtime = UnmetRequirement("requires_run", "rt", ">= 1")
     assert index.match(runtime).owner_state == "not_checked"
     assert index.match(runtime, "one").owners == ("same",)
-    assert index.match(runtime, "two").owner_state == "not_seen"
+    other = index.match(runtime, "two")
+    assert (other.owner_state, other.owner_version) == ("not_seen", "2")
     assert index.match(replace(runtime, version_constraint=">= 2"), "two").owners == ("same",)
     assert index.match(replace(runtime, relation="requires_build"), "one").owners == ()
     assert index.match(replace(runtime, capability_name="new"), "one").owner_state == "not_checked"
@@ -317,7 +318,7 @@ def test_unlinked_or_ambiguous_releases_never_identify_an_owner() -> None:
     assert index.published_versions("foreign") == index.published_versions("collision") == ()
     assert index.published_versions("multi") == ("1", "2")
     build = index.match(UnmetRequirement("requires_build", "build"), "multi")
-    assert build.owner_state == "unknown" and build.owners == ()
+    assert build.owner_state == "unknown" and build.owners == () and build.owner_version is None
     assert index.match(UnmetRequirement("requires_run", "cap", ">= 3")).provider_sources == (None,)
 
 

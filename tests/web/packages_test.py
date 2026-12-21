@@ -1500,9 +1500,13 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         assert gap["status"] == "not_seen" and gap["packages"] == 1
         assert [s["target"] for s in gap["sites"]] == ["rva23"]
         assert gap["sites"][0]["evidence"]["owners"] == ["git-gui"]
+        assert gap["sites"][0]["spec_version"] == "1"
+        assert gap["sites"][0]["evidence"]["owner_version"] == "0.9"
+        assert work["checked_at"]["rva23"] == 100 and work["published_at"]["rva23"] == 88
         page = client.get("/dependencies").raise_for_status().text
         _assert_valid_html(page)
         assert "git-gui" in page and "git-dir" in page
+        assert "Requester: SPEC 1 · published 0.9" in page
         assert 'href="#not_seen-requires_run"' in page and 'id="not_seen-requires_run"' in page
         dossier = client.get("/packages/git-dir").raise_for_status().text
         _assert_valid_html(dossier)
@@ -1514,6 +1518,7 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         assert expired["revision"] == work["revision"] and expired["groups"] == work["groups"]
         assert expired["matched"] == 0 and expired["unchecked"] == 1
         assert expired["repositories"]["x86_64"] == "stale"
+        assert "x86_64" not in expired["checked_at"]
         assert "libtk" not in client.get("/packages/git-dir").raise_for_status().text
 
         now = 3700

@@ -7,7 +7,8 @@
 
 """Package HTTP adapters. HTML and JSON share queries, not representation validators."""
 
-from dataclasses import dataclass
+import sqlite3
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -43,9 +44,11 @@ from lookout.web.detail import (
     dependency_lines,
     detail_snapshot,
     release_comparison,
+    reviewed_item,
     worklist_monitoring,
 )
 from lookout.web.listing import (
+    DOMAIN_LABELS,
     Action,
     PackageListItem,
     PackageListView,
@@ -54,6 +57,7 @@ from lookout.web.listing import (
     listing_snapshot,
     listing_targets,
     public_item,
+    review_domains,
     review_signals,
 )
 
@@ -70,6 +74,10 @@ def _spec_versions_diverge(fact: SpecFact) -> bool:
 
 def detail_href(package_name: str, query: str) -> str:
     return f"/packages/{quote(package_name, safe='')}{query}"
+
+
+def _domain_label(key: str) -> str:
+    return DOMAIN_LABELS.get(key, key)
 
 
 def _utc_clock(timestamp: int) -> str:
@@ -91,6 +99,7 @@ def create_jinja_env() -> Environment:
     filters["utc_clock"] = _utc_clock
     filters["github_link"] = github_link
     filters["advisory_link"] = is_advisory_url
+    filters["domain_label"] = _domain_label
     filters["review_signals"] = review_signals
     filters["build_groups"] = build_groups
     filters["obs_status"] = describe_obs_status
@@ -148,6 +157,31 @@ class ListingParams(BaseModel):
         return "?" + urlencode(self.model_dump(exclude_defaults=True), doseq=True)
 
 
+def _reviewed_items(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, stream_id: str, now: int,
+    items: tuple[PackageListItem, ...],
+    evidence: dict[str, dict[str, MonitoringView]] | None = None,
+) -> tuple[PackageListItem, ...]:
+    # A lease alone cannot certify a changed rule or candidate. Reuse dossier
+    # checks, reading only positive findings, batched by domain rather than package.
+    if evidence is None:
+        evidence = {}
+        names: dict[str, list[str]] = {}
+        for item in items:
+            for domain in review_domains(item):
+                names.setdefault(domain, []).append(item.name)
+        for domain, selected in names.items():
+            batch = worklist_monitoring(
+                conn, catalog, stream_id, tuple(selected), now, domains=frozenset({domain})
+            )
+            for name, checks in batch.items():
+                evidence.setdefault(name, {}).update(checks)
+    return tuple(
+        reviewed_item(item, evidence[item.name]) if item.name in evidence else item
+        for item in items
+    )
+
+
 def _listing(
     request: Request, params: ListingParams, representation: str, theme: str = ""
 ) -> tuple[str, PackageListView | None]:
@@ -158,7 +192,7 @@ def _listing(
     with state.reader() as conn, read_tx(conn):
         now = state.clock()
         query = action_scope(conn, catalog, query, params.action, now)
-        return listing_snapshot(
+        etag, view = listing_snapshot(
             conn,
             catalog,
             query,
@@ -168,6 +202,10 @@ def _listing(
             ts=now,
             action=params.action,
         )
+        if view and view.inventory_published:
+            items = _reviewed_items(conn, catalog, stream.stream_id, now, view.items)
+            view = replace(view, items=items)
+        return etag, view
 
 
 def _detail(
@@ -203,7 +241,7 @@ _CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "No
 @router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "matrix-page-v9", theme)
+    etag, view = _listing(request, params, "matrix-page-v10", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -231,7 +269,7 @@ def list_packages_api(
     request: Request, response: Response, params: Annotated[ListingParams, Query()]
 ) -> PackageListView | Response:
     """Return the package listing and disjunctive facet counts."""
-    etag, view = _listing(request, params, "json-matrix-v3")
+    etag, view = _listing(request, params, "json-matrix-v4")
     headers = _headers(etag, _JSON_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -251,7 +289,7 @@ def get_package_detail_html(
     theme = resolve_theme(request)
     # Carry only listing parameters, never a caller-supplied return URL.
     listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v9:{listing}", theme)
+    etag, detail = _detail(request, name, params.stream, f"dossier-v10:{listing}", theme)
     headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -268,7 +306,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v7")
+    etag, detail = _detail(request, name, stream, "json-detail-v8")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -326,6 +364,9 @@ def export_worklist(
         evidence = (
             worklist_monitoring(conn, catalog, stream.stream_id, tuple(i.name for i in items), now)
             if params.monitoring else {}
+        )
+        items = _reviewed_items(
+            conn, catalog, stream.stream_id, now, items, evidence if params.monitoring else None
         )
     response.headers["Cache-Control"] = "no-store"
     response.headers["Content-Disposition"] = (

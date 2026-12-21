@@ -9,7 +9,7 @@
 
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 from urllib.parse import urlencode
 
@@ -33,10 +33,15 @@ from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied, stream_projection_stale_marker
 
 type Action = Literal[
-    "kev", "open_pr", "open_issue", "toolchain", "ecosystem_requires", "tests_disabled"
+    "kev", "open_pr", "open_issue", "toolchain", "ecosystem_requires", "tests_disabled",
+    "security", "yanked", "eol", "license",
 ]
 # Queue key -> (maintainer-facing label, evidence section).
 ACTIONS: dict[Action, tuple[str, str]] = {
+    "security": ("Active advisories", "monitor-security"),
+    "yanked": ("Withdrawn releases", "monitor-yanked"),
+    "eol": ("End of support", "monitor-eol"),
+    "license": ("License changes", "monitor-license"),
     "kev": ("Known exploited", "monitor-security"),
     "open_pr": ("Open PRs", "monitor-github"),
     "open_issue": ("Open issues", "monitor-github"),
@@ -107,6 +112,8 @@ class PackageListItem:
     min_stale_at: int | None
     updated_at: int
     target_builds: dict[str, str]
+    stale_domains: tuple[str, ...] = ()
+    error_domains: tuple[str, ...] = ()
     fresh_signals: tuple[str, ...] = ()
 
 
@@ -148,13 +155,13 @@ class PackageListView:
     total: int
     items: tuple[PackageListItem, ...]
     facet_counts: dict[str, dict[str, int]]
+    exact_match: bool = False
     inventory_published: bool = False
     action: Action | None = None
     collection_issues: tuple[CollectionIssue, ...] = ()
 
 
 class _DomainSummary(BaseModel):
-    fact_state: str
     check_state: str
     stale_at: int | None
 
@@ -178,35 +185,12 @@ _MONITOR_QUEUES = {
 }
 
 
-def _fresh_signals(row: ProjectedPackageRow, summary: _Summary, ts: int) -> tuple[str, ...]:
-    spec = summary.domains.get("rpm_spec")
-    if spec is not None and (
-        spec.check_state not in ("ok", "degraded")
-        or spec.stale_at is None
-        or spec.stale_at <= ts
-    ):
-        return ()
-    fresh: list[str] = []
-    for domain, (value, _) in _MONITOR_QUEUES.items():
-        if getattr(row, domain + "_state") != value:
-            continue
-        entry = summary.domains.get(domain)
-        if (
-            entry is not None
-            and entry.check_state == "ok"
-            and entry.stale_at is not None
-            and entry.stale_at > ts
-        ):
-            fresh.append(domain)
-    return tuple(fresh)
-
-
 def stream_tabs(catalog: ResolvedCatalog) -> tuple[StreamTab, ...]:
     return tuple(StreamTab(s.stream_id, s.display_name) for s in catalog.streams.values())
 
 
 def public_item(
-    row: ProjectedPackageRow, stream: StreamConfig, bound: set[str], ts: int = 0
+    row: ProjectedPackageRow, stream: StreamConfig, bound: set[str], ts: int
 ) -> PackageListItem:
     try:
         summary = _Summary.model_validate_json(row.summary_json, strict=True)
@@ -235,12 +219,19 @@ def public_item(
         has_check_error=row.has_check_error,
         is_stale=row.is_stale,
         min_stale_at=row.min_stale_at,
+        stale_domains=tuple(
+            domain for domain, check in summary.domains.items()
+            if check.stale_at is not None and check.stale_at <= ts
+        ) if row.is_stale else (),
+        error_domains=tuple(
+            domain for domain, check in summary.domains.items()
+            if check.check_state in ("error", "degraded")
+        ) if row.has_check_error else (),
         updated_at=row.updated_at,
         target_builds={
             tid: summary.targets.get(tid, "unknown") if tid in bound else "unknown"
             for tid in stream.targets
         },
-        fresh_signals=_fresh_signals(row, summary, ts),
     )
 
 
@@ -284,6 +275,19 @@ def _collection_issues(
         )
         for r in rows
     )
+
+
+def _exact_match(
+    conn: sqlite3.Connection, query: PackageQuery, ts: int,
+    rows: tuple[ProjectedPackageRow, ...], total: int,
+) -> bool:
+    # Keep the declared sort order. A shortcut must respect filters and action scope
+    # even when the exact package is outside the visible page.
+    if not query.q or not total or (query.names is not None and query.q not in query.names):
+        return False
+    if any(row.name == query.q for row in rows):
+        return True
+    return total > len(rows) and bool(replace(query, q="", names=(query.q,)).worklist(conn, ts))
 
 
 def listing_snapshot(
@@ -341,6 +345,7 @@ def listing_snapshot(
         per_page=result.per_page,
         pages=result.pages,
         total=result.total,
+        exact_match=_exact_match(conn, query, ts, result.items, result.total),
         items=tuple(public_item(row, stream, bound, ts) for row in result.items),
         facet_counts={
             key: dict(counts)
@@ -359,13 +364,18 @@ def build_groups(targets: dict[str, str]) -> list[tuple[ObsStatusMeta, list[str]
     return sorted(rows, key=lambda row: row[0].rank)
 
 
+def review_domains(item: PackageListItem) -> tuple[str, ...]:
+    return tuple(
+        domain for domain, (value, _) in _MONITOR_QUEUES.items()
+        if getattr(item, domain + "_state") == value
+    )
+
+
 def review_signals(item: PackageListItem) -> list[tuple[str, str, bool]]:
     """Only expose actionable states; each domain carries its own freshness."""
-    fresh = set(item.fresh_signals)
     return [
-        (domain, label, domain in fresh)
-        for domain, (value, label) in _MONITOR_QUEUES.items()
-        if getattr(item, domain + "_state") == value
+        (domain, _MONITOR_QUEUES[domain][1], domain in item.fresh_signals)
+        for domain in review_domains(item)
     ]
 
 
@@ -380,7 +390,6 @@ _QUEUES = (
 _BOOKMARK_FACETS = (
     ("Untracked by impact", ("version=untracked",), True),
     ("Build failures", tuple(f"build={v}" for v in _BUILD_ERRORS), False),
-    ("Withdrawn releases", ("yanked=yanked",), False),
     ("Upgrade dependency gaps", ("upstream_requirements=blocked",), False),
 )
 
@@ -413,7 +422,10 @@ def _work_queues(
     return {
         "work_queues": entries,
         "active_queue": active_title,
-        "action_target": ACTIONS[view.action] if view.action else None,
+        "action_target": (
+            ACTIONS[view.action] if view.action and view.action not in _MONITOR_QUEUES else None
+        ),
+        "last_reported": not view.action and bool(view.selections.keys() & _MONITOR_QUEUES),
     }
 
 

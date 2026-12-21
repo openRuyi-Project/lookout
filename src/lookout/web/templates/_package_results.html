@@ -13,7 +13,7 @@ SPDX-License-Identifier: MulanPSL-2.0
   </nav>
 {% endmacro %}
 <div class="controls">
-  <nav class="presets" aria-label="Package views" title="Switch views to replace filters, keeping your search.">
+  <nav class="presets" aria-label="Package views" title="Last reported states, including historical results. Switch views to replace filters, keeping your search.">
     {% for title, href, active, count in presets %}
       <a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>
         {{ title }}
@@ -69,6 +69,9 @@ SPDX-License-Identifier: MulanPSL-2.0
     <a href="{{ clear_href }}">Clear filters</a>
   </div>
 {% endif %}
+{% if last_reported and not summary_only %}
+  <p class="meta">Last reported states include historical evidence. Use Maintenance queues for current findings.</p>
+{% endif %}
 {% if view.collection_issues %}
   <div class="meta" role="region" aria-label="Collection health">
     <span class="quality">Collection attention</span>
@@ -84,6 +87,9 @@ SPDX-License-Identifier: MulanPSL-2.0
   </div>
 {% endif %}
 <div class="meta">
+  {% if view.exact_match and view.items and view.items[0].name != view.q %}
+    <a href="{{ detail_href(view.q, detail_query) }}">Exact package: <strong>{{ view.q }}</strong></a>
+  {% endif %}
   <span role="status" aria-label="matching packages: {{ view.total }}">
     <strong>{{ view.total }} {{ "package" if view.total == 1 else "packages" }}</strong>
 
@@ -131,12 +137,16 @@ SPDX-License-Identifier: MulanPSL-2.0
             {% if not summary_only %}
               {% for domain, label, is_fresh in pkg | review_signals %}
                 <a href="{{ url }}#monitor-{{ domain }}"
-                   title="{{ 'Current ' if is_fresh and view.inventory_published else 'Expired or unverified ' }}{{ domain }} evidence"
-                   class="{{ 'state warn' if is_fresh and view.inventory_published else 'quality' }}">{{ label }}</a>
+                   title="{{ 'Current ' if is_fresh else 'Expired or unverified ' }}{{ domain }} evidence"
+                   class="{{ 'state warn' if is_fresh else 'quality' }}">{{ label }}</a>
+                {% if not is_fresh %}<small>Historical · verify before acting</small>{% endif %}
               {% endfor %}
             {% endif %}
             {% if pkg.has_check_error %}
-              <a class="quality" href="{{ url }}#checks-heading">Check error</a>
+              <a class="quality" href="{{ url }}#checks-heading">Check error: {{ pkg.error_domains | map("domain_label") | join(", ") }}</a>
+            {% endif %}
+            {% if pkg.is_stale and "stale" in view.selections.get("check", ()) %}
+              <a class="quality" href="{{ url }}#checks-heading">Stale: {{ pkg.stale_domains | map("domain_label") | join(", ") }}</a>
             {% endif %}
           </th>
           <td data-key="SPEC">
@@ -204,7 +214,7 @@ SPDX-License-Identifier: MulanPSL-2.0
   <span>Revision {{ view.revision }}</span>
   {% if not summary_only %}
     {% if view.inventory_published %}
-      <a href="/api/v1/worklist{{ detail_query }}&amp;revision={{ view.revision }}">Export worklist</a>
+      <a href="/api/v1/worklist{{ detail_query }}&amp;revision={{ view.revision }}{% if view.action and view.action != "tests_disabled" %}&amp;monitoring=true{% endif %}">Export worklist</a>
     {% else %}
       <a href="/status?stream={{ view.stream_id }}">Inventory pending</a>
     {% endif %}

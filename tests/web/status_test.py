@@ -229,11 +229,13 @@ def test_shared_probe_failures_do_not_publish_diagnostics(tmp_path: Path) -> Non
                     ("upstream_requirements", "pypi:test@1", "x", "private-value"),
                     ("rpmmd", repo, "x", "private-value"),
                     ("rpmmd", "retired", "x", "private-value"),
+                    ("monitor_http", "api.osv.dev:key", "x", "Transport failure"),
                 )
             ],
             now=100,
         )
-    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+    now = 100 + 86400 - 1
+    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
         response = client.get("/api/v1/status").raise_for_status()
         assert "private-value" not in response.text
         assert response.json()["error_packages"] == 0
@@ -242,5 +244,11 @@ def test_shared_probe_failures_do_not_publish_diagnostics(tmp_path: Path) -> Non
             (track.source, "HTTP 429", 1),
             ("PyPI releases", "other", 1),
             ("RPM repositories", "other", 1),
+            ("api.osv.dev", "Transport failure", 1),
         }
-        assert "Upstream probe failures" in client.get("/status").text
+        assert "past 24 hours" in client.get("/status").text
+        now += 1
+        expired = client.get("/api/v1/status").raise_for_status().json()
+        assert not expired["shared_probe_failures"]
+        assert expired["revision"] == response.json()["revision"]
+        assert "Upstream probe failures" not in client.get("/status").text

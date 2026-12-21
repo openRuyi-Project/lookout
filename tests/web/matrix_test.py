@@ -220,3 +220,27 @@ def test_spec_conflicts_are_separate_from_unverified_provider_gaps(tmp_path: Pat
         assert "matching packages: 1" in client.get(gaps).text
         detail = client.get("/packages/app").raise_for_status().text
         assert "No SPEC provider seen" in detail and "lib (= 1)" in detail
+
+
+def test_exact_name_shortcut_obeys_selection_without_reordering(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(Path(__file__).parents[1] / "fixtures/catalog")
+    db = tmp_path / "search.db"
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[
+                PackageSourceWrite("creek", "a-python", buildsystem="cmake"),
+                PackageSourceWrite("creek", "python", buildsystem="make"),
+                PackageSourceWrite("creek", "b-python", buildsystem="cmake"),
+            ],
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        route = "?q=python&per_page=1"
+        data = client.get("/api/v1/packages" + route).raise_for_status().json()
+        assert data["items"][0]["name"] == "a-python" and data["exact_match"]
+        page = client.get("/" + route).raise_for_status().text
+        jump = next(u for u in _hrefs(page) if u.startswith("/packages/python?"))
+        assert parse_qs(urlsplit(jump).query)["q"] == ["python"]
+        filtered = client.get("/" + route + "&select=buildsystem=cmake").raise_for_status()
+        assert "Exact package:" not in filtered.text

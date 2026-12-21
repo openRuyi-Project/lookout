@@ -85,6 +85,8 @@ class Bulletin(_Snapshot):
     version: str | None
     inventory_total: int | None
     assessed: int | None
+    cve_compared: int | None
+    kev_unverified: int | None
     checked_at: int | None
     last_attempt_at: int | None
     stale_at: int | None
@@ -151,25 +153,29 @@ def _bulletin(request: Request, params: EventFilter) -> Bulletin:
         head = read_published_head(conn, catalog, sid)
         ts = runtime.clock()
         feed = read_kev(conn, ts)
-        total = assessed = None
+        total = assessed = cve_compared = kev_unverified = None
         if head is not None and feed.state == "current":
             total = conn.execute(
                 "SELECT count(*) FROM packages WHERE stream_id=?", (sid,)
             ).fetchone()[0]
-            assessed = 0
+            assessed = cve_compared = kev_unverified = 0
             for row in security_rows(conn, catalog, sid, ts, feed, assessed_only=True):
                 assessed += row.review.state in ("advisory", "no_match")
+                # A checked miss or an advisory without a CVE cannot join the CISA feed.
+                cve_compared += row.kev_ids is not None
+                kev_unverified += _unverified(row)
                 for cve in row.kev_ids or ():
                     by_cve[cve].append(row.name)
     # Do not inner-join: entries with no current local lead are why this view exists.
     since = params.since.isoformat() if params.since else ""
     items = [
-        Event(e, tuple(sorted(by_cve[e.cve_id])) if assessed else None)
+        Event(e, tuple(sorted(by_cve[e.cve_id])) if cve_compared else None)
         for e in feed.entries if e.date_added >= since
     ]
     return Bulletin(
         sid, stream.display_name, stream_tabs(catalog), meta.revision, ts, head, feed.state,
-        feed.version, total, assessed, feed.checked_at, feed.last_attempt_at, feed.stale_at,
+        feed.version, total, assessed, cve_compared, kev_unverified,
+        feed.checked_at, feed.last_attempt_at, feed.stale_at,
         len(feed.entries), len(items), items,
     )
 
@@ -187,7 +193,7 @@ def security_api(
 def events_api(
     request: Request, response: Response, params: Annotated[EventFilter, Query()]
 ) -> Bulletin:
-    """CISA entries by inclusive dateAdded. Null associations mean comparison unavailable."""
+    """CISA additions by inclusive dateAdded. Only advisory packages with CVE IDs are compared."""
     response.headers.update(_NO_STORE)
     return _bulletin(request, params)
 
@@ -204,14 +210,16 @@ def _html(
     request: Request, view: Coverage | Bulletin, params: _SecurityPage | _EventPage
 ) -> HTMLResponse:
     path = "/kev" if isinstance(view, Bulletin) else "/security"
-    start = (params.page - 1) * _PAGE
+    pages = max(1, (view.selected + _PAGE - 1) // _PAGE)
+    page = min(params.page, pages)
+    start = (page - 1) * _PAGE
     query = params.model_dump(exclude_none=True, exclude={"page"})
     query["stream"] = view.stream_id
     template = request.app.state.lookout.jinja.get_template("security.html")
     html = template.render(
-        view=view, page=params.page, path=path, query="?" + urlencode(query),
+        view=view, page=page, pages=pages, path=path, query="?" + urlencode(query),
         params=params, items=view.items[start:start + _PAGE], labels=SECURITY_MESSAGES,
-        order=_ORDER, more=start + _PAGE < view.selected, theme=resolve_theme(request),
+        order=_ORDER, theme=resolve_theme(request),
     )
     return HTMLResponse(html, headers=_NO_STORE)
 

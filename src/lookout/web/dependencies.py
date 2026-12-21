@@ -43,6 +43,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 class Site:
     package: str
     target: str
+    spec_version: str | None
     evidence: ProviderMatch
 
 
@@ -55,11 +56,11 @@ class Question:
     packages: int
     sites: list[Site]
 
-    def by_package(self) -> dict[tuple[str, ProviderMatch], list[str]]:
-        rows: dict[tuple[str, ProviderMatch], list[str]] = {}
+    def by_package(self) -> dict[tuple[str, str | None, ProviderMatch], list[str]]:
+        rows: dict[tuple[str, str | None, ProviderMatch], list[str]] = {}
         for site in self.sites:
             shown = replace(site.evidence, provider_checksums=())
-            rows.setdefault((site.package, shown), []).append(site.target)
+            rows.setdefault((site.package, site.spec_version, shown), []).append(site.target)
         return rows
 
 
@@ -73,6 +74,7 @@ class Work:
     repositories: dict[str, str]
     digests: dict[str, str]
     published_at: dict[str, int]
+    checked_at: dict[str, int | None]
     assessed: int
     skipped: int
     matched: int
@@ -80,6 +82,13 @@ class Work:
     unknown: int
     omitted: dict[str, int]
     groups: list[Question]
+
+    @property
+    def partial(self) -> bool:
+        return (
+            bool(self.skipped or self.unchecked or self.omitted or self.unknown)
+            or any(state != "ok" for state in self.repositories.values())
+        )
 
     def lanes(self) -> Counter[tuple[MatchState, RequiresRelation]]:
         return Counter((g.status, g.relation) for g in self.groups)
@@ -132,9 +141,13 @@ def _inventory(conn: sqlite3.Connection, sid: str, ts: int) -> Iterator[sqlite3.
         yield row
 
 
+# The package-wide version need not be the one evaluated on this target.
+type Requesters = dict[str, tuple[str | None, str | None]]
+
+
 def _assessment(
     row: sqlite3.Row, stream: StreamConfig
-) -> tuple[RequiresFact, dict[str, str]] | None:
+) -> tuple[RequiresFact, Requesters] | None:
     if not row["usable"]:
         return None
     try:
@@ -151,12 +164,11 @@ def _assessment(
     ):
         return None
     return fact, {
-        tid: rpm
+        tid: (t.get("rpm_name"), t.get("version"))
         for tid, t in spec["targets"].items()
         if t["status"] == "ok"
         and tid in fact.targets
         and t["architecture"] == fact.targets[tid].architecture
-        and (rpm := t.get("rpm_name"))
     }
 
 
@@ -168,7 +180,7 @@ class _Queue:
         self.assessed = self.skipped = self.matched = self.unchecked = self.unknown = 0
         self.sites = 0
 
-    def add(self, fact: RequiresFact, names: dict[str, str]) -> None:
+    def add(self, fact: RequiresFact, requesters: Requesters) -> None:
         self.assessed += 1
         for tid, summary in fact.targets.items():
             self.unknown += summary.unknown_count
@@ -178,8 +190,9 @@ class _Queue:
             if index is None:
                 self.unchecked += len(summary.unmet)
                 continue
+            rpm, version = requesters.get(tid, (None, None))
             for gap in summary.unmet:
-                hit = index.match(gap, names.get(tid))
+                hit = index.match(gap, rpm)
                 if hit.status == "matched":
                     self.matched += 1
                 elif hit.status == "not_checked":
@@ -189,7 +202,7 @@ class _Queue:
                     if self.sites > 10 * MAX_WORKLIST:
                         raise QueryError("Too many dependency sites for a single report")
                     key = hit.status, hit.relation, hit.capability_name, hit.version_constraint
-                    self.groups[key].append(Site(fact.name, tid, hit))
+                    self.groups[key].append(Site(fact.name, tid, version, hit))
 
     def questions(self) -> list[Question]:
         return sorted(
@@ -209,7 +222,8 @@ def _work(
     if not head:
         raise HTTPException(503, "No SPEC inventory published for the active catalog")
     states = repository_states(conn, stream, now)
-    indices = repository_indices(conn, stream, states)
+    readings = repository_indices(conn, stream, states)
+    indices = {tid: idx for tid, (_, idx) in readings.items()}
     for tid in stream.targets:
         states.setdefault(tid, "not_checked")
         if states[tid] == "ok" and tid not in indices:
@@ -232,6 +246,7 @@ def _work(
         states,
         {t: i.digest for t, i in indices.items()},
         {t: i.published_at for t, i in indices.items()},
+        {tid: checked for tid, (checked, _) in readings.items()},
         result.assessed,
         result.skipped,
         result.matched,

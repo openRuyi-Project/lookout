@@ -55,13 +55,15 @@ def _active_repository(catalog: ResolvedCatalog, key: str) -> bool:
 
 
 def _probe_failures(
-    conn: sqlite3.Connection, catalog: ResolvedCatalog
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, now: int
 ) -> tuple[ProbeFailures, ...]:
     """Cache keys are shared by streams. Never echo diagnostics, payloads or URLs."""
     counts: Counter[tuple[str, str]] = Counter()
     for domain, key, fp, error in conn.execute(
         "SELECT domain, subject_key, input_fingerprint, last_error FROM upstream_evidence "
-        "WHERE check_state IN ('error', 'degraded')"
+        "WHERE check_state IN ('error', 'degraded') "
+        "AND last_attempt_at > ? AND last_attempt_at <= ?",
+        (now - 86400, now),
     ):
         if domain == "upstream_version":
             track = catalog.tracks.get(key)
@@ -72,7 +74,9 @@ def _probe_failures(
             source = "PyPI releases"
         elif domain == "monitor_http":
             source = key.partition(":")[0]
-            reason = error if error == "Provider unavailable" else "other"
+            reason = (
+                error if error in ("Provider unavailable", "Transport failure") else "other"
+            )
             counts[source, reason] += 1
             continue
         elif domain == "obs_build":
@@ -120,7 +124,7 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
     with state.reader() as conn, read_tx(conn):
         meta = read_meta_state(conn)
         head = read_published_head(conn, catalog, selected.stream_id)
-        failures = _probe_failures(conn, catalog)
+        failures = _probe_failures(conn, catalog, now)
         counts = conn.execute(
             """
             SELECT count(*) AS total,
@@ -186,6 +190,8 @@ def status_api(request: Request, response: Response, stream: str | None = None) 
 
     last_ok_at is the latest verification among checks currently OK, not a business
     verdict. last_attempt_at excludes untracked and not-applicable records.
+    shared_probe_failures counts keys whose latest attempt failed in the past 24 hours
+    across streams, not current provider outages or affected packages.
     """
     response.headers["Cache-Control"] = "no-store"
     return _snapshot(request, stream)

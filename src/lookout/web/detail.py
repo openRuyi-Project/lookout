@@ -68,7 +68,13 @@ from lookout.kernel.query import read_projected_package
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied
 from lookout.web.context import Dependent, probe_times, source_permalink, static_dependents
-from lookout.web.listing import DOMAIN_LABELS, PackageListItem, StreamTab, public_item
+from lookout.web.listing import (
+    DOMAIN_LABELS,
+    PackageListItem,
+    StreamTab,
+    public_item,
+    review_domains,
+)
 from lookout.web.proposal import RuleProposalView, build_rule_proposal
 
 
@@ -748,6 +754,15 @@ def worklist_monitoring(
     return result
 
 
+def reviewed_item(item: PackageListItem, checks: dict[str, MonitoringView]) -> PackageListItem:
+    fresh = tuple(
+        domain for domain in review_domains(item)
+        if (signal := checks.get(domain)) and not signal.historical
+        and signal.state == getattr(item, domain + "_state")
+    )
+    return replace(item, fresh_signals=fresh) if fresh else item
+
+
 def _previous_assessment(
     fact: UpstreamRequirementsFact | None,
     item: PackageListItem,
@@ -885,7 +900,7 @@ def detail_snapshot(
         stream_display_name=stream.display_name,
         streams=streams,
         targets=tuple(stream.targets.values()),
-        item=item,
+        item=reviewed_item(item, monitoring),
         observations=statuses,
         # The JSON adapter accepts a dict, not the evidence model's read-only proxy.
         spec=replace(spec, targets=dict(spec.targets)) if spec else None,

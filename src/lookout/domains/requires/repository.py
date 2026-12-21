@@ -76,6 +76,7 @@ class ProviderMatch:
     truncated: bool = False
     owners: tuple[str, ...] = ()
     owner_state: OwnerState = "not_checked"
+    owner_version: str | None = None
 
 
 def _compare(provider: ProvidedCapability, required: str | None) -> MatchState:
@@ -139,12 +140,14 @@ class RepositoryIndex:
     def published_versions(self, rpm_name: str) -> tuple[str, ...]:
         return tuple(sorted({r.version for r in self.sources.get(rpm_name, ())}))
 
-    def _owners(self, issue: Issue, rpm_name: str | None) -> tuple[OwnerState, tuple[str, ...]]:
+    def _owners(
+        self, issue: Issue, rpm_name: str | None
+    ) -> tuple[OwnerState, tuple[str, ...], str | None]:
         if not rpm_name or issue.capability_name not in self.providers:
-            return "not_checked", ()
+            return "not_checked", (), None
         releases = self.sources.get(rpm_name, ())
         if len(releases) != 1:
-            return "unknown", ()
+            return "unknown", (), None
         release = releases[0]
         build = issue.relation == "requires_build"
         owners = {
@@ -154,12 +157,12 @@ class RepositoryIndex:
             and constraint == issue.version_constraint
             and (binary is None) == build
         }
-        return ("confirmed" if owners else "not_seen"), tuple(sorted(owners))
+        return ("confirmed" if owners else "not_seen"), tuple(sorted(owners)), release.version
 
     def match(self, issue: Issue, rpm_name: str | None = None) -> ProviderMatch:
         status, candidates = _verdict(issue, self.providers.get(issue.capability_name))
         selected = candidates[:MAX_CANDIDATE_PROVIDERS]
-        state, owners = self._owners(issue, rpm_name)
+        state, owners, version = self._owners(issue, rpm_name)
         return ProviderMatch(
             issue.relation,
             issue.capability_name,
@@ -171,6 +174,7 @@ class RepositoryIndex:
             len(candidates) > len(selected),
             owners,
             state,
+            version,
         )
 
 
@@ -227,12 +231,15 @@ def _read(
 
 def repository_indices(
     conn: sqlite3.Connection, stream: StreamConfig, states: dict[str, str]
-) -> dict[str, RepositoryIndex]:
-    """Load once for a worklist in the same read transaction as repository_states."""
-    return {
-        tid: index for tid, state in states.items()
-        if state == "ok" and (index := _read(conn, stream, tid, state)[1]) is not None
-    }
+) -> dict[str, tuple[int | None, RepositoryIndex]]:
+    """The same primary digest can be checked again without being republished."""
+    result: dict[str, tuple[int | None, RepositoryIndex]] = {}
+    for tid, state in states.items():
+        if state == "ok":
+            checked, index = _read(conn, stream, tid, state)
+            if index is not None:
+                result[tid] = checked, index
+    return result
 
 
 def _needs_providers(summary: TargetRequiresSummary | None) -> bool:

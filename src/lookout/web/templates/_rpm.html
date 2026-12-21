@@ -5,7 +5,8 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 
 SPDX-License-Identifier: MulanPSL-2.0
 #}
-{% macro provider(match, stream, targets) -%}
+{% macro provider(match, stream, targets, spec_version=none) -%}
+  {% set differs = spec_version and match.owner_version and spec_version != match.owner_version %}
   <span class="meta-text">
     · {% if match.status == "matched" %}Published by
     {% elif match.status == "name_only" %}Provides the name only; version unverified:
@@ -22,12 +23,18 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% if not loop.last %} · {% endif %}
     {% endfor %}
     {% if match.truncated %} (more candidates omitted){% endif %}
+    {% if differs %}
+      · Requester: SPEC {{ spec_version }} · published {{ match.owner_version }}
+    {% endif %}
     {% if match.owners %}
       · Published requirement: <code>{{ match.owners | join(", ") }}</code>
     {% elif match.owner_state == "not_seen" %}
       · Exact requirement not seen in published headers
+      {% if match.owner_version and not differs %}(source Version {{ match.owner_version }}){% endif %}
     {% elif match.owner_state == "unknown" %}
-      · Published requester unresolved
+      · No unique published requester
+    {% elif match.owner_state == "not_checked" and match.status != "not_checked" %}
+      · Requester not checked
     {% endif %}
   </span>
 {%- endmacro %}

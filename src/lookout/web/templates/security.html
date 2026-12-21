@@ -56,7 +56,17 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% elif not view.git_head_commit %}
         <p class="state warn">Package inventory pending. Local comparison is unavailable.</p>
       {% else %}
-        <p class="notes">Current package checks: <strong>{{ view.assessed }} / {{ view.inventory_total }}</strong>. Unchecked or stale packages are not compared.</p>
+        <p class="notes">
+          Current package checks: <strong>{{ view.assessed }} / {{ view.inventory_total }}</strong>.
+          {% if view.cve_compared %}
+            Packages with CVE IDs compared against KEV: <strong>{{ view.cve_compared }}</strong>.
+          {% else %}
+            No current advisory has a CVE ID to compare against KEV.
+          {% endif %}
+          {% if view.kev_unverified %}
+            <a href="{{ '/security?stream=' ~ stream ~ '&state=unverified' }}">{{ view.kev_unverified }} with advisories but no CVE ID</a>.
+          {% endif %}
+        </p>
       {% endif %}
       <p class="notes">All additions in the saved catalog, not just package matches. No local match does not rule out bundled or deployed code.</p>
     {% else %}
@@ -81,6 +91,14 @@ SPDX-License-Identifier: MulanPSL-2.0
       </div>
       {% if params.state in labels %}
         <p class="notes">{{ labels[params.state].hint }}</p>
+      {% elif params.state == "unverified" %}
+        <p class="notes">
+          {% if view.feed_state == "current" %}
+            These advisory matches have no recorded CVE ID to compare with CISA KEV.
+          {% else %}
+            Check the CISA catalog and the CVE IDs in each advisory before assigning priority.
+          {% endif %}
+        </p>
       {% endif %}
     {% endif %}
     <div class="meta">
@@ -100,7 +118,7 @@ SPDX-License-Identifier: MulanPSL-2.0
                   <td>{{ event.entry.vendor }} · {{ event.entry.product }}</td>
                   <td>
                     {% if event.packages is none %}Not compared
-                    {% elif not event.packages %}Not in checked subset
+                    {% elif not event.packages %}No matching CVE in compared packages
                     {% else %}
                       {% for name in event.packages %}{{ package(name) }}{% if not loop.last %}, {% endif %}{% endfor %}
                     {% endif %}
@@ -142,8 +160,8 @@ SPDX-License-Identifier: MulanPSL-2.0
       <span>Revision {{ view.revision }} · As of {{ stamp(view.sampled_at) }} UTC</span>
       <nav class="pager" aria-label="Pages">
         {% if page > 1 %}<a href="{{ path }}{{ query }}&amp;page={{ page - 1 }}">Previous</a>{% endif %}
-        Page {{ page }}
-        {% if more %}<a href="{{ path }}{{ query }}&amp;page={{ page + 1 }}">Next</a>{% endif %}
+        Page {{ page }} of {{ pages }}
+        {% if page < pages %}<a href="{{ path }}{{ query }}&amp;page={{ page + 1 }}">Next</a>{% endif %}
       </nav>
     </div>
   </section>

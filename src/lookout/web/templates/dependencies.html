@@ -27,7 +27,7 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% block content %}
   <section class="panel report rpm-work" aria-label="Published capability checks">
     <div class="meta">
-      {% if view.skipped or view.unchecked or view.omitted %}
+      {% if view.partial %}
         <strong class="state warn">Partial coverage</strong>
       {% endif %}
       <strong>{{ view.groups | length }} questions</strong>
@@ -36,7 +36,12 @@ SPDX-License-Identifier: MulanPSL-2.0
     </div>
     <div class="breakdown">
       {% for tid, state in view.repositories.items() %}
-        <span>{{ tid }} · {% if tid in view.published_at %}{{ view.published_at[tid] | utc_clock }}{% else %}{{ state }}{% endif %}</span>
+        <span>{{ tid }} ·
+          {% if tid in view.published_at %}
+            published {{ view.published_at[tid] | utc_clock }}
+            {% if view.checked_at[tid] is not none %}· checked {{ view.checked_at[tid] | utc_clock }}{% endif %}
+          {% else %}{{ state }}{% endif %}
+        </span>
       {% endfor %}
     </div>
     <p class="notes">
@@ -78,11 +83,11 @@ SPDX-License-Identifier: MulanPSL-2.0
           <small>· {{ group.packages }} package{% if group.packages != 1 %}s{% endif %} · {{ group.sites | length }} target records</small>
         </summary>
         <ul>
-          {% for (name, hit), tids in group.by_package().items() %}
+          {% for (name, version, hit), tids in group.by_package().items() %}
             <li>
               <a href="{{ detail_href(name, '?stream=' ~ stream) }}#requires-heading">{{ name }}</a>
               <span class="scope">{{ tids | join(" · ") }}</span>
-              {{ provider(hit, stream, tids) }}
+              {{ provider(hit, stream, tids, version) }}
             </li>
           {% endfor %}
         </ul>
