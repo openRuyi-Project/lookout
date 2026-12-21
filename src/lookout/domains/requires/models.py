@@ -92,7 +92,7 @@ class DeclaredRequirement:
 
 @dataclass(frozen=True, slots=True)
 class ProvidedCapability:
-    """One SPEC-declared Provides entry from a package on a target."""
+    """One capability from a single evidence source on a specific target."""
 
     provider_name: str
     version_constraint: str | None = None
@@ -187,6 +187,16 @@ class RequiresFact:
                     f"RequiresFact target key {tid!r} mismatches {summary.target_id!r}"
                 )
 
+    def applies_to(
+        self, state: str, commit: str | None, targets: Mapping[str, BuildTarget]
+    ) -> bool:
+        return (
+            self.fact_state == state
+            and self.spec_commit == commit
+            and self.targets.keys() == targets.keys()
+            and all(t.architecture == targets[k].architecture for k, t in self.targets.items())
+        )
+
 
 def parse_rpm_evr(raw_evr: str) -> tuple[int, str, str | None] | None:
     """Parse `[epoch:]version[-release]` rejecting unexpanded macros and malformed tokens."""
@@ -266,7 +276,7 @@ def _unsupported_capability_reason(cap_name: str) -> str | None:
     return None
 
 
-def _format_candidate(prov: ProvidedCapability) -> str:
+def format_candidate(prov: ProvidedCapability) -> str:
     if prov.version_constraint:
         return f"{prov.provider_name} ({prov.version_constraint})"
     return prov.provider_name
@@ -299,7 +309,7 @@ def evaluate_single_requirement(
         elif evr_intervals_overlap(provided, required):
             return None
         elif len(candidates) < MAX_CANDIDATE_PROVIDERS:
-            candidates[_format_candidate(provider)] = None
+            candidates[format_candidate(provider)] = None
 
     if unconfirmed:
         return unknown("provider SPEC evidence is not confirmed for this target")

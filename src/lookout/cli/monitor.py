@@ -14,6 +14,7 @@ import sys
 from contextlib import closing
 from dataclasses import asdict
 from typing import Any
+from urllib.parse import urlsplit
 
 from lookout.cli._common import add_catalog_arguments
 from lookout.cli.collect import CollectorBusy, collection_writer
@@ -141,16 +142,41 @@ def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
         return run_checks(conn, inv, catalog, args.check, selected, client)
 
 
+def _repository(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
+    from lookout.domains.requires.collector.repository import TIMEOUT, check_repositories
+    from lookout.domains.requires.repository import repository_url
+    from lookout.kernel.http import open_client, open_host_client
+
+    catalog = manager.current
+    stream = catalog.streams[args.stream]
+    base = repository_url(args.base_url)
+    with (
+        collection_writer(manager.settings.db_path, catalog, [stream], status_only=True) as conn,
+        (open_host_client(TIMEOUT, urlsplit(base)) if args.host_proxy else open_client(TIMEOUT))
+        as client,
+    ):
+        reports = check_repositories(conn, client, stream, base, now_sec(None))
+        return {
+            "stream": stream.stream_id,
+            "revision": read_meta_state(conn).revision,
+            "targets": {tid: asdict(report) for tid, report in reports.items()},
+        }
+
+
 def run(manager: CatalogManager, args: argparse.Namespace) -> int:
     try:
         if args.stream not in manager.current.streams:
             raise ValueError("Unknown or disabled stream")
-        if args.command == "monitor":
+        if args.command == "repo-check":
+            data = _repository(manager, args)
+        elif args.command == "monitor":
             data = _poll(manager, args)
         else:
             with closing(open_reader(manager.settings.db_path)) as conn:
                 data = _inspect(conn, manager.current, args, now_sec(None))
         print(json.dumps(data, ensure_ascii=False))
+        if args.command == "repo-check":
+            return int(any(t["state"] == "error" for t in data["targets"].values()))
         return (
             1
             if data.get("interrupted")
@@ -177,12 +203,24 @@ def configure_parsers(sub: Any) -> None:
     for command, help_text in (
         ("explain", "Inspect one published package and its rule provenance offline"),
         ("gaps", "Rank untracked packages by reverse dependencies offline"),
+        ("repo-check", "Index published RPM versions, providers and requirement owners"),
         ("monitor", "Check a published inventory against a bounded public provider"),
     ):
         parser = sub.add_parser(command, help=help_text)
         add_catalog_arguments(parser)
         parser.add_argument("--stream", required=True)
-        if command == "explain":
+        if command == "repo-check":
+            parser.description = (
+                "Check target delivery and direct dependency evidence. "
+                "Review the grouped results at /dependencies or /api/v1/dependencies."
+            )
+            parser.add_argument(
+                "--host-proxy", action="store_true", help="Use the host HTTPS proxy and bypass list"
+            )
+            parser.add_argument(
+                "--base-url", required=True, help="HTTPS stream root with <target_id>/repodata"
+            )
+        elif command == "explain":
             parser.add_argument("package")
         elif command == "gaps":
             parser.add_argument("--limit", type=_budget, default=0, help="Zero lists all matches")

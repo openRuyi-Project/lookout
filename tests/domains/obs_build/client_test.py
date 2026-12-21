@@ -95,7 +95,7 @@ def test_obs_timeout_and_transport_failures_do_not_expose_detail() -> None:
 def test_obs_uses_only_the_endpoint_proxy_and_honors_bypass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from lookout.domains.obs_build.collector import _client
+    from lookout.kernel import http
 
     proxies = {"https": "http://test.invalid", "all": "socks5h://unrelated.invalid"}
     selected: list[str | None] = []
@@ -107,9 +107,9 @@ def test_obs_uses_only_the_endpoint_proxy_and_honors_bypass(
     def bypass(host: str) -> bool:
         return host == "internal.invalid"
 
-    monkeypatch.setattr(_client, "open_client", pool)
-    monkeypatch.setattr(_client, "getproxies", lambda: proxies)
-    monkeypatch.setattr(_client, "proxy_bypass", bypass)
+    monkeypatch.setattr(http, "open_client", pool)
+    monkeypatch.setattr(http, "getproxies", lambda: proxies)
+    monkeypatch.setattr(http, "proxy_bypass", bypass)
     for url in (_BASE, "https://internal.invalid", "http://internal.invalid:8080"):
         with ObsClient.open(url):
             pass
@@ -117,10 +117,10 @@ def test_obs_uses_only_the_endpoint_proxy_and_honors_bypass(
 
 
 def test_obs_bad_proxy_is_not_bypassed_or_exposed(monkeypatch: pytest.MonkeyPatch) -> None:
-    from lookout.domains.obs_build.collector import _client
+    from lookout.kernel import http
 
-    monkeypatch.setattr(_client, "getproxies", lambda: {"https": "bad://secret@proxy.invalid"})
-    monkeypatch.setattr(_client, "proxy_bypass", {"internal.invalid"}.__contains__)
+    monkeypatch.setattr(http, "getproxies", lambda: {"https": "bad://secret@proxy.invalid"})
+    monkeypatch.setattr(http, "proxy_bypass", {"internal.invalid"}.__contains__)
     with pytest.raises(ObsTransportError) as err, ObsClient.open(_BASE):
         pytest.fail("must not silently retry a direct connection")
     assert "secret" not in str(err.value)

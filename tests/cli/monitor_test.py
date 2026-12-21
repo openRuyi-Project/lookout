@@ -138,6 +138,20 @@ def _publish(
     ]
 
 
+def test_repository_proxy_is_opt_in_and_never_falls_back(
+    published: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, args = published
+    cmd = ["repo-check", *args, "--base-url", "https://repo.example/creek"]
+    monkeypatch.setattr("lookout.kernel.http.getproxies", lambda: {"https": "bad://secret@"})
+    monkeypatch.setattr("lookout.kernel.http.proxy_bypass", {"example.org"}.__contains__)
+    assert main(cmd) == 0  # No recorded gaps, no network.
+    assert main([*cmd, "--host-proxy"]) == 2
+    error = capsys.readouterr().err
+    assert "transport configuration" in error and "secret" not in error
+
+
 def test_explain_no_track_and_gaps(
     published: tuple[Path, list[str]], capsys: pytest.CaptureFixture[str]
 ) -> None:

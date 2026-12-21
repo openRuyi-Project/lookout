@@ -11,11 +11,15 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Protocol
-from urllib.request import getproxies, proxy_bypass
 
 from lookout.config._common import parse_http_base_url, split_url_safely
 from lookout.domains.obs_build.collector._xml import MAX_OBS_XML_BYTES
-from lookout.kernel.http import InvalidResponse, open_client, read_identity, request_headers
+from lookout.kernel.http import (
+    InvalidResponse,
+    open_host_client,
+    read_identity,
+    request_headers,
+)
 
 if TYPE_CHECKING:
     import httpx2
@@ -59,16 +63,10 @@ class ObsClient:
     def open(
         cls, obs_api_url: str, *, timeout_sec: float = 20.0, attempts: int = 3
     ) -> Generator[ObsClient]:
-        import httpx2
-
-        # OBS follows the host's scheme proxy and bypass list, not unrelated ALL_PROXY.
         endpoint = split_url_safely(obs_api_url, "obs_api_url")
-        proxy = getproxies().get(endpoint.scheme)
-        if proxy and proxy_bypass(endpoint.netloc):
-            proxy = None
         try:
-            http = open_client(timeout_sec, proxy=proxy)
-        except (ValueError, OSError, ImportError, httpx2.InvalidURL):
+            http = open_host_client(timeout_sec, endpoint)
+        except InvalidResponse:
             http = None
         if http is None:
             raise ObsTransportError("invalid OBS transport configuration")

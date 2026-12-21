@@ -10,6 +10,8 @@ import re
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
+from urllib.parse import SplitResult
+from urllib.request import getproxies, proxy_bypass
 
 if TYPE_CHECKING:
     import httpx2
@@ -30,6 +32,21 @@ def open_client(timeout: float, *, proxy: str | None = None) -> httpx2.Client:
         follow_redirects=False,
         limits=httpx2.Limits(max_connections=1, max_keepalive_connections=1),
     )
+
+
+def open_host_client(timeout: float, endpoint: SplitResult) -> httpx2.Client:
+    """Use only the endpoint scheme's proxy, respecting bypass rules, never ALL_PROXY."""
+    import httpx2
+
+    try:
+        proxy = getproxies().get(endpoint.scheme)
+        if proxy and proxy_bypass(endpoint.netloc):
+            proxy = None
+        return open_client(timeout, proxy=proxy)
+    except (ValueError, OSError, ImportError, httpx2.InvalidURL):
+        pass
+    # The original exception may contain credentials. Do not retry direct.
+    raise InvalidResponse("invalid endpoint transport configuration")
 
 
 def valid_etag(value: str | None) -> str | None:
