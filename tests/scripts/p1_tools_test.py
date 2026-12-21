@@ -665,3 +665,13 @@ def test_go_withdrawal_binds_current_not_publisher_of_retraction(evidence: Evide
     _assert_unverified_withdrawal(old, ng)
     monitors["yanked"] = _legacy_check()
     _assert_unverified_withdrawal(old, ng)
+
+
+@pytest.mark.parametrize("missing", ["dist", "__python"])
+def test_preflight_requires_explicit_stream_profile(
+    shipped_catalog: ResolvedCatalog, missing: str,
+) -> None:
+    creek = shipped_catalog.streams["creek"]
+    profile = {k: v for k, v in creek.spec_macros.items() if k != missing}
+    outcome = pre.probe_rpm_sandbox(replace(creek, spec_macros=profile))
+    assert outcome.status == "fail" and missing in outcome.detail

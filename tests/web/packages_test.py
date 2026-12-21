@@ -1453,7 +1453,11 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
     pkg = "git-dir"
     with closing(open_writer(db, now=100)) as w:
         sync_catalog_streams(w, catalog, now=100)
-        edges = tuple(CapabilitySpec("tk", "requires_run", tid) for tid in stream.targets)
+        edges = tuple(
+            CapabilitySpec(cap, "requires_run", tid, bound)
+            for tid in stream.targets
+            for cap, bound in (("tk", None), ("qt", ">= %{lookout_buildroot_evr}"))
+        )
         commit_package_batch(
             w,
             sources=[
@@ -1468,12 +1472,18 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         collect_stream_requires(w, catalog, "creek", now=100)
         for tid, target in stream.targets.items():
             candidate = BinaryProvider("libtk", source_name="tk", checksum="b" * 64)
-            release = PublishedSource("git.src.rpm", "0.9", (("tk", None, "git-gui"),))
+            floor = ">= 6.2" if tid == "x86_64" else ">= 6.1"
+            release = PublishedSource(
+                "git.src.rpm", "0.9", (("tk", None, "git-gui"), ("qt", floor, "git-gui"))
+            )
             idx = RepositoryIndex(
                 "https://example.org/repomd.xml",
                 88,
                 "c" * 64,
-                {"tk": (candidate,) if tid == "x86_64" else ()},
+                {
+                    "tk": (candidate,) if tid == "x86_64" else (),
+                    "qt": (ProvidedCapability("libqt", "= 6.3"),),
+                },
                 sources={"git": (release,)},
             )
             commit_upstream_evidence(
@@ -1496,6 +1506,11 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         path = "/api/v1/dependencies?stream=creek"
         work = client.get(path).raise_for_status().json()
         assert (work["matched"], work["unchecked"], len(work["groups"])) == (1, 0, 1)
+        assert work["unknown"] == 2
+        assert {
+            s["target"]: (s["evidence"]["status"], s["evidence"]["owner_constraint"])
+            for s in work["buildroot"]
+        } == {"rva23": ("unknown", ">= 6.1"), "x86_64": ("unknown", ">= 6.2")}
         gap = work["groups"][0]
         assert gap["status"] == "not_seen" and gap["packages"] == 1
         assert [s["target"] for s in gap["sites"]] == ["rva23"]
@@ -1512,6 +1527,10 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         _assert_valid_html(dossier)
         assert "Delivery by target" in dossier and "0.9" in dossier and "git-gui" in dossier
         assert "libtk" in dossier and "name=tk&amp;target=x86_64" in dossier
+        for html in (page, dossier):
+            assert "libqt (= 6.3)" in html and "Published Requires:" in html
+            assert "qt &gt;= 6.1" in html and "qt &gt;= 6.2" in html
+            assert "lookout_buildroot_evr" not in html
 
         now = 160
         expired = client.get(path).raise_for_status().json()
@@ -1519,11 +1538,13 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         assert expired["matched"] == 0 and expired["unchecked"] == 1
         assert expired["repositories"]["x86_64"] == "stale"
         assert "x86_64" not in expired["checked_at"]
-        assert "libtk" not in client.get("/packages/git-dir").raise_for_status().text
+        assert [s["target"] for s in expired["buildroot"]] == ["rva23"]
+        dossier = client.get("/packages/git-dir").raise_for_status().text
+        assert "libtk" not in dossier and "qt &gt;= 6.2" not in dossier
 
         now = 3700
         overdue = client.get(path).raise_for_status().json()
-        assert overdue["skipped"] == 1 and not overdue["groups"]
+        assert overdue["skipped"] == 1 and not overdue["groups"] and not overdue["buildroot"]
         assert "Partial coverage" in client.get("/dependencies").text
         old = client.get("/packages/git-dir").text
         assert "Previous assessment" in old and "No SPEC provider seen" not in old

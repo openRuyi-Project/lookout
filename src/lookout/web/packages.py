@@ -23,6 +23,7 @@ from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
 from lookout.domains.monitoring.models import github_link, is_advisory_url
 from lookout.domains.obs_build.models import describe_obs_status
 from lookout.domains.requires.models import describe_requires_state
+from lookout.domains.requires.repository import indexable_unknown, is_buildroot_bound
 from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
 from lookout.domains.upstream_requirements.models import describe_upstream_requirements_state
 from lookout.domains.upstream_version.models import describe_version_state
@@ -94,6 +95,9 @@ def create_jinja_env() -> Environment:
         lstrip_blocks=True,
     )
     filters = cast(dict[str, Any], env.filters)
+    cast(dict[str, Any], env.tests).update(
+        buildroot_bound=is_buildroot_bound, indexable_unknown=indexable_unknown
+    )
     filters["dependency_lines"] = dependency_lines
     filters["release_comparison"] = release_comparison
     filters["utc_clock"] = _utc_clock
@@ -289,7 +293,7 @@ def get_package_detail_html(
     theme = resolve_theme(request)
     # Carry only listing parameters, never a caller-supplied return URL.
     listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v10:{listing}", theme)
+    etag, detail = _detail(request, name, params.stream, f"dossier-v11:{listing}", theme)
     headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -306,7 +310,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v8")
+    etag, detail = _detail(request, name, stream, "json-detail-v9")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)

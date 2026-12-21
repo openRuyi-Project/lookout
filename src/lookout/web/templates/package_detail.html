@@ -559,8 +559,8 @@ SPDX-License-Identifier: MulanPSL-2.0
               <div>
                 {{ "Build" if gap.relation == "requires_build" else "Run" }}
                 {% if line.declared_by %}· <code>{{ line.declared_by | join(", ") }}</code>{% endif %}
-                → <code>{{ gap.capability_name }}{% if gap.version_constraint %} {{ gap.version_constraint }}{% endif %}</code>
-                {% if hit and (gap.reason is not defined or gap.capability_name.startswith("/")) %}
+                → <code>{{ gap.capability_name }}{% if gap is buildroot_bound %} ≥ buildroot version{% elif gap.version_constraint %} {{ gap.version_constraint }}{% endif %}</code>
+                {% if hit and (gap.reason is not defined or gap is indexable_unknown) %}
                   {{ provider(hit, detail.stream_id, tids) }}
                 {% endif %}
               </div>

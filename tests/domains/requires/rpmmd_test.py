@@ -25,6 +25,7 @@ from lookout.domains.requires.collector.repository import check_repositories
 from lookout.domains.requires.models import (
     MAX_CANDIDATE_PROVIDERS,
     ProvidedCapability,
+    UnknownRequirement,
     UnmetRequirement,
 )
 from lookout.domains.requires.repository import (
@@ -244,7 +245,11 @@ def test_repository_cli_rechecks_each_target_independently(
         assert main(cmd) == 0 and downloads == []
 
         # New name, identical repository: a previously unindexed capability is not a miss.
-        more = (*edges, CapabilitySpec("tool", "requires_run", "rva20"))
+        more = (
+            *edges,
+            CapabilitySpec("tool", "requires_run", "rva20", ">= %{lookout_buildroot_evr}"),
+            CapabilitySpec("ignored", "requires_run", "rva23", ">= %{other_macro}"),
+        )
         commit_package_batch(
             writer, sources=[PackageSourceWrite("creek", "perl", capabilities=more)]
         )
@@ -307,6 +312,32 @@ def test_sparse_index_preserves_artifact_identity_and_declaration_owners() -> No
     assert index.match(replace(runtime, capability_name="new"), "one").owner_state == "not_checked"
     build = index.match(UnmetRequirement("requires_build", "build"), "one")
     assert build.status == "not_seen" and build.owners == ("one-1-1.src.rpm",)
+
+
+def test_published_minimum_is_context_not_a_buildroot_verdict() -> None:
+    issue = UnknownRequirement("requires_run", "rt", ">= %{lookout_buildroot_evr}", "buildroot")
+    provider = _pair("provider", "3").replace('name="cap"', 'name="rt"').replace(
+        'flags="EQ" ver="3"', 'flags="EQ" ver="2"'
+    )
+    manifest, data = _pairs(_pair("desktop", "1"), provider)
+    index = _index(parse_repomd(manifest), data, "riscv64", {"rt"})
+    hit = index.match(issue, "desktop")
+    assert (hit.status, hit.providers, hit.provider_sources) == (
+        "unknown", ("same (= 2)",), ("provider",)
+    )
+    assert (hit.owner_state, hit.owners, hit.owner_constraint) == ("confirmed", ("same",), ">= 1")
+    assert replace(index, providers={}).match(issue).status == "not_checked"
+    assert replace(index, providers={"rt": ()}).match(issue).status == "unknown"
+    release, = index.sources["desktop"]
+    for claims in (
+        (), (("rt", ">= 9", None),), (("rt", "= 1", "same"),),
+        (("rt", issue.version_constraint, "same"),),
+        (*release.requires, ("rt", ">= 1", "sibling")),
+        (*release.requires, ("rt", ">= 2", "same")),
+    ):
+        ambiguous = replace(index, sources={"desktop": (replace(release, requires=claims),)})
+        hit = ambiguous.match(issue, "desktop")
+        assert (hit.owner_state, hit.owners, hit.owner_constraint) == ("unknown", (), None)
 
 
 def test_unlinked_or_ambiguous_releases_never_identify_an_owner() -> None:

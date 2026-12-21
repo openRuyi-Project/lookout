@@ -25,6 +25,7 @@ from lookout.domains.requires.repository import (
     MatchState,
     ProviderMatch,
     RepositoryIndex,
+    is_buildroot_bound,
     repository_indices,
     repository_states,
 )
@@ -82,6 +83,7 @@ class Work:
     unknown: int
     omitted: dict[str, int]
     groups: list[Question]
+    buildroot: list[Site]
 
     @property
     def partial(self) -> bool:
@@ -176,6 +178,7 @@ class _Queue:
     def __init__(self, indices: dict[str, RepositoryIndex]) -> None:
         self.indices = indices
         self.groups: dict[Key, list[Site]] = defaultdict(list)
+        self.buildroot: list[Site] = []
         self.omitted: dict[str, int] = {}
         self.assessed = self.skipped = self.matched = self.unchecked = self.unknown = 0
         self.sites = 0
@@ -191,6 +194,10 @@ class _Queue:
                 self.unchecked += len(summary.unmet)
                 continue
             rpm, version = requesters.get(tid, (None, None))
+            # A published RPM records a past build, not the current buildroot.
+            for issue in summary.unknown:
+                if is_buildroot_bound(issue):
+                    self.buildroot.append(Site(fact.name, tid, version, index.match(issue, rpm)))
             for gap in summary.unmet:
                 hit = index.match(gap, rpm)
                 if hit.status == "matched":
@@ -199,10 +206,10 @@ class _Queue:
                     self.unchecked += 1
                 else:
                     self.sites += 1
-                    if self.sites > 10 * MAX_WORKLIST:
-                        raise QueryError("Too many dependency sites for a single report")
                     key = hit.status, hit.relation, hit.capability_name, hit.version_constraint
                     self.groups[key].append(Site(fact.name, tid, version, hit))
+            if self.sites + len(self.buildroot) > 10 * MAX_WORKLIST:
+                raise QueryError("Too many dependency sites for a single report")
 
     def questions(self) -> list[Question]:
         return sorted(
@@ -254,6 +261,7 @@ def _work(
         result.unknown,
         result.omitted,
         result.questions(),
+        result.buildroot,
     )
 
 

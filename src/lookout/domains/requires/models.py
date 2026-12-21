@@ -17,6 +17,7 @@ from lookout.domains.rpm_spec.models import SpecTargetStatus, is_usable_rpm_vers
 from lookout.domains.upstream_version.models import rpm_version_key
 
 REQUIRES_DOMAIN_ID: Final[str] = "requires"
+BUILDROOT_BOUND: Final[str] = ">= %{lookout_buildroot_evr}"
 MAX_RECORDED_ISSUES_PER_TARGET: Final[int] = 64
 MAX_CANDIDATE_PROVIDERS: Final[int] = 8
 
@@ -292,7 +293,7 @@ def evaluate_single_requirement(
 
     if reason := _unsupported_capability_reason(req.capability_name):
         return unknown(reason)
-    if req.version_constraint == ">= %{lookout_buildroot_evr}":
+    if req.version_constraint == BUILDROOT_BOUND:
         return unknown("minimum version depends on the RPM installed in the buildroot")
     required = parse_constraint_interval(req.version_constraint)
     if required is None:

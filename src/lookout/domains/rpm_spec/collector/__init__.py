@@ -258,7 +258,7 @@ def load_stream_macros(
     return tuple(macros)
 
 
-def _build_sandbox_targets(
+def build_sandbox_targets(
     stream: StreamConfig,
     target_macros: Mapping[str, Mapping[str, str]] | None,
 ) -> tuple[SandboxTarget, ...]:
@@ -919,7 +919,7 @@ def collect_stream_specs(
         raise SpecCollectError(f"unknown stream_id {stream_id!r} in ResolvedCatalog")
 
     prior_head, stored = _read_existing_stream_state(conn, stream, catalog)
-    sandbox_targets = _build_sandbox_targets(stream, target_macros)
+    sandbox_targets = build_sandbox_targets(stream, target_macros)
     if fetch_remote:
         fetch_stream_repo(repo_dir, stream, git_bin=git_bin)
 

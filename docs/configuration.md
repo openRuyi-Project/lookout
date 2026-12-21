@@ -499,3 +499,9 @@ unresolved unless the SPEC supplies test commands. For the single-name
 and symbolic lower bound. A source scan cannot infer this version from the
 collector or a repository candidate. The constraint remains unknown even if
 the package's other declarations can be evaluated. No binary is certified by this scan.
+
+With a current repository index, the package page and `/dependencies` show
+published providers and, where unambiguous, the released consumer's actual
+`Requires` lower bound on that same target. These observations describe a past
+build. They remain in the unknown count and appear separately under `buildroot`
+in `/api/v1/dependencies`, never as matches or gaps.

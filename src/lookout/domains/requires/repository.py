@@ -15,6 +15,7 @@ from lookout.config import BuildTarget, StreamConfig, canonical_digest
 from lookout.config._common import parse_http_base_url
 from lookout.domains.contract import decode_record
 from lookout.domains.requires.models import (
+    BUILDROOT_BOUND,
     MAX_CANDIDATE_PROVIDERS,
     ProvidedCapability,
     RequiresFact,
@@ -23,6 +24,7 @@ from lookout.domains.requires.models import (
     UnknownRequirement,
     UnmetRequirement,
     format_candidate,
+    parse_constraint_interval,
     rpm_constraints_satisfy,
 )
 
@@ -77,6 +79,26 @@ class ProviderMatch:
     owners: tuple[str, ...] = ()
     owner_state: OwnerState = "not_checked"
     owner_version: str | None = None
+    owner_constraint: str | None = None
+
+
+def is_buildroot_bound(issue: Issue | ProviderMatch) -> bool:
+    return issue.version_constraint == BUILDROOT_BOUND
+
+
+def indexable_unknown(issue: UnknownRequirement) -> bool:
+    return issue.capability_name.startswith("/") or is_buildroot_bound(issue)
+
+
+def _published_floor(release: PublishedSource, name: str) -> tuple[tuple[str, ...], str | None]:
+    # The SPEC edge has no subpackage identity. Never pick between sibling binaries
+    # or different bounds, even if all of them would accept the same provider.
+    claims = {(binary, evr) for cap, evr, binary in release.requires if cap == name and binary}
+    if len(claims) == 1:
+        binary, evr = claims.pop()
+        if evr and evr.startswith(">= ") and parse_constraint_interval(evr):
+            return (binary,), evr
+    return (), None
 
 
 def _compare(provider: ProvidedCapability, required: str | None) -> MatchState:
@@ -100,6 +122,9 @@ def _compare(provider: ProvidedCapability, required: str | None) -> MatchState:
 def _verdict(
     issue: Issue, providers: tuple[ProvidedCapability, ...] | None
 ) -> tuple[MatchState, tuple[ProvidedCapability, ...]]:
+    if is_buildroot_bound(issue):
+        # A published dependency is not a measurement of the current OBS buildroot.
+        return ("unknown", providers) if providers is not None else ("not_checked", ())
     if isinstance(issue, UnknownRequirement) and not issue.capability_name.startswith("/"):
         return "unknown", ()
     if providers is None:
@@ -142,14 +167,17 @@ class RepositoryIndex:
 
     def _owners(
         self, issue: Issue, rpm_name: str | None
-    ) -> tuple[OwnerState, tuple[str, ...], str | None]:
+    ) -> tuple[OwnerState, tuple[str, ...], str | None, str | None]:
         if not rpm_name or issue.capability_name not in self.providers:
-            return "not_checked", (), None
+            return "not_checked", (), None, None
         releases = self.sources.get(rpm_name, ())
         if len(releases) != 1:
-            return "unknown", (), None
+            return "unknown", (), None, None
         release = releases[0]
         build = issue.relation == "requires_build"
+        if is_buildroot_bound(issue):
+            names, floor = ((), None) if build else _published_floor(release, issue.capability_name)
+            return ("confirmed" if names else "unknown"), names, release.version, floor
         owners = {
             binary or release.filename
             for cap, constraint, binary in release.requires
@@ -157,12 +185,12 @@ class RepositoryIndex:
             and constraint == issue.version_constraint
             and (binary is None) == build
         }
-        return ("confirmed" if owners else "not_seen"), tuple(sorted(owners)), release.version
+        return ("confirmed" if owners else "not_seen"), tuple(sorted(owners)), release.version, None
 
     def match(self, issue: Issue, rpm_name: str | None = None) -> ProviderMatch:
         status, candidates = _verdict(issue, self.providers.get(issue.capability_name))
         selected = candidates[:MAX_CANDIDATE_PROVIDERS]
-        state, owners, version = self._owners(issue, rpm_name)
+        state, owners, version, constraint = self._owners(issue, rpm_name)
         return ProviderMatch(
             issue.relation,
             issue.capability_name,
@@ -175,6 +203,7 @@ class RepositoryIndex:
             owners,
             state,
             version,
+            constraint,
         )
 
 
@@ -244,7 +273,7 @@ def repository_indices(
 
 def _needs_providers(summary: TargetRequiresSummary | None) -> bool:
     return bool(summary and (
-        summary.unmet or any(g.capability_name.startswith("/") for g in summary.unknown)
+        summary.unmet or any(map(indexable_unknown, summary.unknown))
     ))
 
 

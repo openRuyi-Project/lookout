@@ -8,11 +8,13 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% macro provider(match, stream, targets, spec_version=none) -%}
   {% set differs = spec_version and match.owner_version and spec_version != match.owner_version %}
   <span class="meta-text">
-    · {% if match.status == "matched" %}Published by
+    · {% if match is buildroot_bound and match.status != "not_checked" %}
+      {{ "Published providers:" if match.providers else "No published provider observed" }}
+    {% elif match.status == "matched" %}Published by
     {% elif match.status == "name_only" %}Provides the name only; version unverified:
     {% elif match.status == "incompatible" %}Published version mismatch:
     {% elif match.status == "not_seen" %}Not seen in primary metadata
-    {% elif match.status == "not_checked" %}Repository not checked
+    {% elif match.status == "not_checked" %}Capability not indexed; refresh repository metadata
     {% else %}Repository inconclusive{% endif %}
     {% for binary in match.providers %}
       {% set source = match.provider_sources[loop.index0] %}
@@ -26,7 +28,11 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% if differs %}
       · Requester: SPEC {{ spec_version }} · published {{ match.owner_version }}
     {% endif %}
-    {% if match.owners %}
+    {% if match.owner_constraint %}
+      · Published Requires: <code>{{ match.capability_name }} {{ match.owner_constraint }}</code> by <code>{{ match.owners | join(", ") }}</code>
+    {% elif match is buildroot_bound and match.status != "not_checked" %}
+      · Published minimum not uniquely established
+    {% elif match.owners %}
       · Published requirement: <code>{{ match.owners | join(", ") }}</code>
     {% elif match.owner_state == "not_seen" %}
       · Exact requirement not seen in published headers

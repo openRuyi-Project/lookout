@@ -28,6 +28,7 @@ from httpx2 import Response
 from lookout.config import CatalogManager, ConfigError, StreamConfig, VersionTrack
 from lookout.domains.obs_build.collector import ObsClient, ObsTransportError
 from lookout.domains.obs_build.collector._xml import ObsParseError, validate_obs_project_targets
+from lookout.domains.rpm_spec.collector import build_sandbox_targets
 from lookout.domains.rpm_spec.collector._git import SpecCollectError, resolve_remote_head
 from lookout.domains.upstream_requirements.collector._pypi import (
     fetch_pypi_release_requirements,
@@ -38,7 +39,6 @@ from lookout.kernel import SCHEMA_VERSION, StorageError, open_reader, open_write
 from lookout.kernel.sandbox import (
     SandboxError,
     SandboxPool,
-    SandboxTarget,
     SpecEvalRequest,
     TargetSpecEvaluation,
 )
@@ -46,8 +46,8 @@ from lookout.kernel.sandbox import (
 _PROBE_SPEC = (
     b"Name: lookout-preflight\n"
     b"Version: 1.0\n"
-    b"Release: 1\n"
-    b"Summary: Preflight probe\n"
+    b"Release: 1%{?dist}\n"
+    b"Summary: Preflight %{__python}\n"
     b"License: MIT\n"
     b"%description\n"
     b"Preflight probe.\n"
@@ -90,6 +90,7 @@ def _probe[**P](check: Callable[P, str]) -> Callable[P, ProbeOutcome]:
             sqlite3.Error,
             StorageError,
             SandboxError,
+            SpecCollectError,
             ObsTransportError,
             VersionCollectError,
         ) as exc:
@@ -134,7 +135,10 @@ def probe_host_and_paths(db_path: Path, data_dir: Path, *, expect_empty_db: bool
 
 @_probe
 def probe_rpm_sandbox(stream: StreamConfig) -> str:
-    targets = tuple(SandboxTarget(t.target_id, t.architecture) for t in stream.targets.values())
+    profile = stream.spec_macros
+    if not {"dist", "__python"} <= profile.keys():
+        raise _Failure("Declare dist and __python in the stream SPEC profile before deployment")
+    targets = build_sandbox_targets(stream, None)
     with SandboxPool() as pool:
         result = pool.evaluate(SpecEvalRequest(_PROBE_SPEC, targets))
         runtime = pool.runtime_digest
@@ -144,7 +148,12 @@ def probe_rpm_sandbox(stream: StreamConfig) -> str:
             outcome.architecture,
             outcome.name,
             outcome.version,
-        ) != (t.architecture, "lookout-preflight", "1.0"):
+            outcome.release,
+            outcome.summary,
+        ) != (
+            t.architecture, "lookout-preflight", "1.0",
+            "1" + profile["dist"], "Preflight " + profile["__python"],
+        ):
             raise _Failure(f"SPEC evaluation failed for {t.target_id}")
     return f"evaluated_targets={len(targets)} parser_digest={runtime}"
 

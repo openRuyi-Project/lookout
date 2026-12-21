@@ -24,6 +24,7 @@ from lookout.domains.requires.repository import (
     RPMMD_FORMAT,
     RepositoryIndex,
     cached_index,
+    indexable_unknown,
     lookup_key,
     repository_url,
 )
@@ -61,10 +62,10 @@ def _demand(conn: sqlite3.Connection, stream: StreamConfig, now: int) -> dict[st
     ):
         fact = decode_requires_fact(raw, expected_name=name)
         for tid, summary in fact.targets.items():
-            if tid in names:
+            if tid in names and summary.architecture == stream.targets[tid].architecture:
                 names[tid].update(g.capability_name for g in summary.unmet)
                 names[tid].update(
-                    g.capability_name for g in summary.unknown if g.capability_name.startswith("/")
+                    g.capability_name for g in summary.unknown if indexable_unknown(g)
                 )
     return names
 

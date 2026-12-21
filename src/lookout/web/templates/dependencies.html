@@ -52,6 +52,21 @@ SPDX-License-Identifier: MulanPSL-2.0
       {{ view.unknown }} unknown SPEC requirements outside this queue.
       A direct declaration does not establish installation or build failure.
     </p>
+    {% if view.buildroot %}
+      <details>
+        <summary>Unknown buildroot minimums · {{ view.buildroot | length }} target records</summary>
+        <p class="notes">Published headers describe a past build, not the current buildroot. These are not confirmed gaps.</p>
+        <ul>
+          {% for site in view.buildroot %}
+            <li>
+              <a href="{{ detail_href(site.package, '?stream=' ~ stream) }}#requires-heading">{{ site.package }}</a>
+              <span class="scope">{{ site.target }}</span> → <code>{{ site.evidence.capability_name }}</code>
+              {{ provider(site.evidence, stream, [site.target], site.spec_version) }}
+            </li>
+          {% endfor %}
+        </ul>
+      </details>
+    {% endif %}
     {% if view.omitted %}
       <details>
         <summary>{{ view.omitted.values() | sum }} additional gaps omitted by the per-target limit</summary>
