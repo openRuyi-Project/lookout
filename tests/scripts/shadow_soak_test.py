@@ -61,27 +61,77 @@ def test_window_needs_continuity_and_renewals() -> None:
     assert "less_than_24h" in assess([start], _PREFLIGHT, 0)["blockers"]
 
 
+def _backlog(s: StatusView, domain: str, count: int, *, errors: int = 0) -> StatusView:
+    return replace(
+        s, stale_packages=count, error_packages=errors,
+        domains=tuple(
+            replace(r, checks=2, active=2, stale=count, errors=errors) if r.domain == domain else r
+            for r in s.domains
+        ),
+    )
+
+
 def test_recovery_across_utc_midnight_is_bounded() -> None:
     samples = [_status(t) for t in range(3600, 90001, 300)]
     for index in range(276, 278):
-        samples[index] = replace(samples[index], stale_packages=1, error_packages=1)
+        samples[index] = _backlog(samples[index], "eol", 1, errors=1)
     result = assess(samples, _PREFLIGHT, 1)
     assert not result["blockers"] and result["manual_review_required"]
     assert result["utc_days_crossed"] == 1 and result["min_active"]["license"] == 1
     assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["error_budget_exceeded"]
-    samples[278] = replace(samples[278], stale_packages=1)
-    assert "stale_over_15min" in assess(samples, _PREFLIGHT, 1)["blockers"]
+    samples[278] = _backlog(samples[278], "eol", 1)
+    assert "recovery_exceeded:eol" in assess(samples, _PREFLIGHT, 1)["blockers"]
 
 
-def test_stale_obs_not_masked_by_recovery_or_duplicate_revision() -> None:
-    first = _status(3600)
-    middle = replace(
-        first, now=3700, stale_packages=1,
-        domains=tuple(replace(r, stale=2) if r.domain == "obs_build" else r for r in first.domains),
-    )
-    end = _status(3800)
-    result = assess([first, middle, end], _PREFLIGHT, 0)
-    assert "inventory_gap:obs_build" in result["blockers"]
+def test_staleness_is_scoped_to_each_domain_not_the_union() -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    for i in range(10, 21):
+        samples[i] = _backlog(samples[i], "github", 1)
+    for i in range(21, 28):
+        samples[i] = _backlog(samples[i], "yanked", 2 if i < 25 else 1)
+    result = assess(samples, _PREFLIGHT, 0)
+    assert result["blockers"] == []
+    assert result["recovery"]["github"]["max_recovery_sec"] == 3600
+    assert result["recovery"]["yanked"]["max_no_progress_sec"] == 1200
+
+    # A decreasing backlog is insufficient if no new successes are recorded.
+    samples[25:28] = [_backlog(s, "yanked", 2) for s in samples[25:28]]
+    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["stalled:yanked"]
+    samples[25:28] = [
+        replace(s, stale_packages=1, domains=tuple(
+            replace(r, stale=1, last_ok_at=samples[21].now) if r.domain == "yanked" else r
+            for r in s.domains
+        ))
+        for s in samples[25:28]
+    ]
+    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["stalled:yanked"]
+
+
+@pytest.mark.parametrize(("domain", "ticks", "reason"), [
+    ("rpm_spec", 1, "inventory_gap"),
+    ("obs_build", 1, "inventory_gap"),
+    ("requires", 1, "inventory_gap"),
+    ("security", 3, "recovery_exceeded"),
+    ("upstream_version", 9, "recovery_exceeded"),
+    ("github", 15, "recovery_exceeded"),
+    ("toolchain", 18, "recovery_exceeded"),
+])
+def test_recovery_limits_include_the_sample_before_first_expiry(
+    domain: str, ticks: int, reason: str,
+) -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    samples[1:ticks + 1] = [_backlog(s, domain, 1) for s in samples[1:ticks + 1]]
+    assert f"{reason}:{domain}" in assess(samples, _PREFLIGHT, 0)["blockers"]
+
+
+def test_partial_window_is_not_convergence() -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    samples[0] = _backlog(samples[0], "security", 1)
+    samples[1] = replace(samples[1], stale_packages=1)  # No stale domain explains this package.
+    samples[-1] = _backlog(samples[-1], "license", 1)
+    assert set(assess(samples, _PREFLIGHT, 0)["blockers"]) == {
+        "stale_start:security", "inconsistent_counts", "stale_end:license",
+    }
 
 
 def test_cli_rejects_incomplete_and_malformed_files(
@@ -93,3 +143,13 @@ def test_cli_rejects_incomplete_and_malformed_files(
     assert "less_than_24h" in json.loads(capsys.readouterr().out)["blockers"]
     path.write_text("{}", encoding="utf-8")
     assert main([str(path)]) == 2
+
+
+def test_a_disappearing_check_is_not_a_recovery() -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    samples[1] = _backlog(samples[1], "toolchain", 1)
+    samples[2] = replace(samples[2], domains=tuple(
+        replace(row, last_ok_at=samples[1].now) if row.domain == "toolchain" else row
+        for row in samples[2].domains
+    ))
+    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["unconfirmed_recovery:toolchain"]

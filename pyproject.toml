@@ -42,11 +42,14 @@ lookout = "lookout.cli:main"
 
 [dependency-groups]
 contracts = ["schemathesis>=4.10,<5"]
-dev = [
+native = [
     "djlint>=1.36",
     "hypothesis>=6.115",
-    "pyright>=1.1.390",
     "pytest>=8.3",
+]
+dev = [
+    {include-group = "native"},
+    "pyright>=1.1.390",
     # Keep cyclomatic complexity at 15 or below per function.
     "radon>=6.0",
     "reuse[charset-normalizer]>=5.0",

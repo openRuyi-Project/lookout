@@ -26,10 +26,10 @@ Tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777
 Memory=8g
 PidsLimit=512
 LogDriver=journald
-Exec=/opt/venv/bin/lookout monitor --catalog-dir /app/catalog/openruyi --overlay /config/web.toml --stream creek --check %i --max-requests 100 --max-seconds 30
+Exec=/opt/venv/bin/lookout monitor --catalog-dir /app/catalog/openruyi --overlay /config/web.toml --stream creek --check %i --max-requests @REQUESTS@ --max-seconds @SECONDS@
 
 [Service]
 Type=oneshot
 SuccessExitStatus=75
-TimeoutStartSec=120
+TimeoutStartSec=@TIMEOUT@
 TimeoutStopSec=30

@@ -12,7 +12,7 @@ Description=openRuyi Lookout NextGen bounded %i release checks
 OnCalendar=*-*-* *:@SLOT@:15 UTC
 RandomizedDelaySec=5s
 AccuracySec=1s
-Unit=lookout-ng-monitor@%i.service
+Unit=lookout-ng-monitor-%i.service
 
 [Install]
 WantedBy=timers.target

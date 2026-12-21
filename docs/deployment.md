@@ -12,7 +12,7 @@ Deploy Lookout NextGen as systemd-managed Rootless Podman containers via Quadlet
 
 ## 1. Prepare the Account and Host Directories
 
-Run all commands as a dedicated non-root Linux service user, never as root. Verify rootless Podman, subordinate UID/GID ranges, and [user manager linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) before enabling unattended timers:
+Run all commands as a dedicated non-root Linux service user, never as root. Require `Linger=yes` and one verified post-logout tick for the chosen service account before relying on unattended operation, including on Debian/Ubuntu. Verify rootless Podman, subordinate UID/GID ranges, and [user manager linger](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) before enabling unattended timers:
 
 ```sh
 set -eu
@@ -88,6 +88,35 @@ printf '%s %s\n' "$REV" "$IMAGE" > "$ROOT/build-$REV.txt"
 podman run --pull=never --rm --network=none "$IMAGE" cat /app/rpm-manifest.txt > "$INPUTS/$IMAGE.rpms"
 sha256sum "$INPUTS/runtime.lock" "$INPUTS/$IMAGE.rpms"
 ```
+
+**Linux native gate.** A host pytest run is diagnostic only. Gate the same
+candidate ID in a read-only, offline container with no configuration, tokens
+or database mounted. Keep test dependencies in the disposable archive, not
+in the shipped image. Freeze the native test group against the runtime lock once;
+never reuse a host virtual environment. Do not run this from a checkout.
+
+```sh
+set -euo pipefail
+if [[ ! -f "$INPUTS/native.lock" ]]; then
+  (cd "$BUILD" && uv pip compile --group native --python-version 3.15 --generate-hashes \
+    --constraints runtime.lock -o "$INPUTS/native.lock")
+fi
+sha256sum "$INPUTS/native.lock"
+# Install on the matching Linux architecture. Do not merge with an older test tree.
+mkdir "$BUILD/.gate-deps"
+uv pip install --require-hashes --only-binary :all: --python-version 3.15 \
+  --target "$BUILD/.gate-deps" -r "$INPUTS/native.lock"
+bash "$BUILD/scripts/native_gate.sh" "$IMAGE" 2>&1 | tee "$INPUTS/$IMAGE.native.log"
+```
+
+Require zero failures **and zero skips**, including the real RPM macro,
+Landlock and seccomp checks. Before loading test-only dependencies the gate
+imports the installed CLI and Web app and matches shipped modules, nvchecker
+plugins, catalog, preflight and reconciliation scripts against the archive.
+Only the test container needs executable scratch space for Git and nvchecker
+fixtures. Do not change the service units for the tests. Missing wheels, missing runtime
+macros or insufficient kernel support block that candidate; do not satisfy
+the gate by installing rpm-build only on the host.
 
 Run P1.1 preflight inside an ephemeral container with the exact confinement flags of the collector service before starting the first writer:
 
@@ -251,13 +280,30 @@ the trial's full collector. Render for inspection only:
 ```sh
 test -f "$ROOT/exp-monitors/data/lookout.sqlite3"
 test -f "$ROOT/exp-monitors/config/web.toml"
-sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|@MONITOR_ROOT@|$ROOT/exp-monitors|g" \
-  "$BUILD/deploy/optional/lookout-ng-monitor@.container" > "$BUILD/lookout-ng-monitor@.container"
+STAGE="$BUILD/monitor-units"
+bash "$BUILD/deploy/optional/render-monitors.sh" "$IMAGE" "$ROOT/exp-monitors" "$STAGE"
+for unit in "$STAGE"/*.timer; do
+  systemd-analyze calendar "$(sed -n 's/^OnCalendar=//p' "$unit")"
+done
+sha256sum "$STAGE"/*
 ```
 
-After review, install the rendered container template in the user Quadlet
-directory. Verify with Quadlet dry-run. Exercise each **service** manually
-first, e.g. `lookout-ng-monitor@registry.service`. Use the stream's published
+The table in `deploy/optional/render-monitors.sh` is the single source of
+UTC slots and per-check caps. It preserves the previous fallback (100 requests,
+30 seconds), not unverified values from host drop-ins. Before a switch,
+record each effective `ExecStart` and all overrides. Promote measured values
+into the table only after at least 12 hours of stable shadow measurements;
+review schedule overlap and rerender the committed revision. The service
+timeout reserves 90 seconds beyond its HTTP budget.
+
+The renderer produces concrete `lookout-ng-monitor-<scope>` names so old
+`lookout-ng-monitor@<scope>.container.d/budget.conf` files cannot override
+them. Stop and disable the old instance timers before installing replacements;
+archive their units and drop-ins to avoid duplicate writers. Do not install
+the templates themselves. Install only approved rendered `.container` files
+in the user Quadlet directory, dry-run, reload and compare the generated
+`ExecStart` and timeouts against staging. Exercise each service manually,
+e.g. `lookout-ng-monitor-registry.service`. Use the stream's published
 catalog, not a separate trial DB, when preparing a full shadow window.
 Check request counts, warm replay, expired
 inputs and writer contention. Exit 75 skips an occupied writer; 1 requires
@@ -266,27 +312,10 @@ fit the cache lifetime and provider quota: if progress stalls, narrow the
 selection or adjust the measured budget, not the correctness checks.
 
 The default three timers do **not** renew optional checks. After approval
-for a specific DB, render a separate timer for each reviewed instance.
-Use the same image, data directory and effective catalog across these units.
-The example above points at a disposable **experiment**, not the shadow DB.
-Never mount the production data directory. Render to staging only:
-
-```sh
-for pair in eol:00/10 kev:01/10 security:02/10 registry:03/10 \
-            github:04/5 license:06/10 ecosystems:07/10; do
-  check=${pair%:*}
-  slot=${pair#*:}
-  systemd-analyze calendar "*-*-* *:$slot:15 UTC"
-  sed "s|@SLOT@|$slot|" "$BUILD/deploy/optional/lookout-ng-monitor@.timer" \
-    > "$BUILD/lookout-ng-monitor@$check.timer"
-done
-```
-
-Install the rendered instances (not the timer template) in the user systemd
+for a specific DB, install only its matching rendered timers in the user systemd
 directory. Check the next firings before enabling any. These [calendar
 slots](https://man7.org/linux/man-pages/man7/systemd.time.7.html) repeat every
-ten minutes (five for GitHub so an interrupted scan can resume before the
-ten-minute issue cache expires), leave headroom around each 30-second HTTP
+ten minutes (five for registry refresh slots and GitHub pagination), leave headroom around the default 30-second HTTP
 budget and refresh EOL just after UTC midnight. They are not lock reservations. Review exit codes
 and completed JSON reports: exit 75 is a skipped tick even if systemd treats it
 as success. Stop optional timers and OBS if full collection stops. Do not
@@ -303,7 +332,7 @@ TRIAL="$ROOT/exp-monitors"
 unit=lookout-ng-repocheck
 sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|@MONITOR_ROOT@|$TRIAL|g"   "$BUILD/deploy/optional/$unit.container" > "$BUILD/$unit.container"
 cp "$BUILD/deploy/optional/$unit.timer" "$BUILD/$unit.timer"
-systemd-analyze calendar '*-*-* 00,06,12,18:08:15 UTC'
+systemd-analyze calendar '*-*-* 00,06,12,18:05:15 UTC'
 loginctl show-user "$USER" -p Linger
 ```
 
@@ -323,7 +352,7 @@ Record the actual image IDs of the running Web and writer units, full preflight,
 catalog digest, stream fingerprint and raw reports under one candidate directory.
 Restart the window after a change. Record a raw `/api/v1/status?stream=creek`
 JSON file every two minutes for at least 24 hours, in UTC timestamp order.
-Keep the first and last samples fresh. Review in a project environment on the
+Review the ordered samples in a project environment on the
 **analysis** machine (not the service container):
 
 ```sh
@@ -333,9 +362,26 @@ PYTHONPATH="$PWD/src:$PWD" .venv/bin/python scripts/shadow_soak.py \
 
 Exit 2 means invalid input. Exit 1 lists blockers, including gaps over five
 minutes, changed rules, revision regression, missing domains, a domain with
-no renewed success, or stale/incomplete SPEC or OBS coverage. Any other stale
-observations must recover within 15 minutes of the last fresh sample. No
-package errors are accepted by default: pass `--max-error-packages N` only
+no renewed success, inconsistent counts or a stale final sample. Recovery
+is measured separately, including the interval from the last fresh sample
+through the first clean one. Clearing a backlog without a newer successful
+check is not recovery. These are acceptance limits, not cache leases.
+
+| Checks | Required freshness |
+| --- | --- |
+| rpm_spec, obs_build, requires | Every package checked and zero stale at every sample. |
+| security, eol | Start clean. Recover within 15 minutes. |
+| upstream_version, upstream_requirements | Recover within 45 minutes. |
+| github | Recover within 75 minutes, including quota waits. |
+| yanked, toolchain, license, ecosystem_requires | Recover within 90 minutes. While behind, set a new low for stale count with a newer successful check at least every 30 minutes. |
+
+For an allowed initial backlog the clock starts at the first sample. Aggregate
+progress does not prove that an individual key advanced. Check the actual
+successful requests per tick and overdue keys separately; e.g. 2,000 distinct
+six-hour resources require at least 28 renewals per five-minute tick on average,
+even before early refresh, retries and skipped ticks.
+
+No package errors are accepted by default: pass `--max-error-packages N` only
 for a documented, reviewed baseline and verify the error identities separately.
 Check `min_active` against expected per-domain coverage; most release checks
 apply to subsets. Keep the original files: the gate cannot see between samples.

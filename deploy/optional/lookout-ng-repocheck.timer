@@ -8,7 +8,7 @@
 Description=Refresh openRuyi Creek RPM metadata within its 24-hour lease
 
 [Timer]
-OnCalendar=*-*-* 00,06,12,18:08:15 UTC
+OnCalendar=*-*-* 00,06,12,18:05:15 UTC
 Persistent=true
 RandomizedDelaySec=30s
 AccuracySec=1s
