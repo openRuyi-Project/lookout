@@ -214,6 +214,7 @@ class RawSpecCapability:
     capability_name: str
     relation: RawCapRelation
     version_constraint: str | None = None
+    owners: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,7 +531,18 @@ def _parse_numbered_files(raw_list: object) -> tuple[NumberedSpecFile, ...]:
     return tuple(items)
 
 
-def _parse_raw_capabilities(raw_list: object) -> tuple[RawSpecCapability, ...]:
+def _runtime_owners(raw: object, binaries: set[str | None]) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        raise ValueError("invalid runtime owners")
+    names = cast(list[object], raw)
+    if not all(isinstance(n, str) and n and n in binaries for n in names):
+        raise ValueError("unknown binary in runtime owners")
+    return tuple(cast(list[str], names))
+
+
+def _parse_raw_capabilities(
+    raw_list: object, binaries: set[str | None]
+) -> tuple[RawSpecCapability, ...]:
     if not isinstance(raw_list, list):
         raise ValueError("invalid capabilities list")
     entries = cast(list[object], raw_list)
@@ -556,6 +568,11 @@ def _parse_raw_capabilities(raw_list: object) -> tuple[RawSpecCapability, ...]:
                 capability_name=name.strip(),
                 relation=cast(RawCapRelation, rel),
                 version_constraint=vc.strip() if isinstance(vc, str) and vc.strip() else None,
+                owners=(
+                    _runtime_owners(row["owners"], binaries if rel == "requires_run" else set())
+                    if "owners" in row
+                    else ()
+                ),
             )
         )
     return tuple(caps)
@@ -614,10 +631,11 @@ def _decode_profile_prototype(
         return TargetSpecNotApplicable(target_id="", architecture=expected_arch), rpm_ver
 
     check_state, excerpt, subpackages = _validate_profile_check_and_subs(raw_prof)
+    rpm_name = _opt_str(raw_prof, "name")
     proto = TargetSpecEvaluation(
         target_id="",
         architecture=expected_arch,
-        name=_opt_str(raw_prof, "name"),
+        name=rpm_name,
         version=_opt_str(raw_prof, "version"),
         release=_opt_str(raw_prof, "release"),
         summary=_opt_str(raw_prof, "summary"),
@@ -629,7 +647,9 @@ def _decode_profile_prototype(
         sources=_parse_numbered_files(raw_prof.get("sources")),
         patches=_parse_numbered_files(raw_prof.get("patches")),
         subpackages=subpackages,
-        capabilities=_parse_raw_capabilities(raw_prof.get("capabilities")),
+        capabilities=_parse_raw_capabilities(
+            raw_prof.get("capabilities"), {rpm_name, *subpackages}
+        ),
         check_state=check_state,
         check_excerpt=excerpt,
     )

@@ -12,6 +12,9 @@ from types import MappingProxyType
 
 import pytest
 
+from lookout.domains.monitoring.inventory import load_inventory
+from lookout.domains.requires.collector import collect_stream_requires
+from lookout.domains.rpm_spec.models import current_source_identity
 from lookout.kernel import (
     EMPTY_FILTERS,
     ObservationWrite,
@@ -264,6 +267,51 @@ def test_changelog_depth_changes_the_fact_but_poll_intervals_do_not(spec_env: Sp
     assert spec_env.collect(now=102).evaluated_packages == 0
 
 
+def test_directory_owns_observation_and_binaries_own_runtime_requirements(
+    spec_env: SpecTestEnv,
+) -> None:
+    key, rpm = "openjdk-21", "java-21-openjdk"
+    deps = [
+        {
+            "name": "lib",
+            "relation": "requires_run",
+            "version_constraint": constraint,
+            "owners": owners,
+        }
+        for constraint, owners in ((">= 2", ["gui", "tools"]), (">= 3", [rpm]))
+    ]
+    spec_env.write_spec(
+        key,
+        {
+            "default": {
+                "name": rpm,
+                "version": "21",
+                "subpackages": ["gui", "tools"],
+                "capabilities": deps,
+            }
+        },
+    )
+    head = spec_env.commit("Package key differs from RPM Name")
+    spec_env.collect(now=100)
+    fact = spec_env.fact(key)
+    assert (fact.name, fact.rpm_name) == (key, rpm)
+    for target in fact.targets.values():
+        assert target.requires_run_count == 2
+        assert target.owners_for("lib", ">= 2") == ("gui", "tools")
+        assert target.owners_for("lib", ">= 3") == (rpm,)
+        assert not target.owners_for("lib", None)
+    assert len(spec_env.capability_targets(key)) == 2 * len(fact.targets)
+
+    raw = spec_env.obs_row(key)["fact_json"]
+    for name, commit in ((key, head), (rpm, head), (key, "f" * 40)):
+        source = current_source_identity(raw, name=name, spec_commit=commit, packaged_version="21")
+        assert (source is not None) == (name == key and commit == head)
+    inventory = load_inventory(spec_env.writer, spec_env.catalog, "creek", now=101)
+    assert inventory.entries[key].subject.rpm_version == "21"
+    report = collect_stream_requires(spec_env.writer, spec_env.catalog, "creek", now=101)
+    assert report.unmet_packages == 1  # Seen and evaluated, not an orphaned SPEC.
+
+
 def test_disagreeing_target_versions_are_order_independent(spec_env: SpecTestEnv) -> None:
     fwd_creek = replace(spec_env.shipped_catalog.streams["creek"], spec_macro_packages=())
     rev_targets = MappingProxyType(dict(reversed(list(fwd_creek.targets.items()))))
@@ -275,7 +323,7 @@ def test_disagreeing_target_versions_are_order_independent(spec_env: SpecTestEnv
         {
             "by_arch": {
                 "riscv64": {"name": "splitver", "version": "3.5.1", "release": "1"},
-                "x86_64": {"name": "splitver", "version": "3.4.9", "release": "1"},
+                "x86_64": {"name": "splitver-native", "version": "3.4.9", "release": "1"},
             }
         },
     )
@@ -288,6 +336,8 @@ def test_disagreeing_target_versions_are_order_independent(spec_env: SpecTestEnv
         assert spec_env.pkg_row("splitver", stream_id=sid)["packaged_version"] is None
         fact = spec_env.fact("splitver", stream_id=sid)
         assert fact.version is None
+        assert fact.name == "splitver" and fact.rpm_name is None
+        assert fact.targets["x86_64"].rpm_name == "splitver-native"
         assert fact.targets["rva23"].version == "3.5.1"
         assert fact.targets["x86_64"].version == "3.4.9"
 

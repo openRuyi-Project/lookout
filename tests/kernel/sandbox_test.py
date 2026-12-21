@@ -519,6 +519,7 @@ Source0:        https://example.invalid/sample-%{version}.tar.gz
 Patch0:         CVE-2026-1111.patch
 BuildRequires:  cmake >= 3.24
 %include %{_sourcedir}/extra-deps.inc
+Requires:       shared-cap
 %ifarch riscv64
 Requires:       glibc >= 2.38
 %else
@@ -528,6 +529,7 @@ Requires:       glibc >= 2.34
 %package devel
 Summary:        Development headers
 Requires:       sample = %{version}
+Requires:       shared-cap
 
 %description
 Native confined fixture.
@@ -574,9 +576,12 @@ ctest --output-on-failure
         assert ok_rv23.capabilities is ok_rv20.capabilities
         assert RawSpecCapability("cmake", "requires_build", ">= 3.24") in ok_rv23.capabilities
         assert RawSpecCapability("ninja", "requires_build", None) in ok_rv23.capabilities
-        assert RawSpecCapability("glibc", "requires_run", ">= 2.38") in ok_rv23.capabilities
-        assert RawSpecCapability("glibc", "requires_run", ">= 2.34") in ok_x86.capabilities
-        assert RawSpecCapability("glibc", "requires_run", ">= 2.38") not in ok_x86.capabilities
+        riscv = RawSpecCapability("glibc", "requires_run", ">= 2.38", ("sample",))
+        x86_dep = RawSpecCapability("glibc", "requires_run", ">= 2.34", ("sample",))
+        assert riscv in ok_rv23.capabilities
+        assert x86_dep in ok_x86.capabilities and riscv not in ok_x86.capabilities
+        shared = [cap for cap in ok_rv23.capabilities if cap.capability_name == "shared-cap"]
+        assert [cap.owners for cap in shared] == [("sample", "sample-devel")]
 
         # 2. Partial failure in forward and reverse target orders on the same confined worker:
         #    x86_64 failing first must never poison subsequent riscv64 evaluation!

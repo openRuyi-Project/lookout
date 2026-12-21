@@ -129,14 +129,18 @@ def _extract_preamble_buildsystem(expanded_spec: str) -> str | None:
     return None
 
 
+# Deduplicate the graph edge, not its declaring binary headers.
+type _HeaderDeps = dict[tuple[str, str, str | None], set[str]]
+
+
 def _append_hdr_deps(
     hdr: Any,
     relation: str,
     name_tag: int,
     ver_tag: int,
     flag_tag: int,
-    items: list[dict[str, str | None]],
-    seen: set[tuple[str, str, str | None]],
+    items: _HeaderDeps,
+    owner: str | None = None,
 ) -> None:
     names: list[object] = list(cast(list[object], hdr[name_tag] or ()))
     versions: list[object] = list(cast(list[object], hdr[ver_tag] or ()))
@@ -149,16 +153,9 @@ def _append_hdr_deps(
         op = _DEP_OPERATORS.get(flag_bits & 0x0E)
         ver = _decode_rpm_tag(raw_ver)
         constraint = f"{op} {ver}" if (op and ver) else None
-        dedup_key = (cap_name, relation, constraint)
-        if dedup_key not in seen:
-            seen.add(dedup_key)
-            items.append(
-                {
-                    "name": cap_name,
-                    "relation": relation,
-                    "version_constraint": constraint,
-                }
-            )
+        owners = items.setdefault((cap_name, relation, constraint), set())
+        if owner:
+            owners.add(owner)
 
 
 def _parse_librpm_spec(rpm_mod: Any, spec_file: Path) -> Any | None:
@@ -225,8 +222,7 @@ def _eval_librpm_profile(
         check_state, check_excerpt = _classify_check_section(getattr(parsed, "check", None))
         sources, patches = _extract_spec_files(parsed, rpm_mod)
 
-        caps: list[dict[str, str | None]] = []
-        seen_caps: set[tuple[str, str, str | None]] = set()
+        caps: _HeaderDeps = {}
         _append_hdr_deps(
             src_hdr,
             "requires_build",
@@ -234,7 +230,6 @@ def _eval_librpm_profile(
             rpm_mod.RPMTAG_REQUIREVERSION,
             rpm_mod.RPMTAG_REQUIREFLAGS,
             caps,
-            seen_caps,
         )
         subpackages: list[str] = []
         for bin_pkg in getattr(parsed, "packages", ()):
@@ -249,7 +244,6 @@ def _eval_librpm_profile(
                 rpm_mod.RPMTAG_PROVIDEVERSION,
                 rpm_mod.RPMTAG_PROVIDEFLAGS,
                 caps,
-                seen_caps,
             )
             _append_hdr_deps(
                 bin_hdr,
@@ -258,7 +252,7 @@ def _eval_librpm_profile(
                 rpm_mod.RPMTAG_REQUIREVERSION,
                 rpm_mod.RPMTAG_REQUIREFLAGS,
                 caps,
-                seen_caps,
+                sub_name,
             )
 
         go_mod = (
@@ -282,7 +276,15 @@ def _eval_librpm_profile(
             "sources": sources,
             "patches": patches,
             "subpackages": subpackages,
-            "capabilities": caps,
+            "capabilities": [
+                {
+                    "name": name,
+                    "relation": rel,
+                    "version_constraint": vc,
+                    **({"owners": sorted(owners)} if owners else {}),
+                }
+                for (name, rel, vc), owners in caps.items()
+            ],
             "check_state": check_state,
             "check_excerpt": check_excerpt,
         }

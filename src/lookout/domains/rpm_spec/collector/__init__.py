@@ -77,7 +77,7 @@ from lookout.kernel.sandbox import (
     TargetSpecNotApplicable,
 )
 
-SPEC_COLLECTOR_VERSION: Final[int] = 2
+SPEC_COLLECTOR_VERSION: Final[int] = 3
 _MAX_CHANGELOG_PATHSPECS: Final[int] = 256
 _BOOTSTRAP_CHECK_STUB_RE: Final[re.Pattern[bytes]] = re.compile(
     rb"(?m)^(%buildsystem_\w+_check\([^\n)]*\)[ \t]+)%nil[ \t]*$"
@@ -620,6 +620,12 @@ def _summarize_target_outcomes(
                 target_id=tid,
                 architecture=outcome.architecture,
                 status="ok",
+                rpm_name=outcome.name,
+                runtime_owners=tuple(
+                    (cap.capability_name, cap.version_constraint, cap.owners)
+                    for cap in outcome.capabilities
+                    if cap.owners
+                ),
                 version=outcome.version,
                 release=outcome.release,
                 buildsystem=outcome.buildsystem,
@@ -695,7 +701,8 @@ def _build_spec_fact_and_caps(
         spec_path=f"SPECS/{item.cand.name}/{item.cand.tree.spec_entry.rel_path}",
         spec_sha256=item.spec_sha256,
         spec_commit=run.head_commit,
-        name=_consensus_str(evals, lambda o: o.name) or item.cand.name,
+        # The Git directory owns the observation. RPM Name is target-scoped evidence.
+        name=item.cand.name,
         version=_consensus_str(evals, lambda o: o.version),
         release=_consensus_str(evals, lambda o: o.release),
         summary=_consensus_str(evals, lambda o: o.summary),

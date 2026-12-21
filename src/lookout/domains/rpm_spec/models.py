@@ -180,6 +180,9 @@ class DisabledCheck:
             raise ValueError("invalid disabled_by evidence")
 
 
+type RuntimeOwners = tuple[tuple[str, str | None, tuple[str, ...]], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class TargetSpecSummary:
     """Per-target SPEC evaluation outcome persisted inside SpecFact.targets."""
@@ -199,12 +202,30 @@ class TargetSpecSummary:
     requires_run_count: int = 0
     error: str | None = None
     disabled_by: DisabledCheck | None = None
+    rpm_name: str | None = None
+    runtime_owners: RuntimeOwners = ()
+
+    def owners_for(self, capability_name: str, version_constraint: str | None) -> tuple[str, ...]:
+        """Return the binary headers that declared this exact runtime requirement."""
+        for name, constraint, owners in self.runtime_owners:
+            if name == capability_name and constraint == version_constraint:
+                return owners
+        return ()
 
     def __post_init__(self) -> None:
         if self.disabled_by and (
             self.status != "ok" or self.check_state not in ("absent", "empty", "comments")
         ):
             raise ValueError("disabled_by requires a successfully evaluated inactive %check")
+        if self.rpm_name is not None and (not self.rpm_name or self.status != "ok"):
+            raise ValueError("RPM Name requires a successful target")
+        if self.runtime_owners:
+            binaries = {self.rpm_name, *self.subpackages}
+            if not self.rpm_name or any(
+                not cap or not owners or not binaries.issuperset(owners)
+                for cap, _, owners in self.runtime_owners
+            ):
+                raise ValueError("invalid runtime requirement owner")
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +253,12 @@ class SpecFact:
     bundled_provides: tuple[str, ...]
     targets: Mapping[str, TargetSpecSummary]
     changelog: tuple[SpecChangelogEntry, ...] | None = ()
+
+    @property
+    def rpm_name(self) -> str | None:
+        """Only a consensus of successful headers can identify a source RPM."""
+        names = {t.rpm_name for t in self.targets.values() if t.status == "ok"}
+        return names.pop() if len(names) == 1 else None
 
     @property
     def cve_ids(self) -> tuple[str, ...]:
@@ -265,6 +292,7 @@ class _TargetOutcome(TypedDict):
     architecture: str
     status: SpecTargetStatus
     error: NotRequired[str | None]
+    rpm_name: NotRequired[str | None]
 
 
 class SpecOutcomes(TypedDict):
@@ -272,6 +300,7 @@ class SpecOutcomes(TypedDict):
 
     name: str
     spec_commit: str
+    version: NotRequired[str | None]
     targets: dict[str, _TargetOutcome]
 
 
@@ -400,6 +429,8 @@ def _decode_target_summary(tid: str, raw: object) -> TargetSpecSummary:
         requires_build_count=_req_nonneg_int(d, "requires_build_count"),
         requires_run_count=_req_nonneg_int(d, "requires_run_count"),
         error=_opt_str(d, "error"),
+        rpm_name=_opt_str(d, "rpm_name"),
+        runtime_owners=json_adapter(RuntimeOwners).validate_python(d.get("runtime_owners", [])),
     )
 
 

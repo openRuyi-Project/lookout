@@ -198,6 +198,21 @@ def test_source_projection_checks_refs_but_does_not_validate_unrelated_fields() 
         assert error.value.__context__ is None
 
 
+def test_older_spec_facts_do_not_invent_binary_or_source_identities() -> None:
+    data = json.loads(encode_spec_fact(_sample_spec_fact()))
+    for target in data["targets"].values():
+        del target["rpm_name"], target["runtime_owners"]
+    legacy = decode_spec_fact(json.dumps(data))
+    assert legacy.rpm_name is None
+    assert not legacy.targets["rva23"].owners_for("lib", None)
+
+    data["targets"]["rva23"].update(
+        rpm_name="openssl", runtime_owners=[["lib", None, ["unrelated-binary"]]]
+    )
+    with pytest.raises(ValueError, match="invalid runtime requirement owner"):
+        decode_spec_fact(json.dumps(data))
+
+
 def test_target_identity_mismatch_and_nonfinite_json_are_rejected() -> None:
     tampered = json.loads(encode_spec_fact(_sample_spec_fact()))
     tampered["targets"]["rva23"]["target_id"] = "x86_64"
