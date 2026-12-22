@@ -8,8 +8,11 @@
 
 import argparse
 import json
+import re
+import sqlite3
 import sys
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -17,6 +20,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, TypeAdapter
 
+from lookout.kernel import StorageError, open_reader, read_meta_state, read_tx
+from lookout.kernel.query import PackageQuery
 from lookout.web.status import DomainStatus, StatusView
 
 _STATUS = TypeAdapter(StatusView)
@@ -242,10 +247,92 @@ def assess(
     }
 
 
+class _Counts(BaseModel):
+    compared: int
+    matched: int
+    different: int
+    not_comparable: int
+
+
+class _Comparison(BaseModel):
+    stream_id: str
+    ng_revision: int
+    ng_head: str
+    ng_catalog_digest: str
+    ng_stream_fingerprint: str
+    ng_sampled_at: int
+    ng_total: int
+    legacy_total: int
+    legacy: dict[str, Any]
+    only_in_legacy: list[str]
+    only_in_ng: list[str]
+    target_coord_mismatches: list[str]
+    dimensions: dict[str, _Counts]
+
+    def issues(self, last: StatusView) -> set[str]:
+        issues: set[str] = set()
+        if (
+            (self.stream_id, self.ng_revision, self.ng_head, self.ng_catalog_digest,
+             self.ng_stream_fingerprint, self.ng_total)
+            != (last.stream_id, last.revision, last.git_head_commit, last.catalog_digest,
+                last.stream_fingerprint, last.total)
+            or self.legacy.get("head") != last.git_head_commit
+            or abs(self.ng_sampled_at - last.now) > 300
+        ):
+            issues.add("comparison_snapshot_mismatch")
+        if (self.legacy_total != self.ng_total or self.only_in_legacy or self.only_in_ng
+                or self.target_coord_mismatches):
+            issues.add("comparison_scope_mismatch")
+        for key in ("spec_version", "obs_target", "upstream_version"):
+            row = self.dimensions.get(key)
+            if not row or row.compared <= 0 or row.compared != row.matched + row.different:
+                issues.add(f"missing_comparison:{key}")
+        return issues
+
+
+def _restored(path: Path, last: StatusView) -> bool:
+    with closing(open_reader(path)) as db, read_tx(db):
+        meta = read_meta_state(db)
+        row = db.execute(
+            "SELECT git_head_commit, spec_catalog_digest, stream_fingerprint "
+            "FROM streams WHERE stream_id = ?", (last.stream_id,),
+        ).fetchone()
+        return (
+            row is not None
+            and tuple(row) == (last.git_head_commit, last.catalog_digest, last.stream_fingerprint)
+            and (meta.revision, meta.catalog_digest, meta.dirty_count)
+            == (last.revision, last.catalog_digest, 0)
+            and [r[0] for r in db.execute("PRAGMA integrity_check")] == ["ok"]
+            and db.execute("PRAGMA foreign_key_check").fetchone() is None
+            and len(PackageQuery(last.stream_id).worklist(db, last.now)) == last.total
+        )
+
+
+def _closure(directory: Path, last: StatusView) -> tuple[set[str], dict[str, Any]]:
+    # Revision is a database clock, not the identity of the executable serving it.
+    revision, image = (directory / "candidate.txt").read_text(encoding="ascii").split()
+    if not re.fullmatch("[0-9a-f]{40}", revision) or not re.fullmatch("[0-9a-f]{64}", image):
+        raise ValueError("invalid candidate")
+    report = _Comparison.model_validate_json(
+        (directory / "comparison.json").read_bytes(), strict=True,
+    )
+    issues = report.issues(last)
+    running = (directory / "web-image.txt").read_text(encoding="ascii").strip()
+    if running.removeprefix("sha256:") != image:
+        issues.add("candidate_image_mismatch")
+    if not _restored(directory / "restored.sqlite3", last):
+        issues.add("restored_snapshot_mismatch")
+    return issues, {
+        "source": revision, "image": image, "revision": last.revision,
+        "dimensions": {key: row.model_dump() for key, row in report.dimensions.items()},
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", type=Path, help="Full preflight JSON; required to pass")
     parser.add_argument("--github-runs", type=Path, help="GitHub monitor JSONL; required to pass")
+    parser.add_argument("--closure", type=Path, help="Check final image, comparison and restore")
     parser.add_argument("--max-error-packages", type=int, default=0)
     parser.add_argument("samples", nargs="+", type=Path, help="Status JSON files in time order")
     args = parser.parse_args(argv)
@@ -261,10 +348,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.github_runs:
             with args.github_runs.open("rb") as lines:
                 runs = [GitHubRun.model_validate_json(line, strict=True) for line in lines]
-    except OSError, ValueError:
-        print("Invalid or unreadable preflight/status/GitHub input", file=sys.stderr)
+        result = assess(samples, preflight, args.max_error_packages, runs)
+        if args.closure:
+            issues, result["closure"] = _closure(args.closure, samples[-1])
+            result["blockers"] = sorted(issues.union(result["blockers"]))
+    except OSError, ValueError, sqlite3.Error, StorageError:
+        print("Invalid or unreadable preflight/status/GitHub/closure input", file=sys.stderr)
         return 2
-    result = assess(samples, preflight, args.max_error_packages, runs)
     print(json.dumps(result))
     return int(bool(result["blockers"]))
 

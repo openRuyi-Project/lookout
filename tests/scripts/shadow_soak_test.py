@@ -7,13 +7,25 @@
 """A status window can reject a release but never approve a switch."""
 
 import json
+from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
+from lookout.config import ResolvedCatalog
+from lookout.kernel import (
+    PackageSourceWrite,
+    SpecInventory,
+    backup_database,
+    commit_package_batch,
+    open_writer,
+    read_meta_state,
+    sync_catalog_streams,
+)
 from lookout.kernel.projection import MONITOR_DOMAINS
 from lookout.web.status import DomainStatus, StatusView
+from scripts.shadow_reconcile import Comparison
 from scripts.shadow_soak import GitHubRun, Preflight, assess, main
 
 _PREFLIGHT = Preflight.model_validate({
@@ -203,3 +215,56 @@ def test_a_disappearing_check_is_not_a_recovery(end: int) -> None:
         for row in samples[end].domains
     ))
     assert assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"] == ["unconfirmed_recovery:toolchain"]
+
+
+def test_closure_requires_the_served_image_and_one_quiet_snapshot(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path
+    source = root / "source.db"
+    head, image = "a" * 40, "b" * 64
+    names = frozenset(("alpha", "bravo"))
+    with closing(open_writer(source, now=100)) as db:
+        sync_catalog_streams(db, fixture_catalog, now=100)
+        commit_package_batch(
+            db, sources=[PackageSourceWrite("creek", name) for name in names],
+            publication=SpecInventory("creek", fixture_catalog, None, head, names), now=100,
+        )
+        meta = read_meta_state(db)
+    backup_database(source, root / "restored.sqlite3")
+    (root / "candidate.txt").write_text(f"{'c' * 40} {image}\n", encoding="ascii")
+    web = root / "web-image.txt"
+    web.write_text(f"sha256:{image}\n", encoding="ascii")
+    stream = fixture_catalog.streams["creek"].fingerprint
+    status = replace(
+        _status(90000), revision=meta.revision, git_head_commit=head,
+        catalog_digest=meta.catalog_digest, stream_fingerprint=stream,
+    )
+    sample = root / "status.json"
+    sample.write_bytes(json.dumps(asdict(status)).encode())
+    counts = Comparison(matched=2).summary()
+    report = dict(
+        stream_id="creek", ng_revision=meta.revision, ng_head=head, legacy={"head": head},
+        ng_catalog_digest=meta.catalog_digest, ng_stream_fingerprint=stream, ng_sampled_at=90000,
+        ng_total=2, legacy_total=2, only_in_legacy=[], only_in_ng=[], target_coord_mismatches=[],
+        dimensions=dict.fromkeys(("spec_version", "obs_target", "upstream_version"), counts),
+    )
+    comparison = root / "comparison.json"
+    comparison.write_bytes(json.dumps(report).encode())
+    args = ["--closure", str(root), str(sample)]
+    # A valid restore never waives the missing 24-hour history.
+    assert main(args) == 1
+    good = json.loads(capsys.readouterr().out)
+    assert good["closure"]["image"] == image
+    assert good["blockers"] == assess([status], None, 0)["blockers"]
+
+    web.write_text("d" * 64, encoding="ascii")
+    sample.write_bytes(json.dumps(asdict(replace(status, revision=meta.revision + 1))).encode())
+    comparison.write_bytes(json.dumps({**report, "only_in_ng": ["bravo"]}).encode())
+    assert main(args) == 1
+    assert {
+        "comparison_snapshot_mismatch", "restored_snapshot_mismatch",
+        "comparison_scope_mismatch", "candidate_image_mismatch",
+    } <= set(json.loads(capsys.readouterr().out)["blockers"])
+    comparison.unlink()
+    assert main(args) == 2

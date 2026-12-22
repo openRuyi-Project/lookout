@@ -683,6 +683,7 @@ def reconcile_snapshots(old: Snapshot, ng: Snapshot, fetch_detail: Callable[[str
         "ng_revision": ng.meta["revision"],
         "ng_head": head,
         "ng_catalog_digest": ng.meta.get("catalog_digest"),
+        "ng_stream_fingerprint": ng.meta.get("stream_fingerprint"),
         "source_basis": dict(basis),
         "legacy_total": len(old.packages),
         "ng_total": len(ng.packages),
