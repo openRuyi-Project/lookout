@@ -94,7 +94,7 @@ are rejected before opening credential files.
 
 ### Independent Overlay Tasks and Merge Rules
 
-`lookout.toml` accepts four optional top-level tables (`[runtime]`, `[streams]`, `[versions]`, and `[packages]`).
+`lookout.toml` accepts five optional top-level tables (`[runtime]`, `[streams]`, `[versions]`, `[packages]`, and `[dependencies]`).
 Include only the sections that match your operational task:
 
 ```toml
@@ -140,7 +140,7 @@ A Web refresh does not run collection or schedule work.
 ### Atomicity Boundaries
 
 * **Single file**: Write each update to a temporary file in the same directory, then atomically replace the destination file.
-* **Hot catalog directory**: Lookout opens `streams.toml`, `versions.toml`, and `packages.toml` through separate path reads. Flipping a directory symlink replaces the link itself atomically, but an in-flight reload can still read files across two versions. Publish each release into an immutable versioned directory, atomically update `hot_catalog_dir` in `lookout.toml`, and retain previous directories until active reloads finish:
+* **Hot catalog directory**: Lookout opens `streams.toml`, `versions.toml`, `packages.toml`, and optional `dependencies.toml` through separate path reads. Flipping a directory symlink replaces the link itself atomically, but an in-flight reload can still read files across two versions. Publish each release into an immutable versioned directory, atomically update `hot_catalog_dir` in `lookout.toml`, and retain previous directories until active reloads finish:
 
 ```toml
 # /etc/lookout/lookout.toml -> /catalogs/release-001, release-002, release-003
@@ -359,7 +359,11 @@ The loader compiles it to the same stable-release filter and build-suffix
 normalization as the long form, before hashing. Never mix this shorthand
 with a URL or custom selection options. A line is not a claim that another
 major is a suitable upgrade. The exact archive identity still includes build
-metadata for withdrawal checks. See [offline proposals](monitoring.md).
+metadata for withdrawal checks. The lowercased index path is not the crate
+name: spell it exactly as in the records. Cargo forbids duplicate versions
+that differ only in build metadata. Such an index cannot select a release.
+See [Cargo index rules](https://doc.rust-lang.org/cargo/reference/registry-index.html)
+and [offline proposals](monitoring.md).
 
 The runner supports `anitya_stable`, `cpan`, `crates_index`, `cratesio`, `git`,
 `gitea`, `github`, `gitlab`, `go_proxy`, `jq`, `pypi` and `regex`. Explicit
@@ -406,6 +410,29 @@ without disabling Go retractions. Omit the rule for normal scheduling.
 `current = false`, command names such as `registry`, and `monitors.upstream_version`
 are not switches.
 
+In the matrix, `/api/v1/packages` and `/api/v1/worklist`, `action` filters on
+the current rule (`tracking_mode`), not the last poll. The four values
+partition the inventory, even before the first successful check:
+
+* `comparison`: a resolved comparison track, with or without watches.
+* `watching`: no resolved comparison, but at least one live binding to a watch.
+* `disabled`: comparison explicitly off and no available watches.
+* `untracked`: neither binding available and comparison not explicitly off.
+
+By contrast, `select=version=untracked` selects the stored comparison state.
+A watch can be configured, overdue or unavailable without producing an
+upgrade candidate. Check the watch's own diagnostic and last successful probe.
+The detail API returns `runtime_links` as a list of `name`, `owner`,
+`constraint` and `targets` records instead of a name-to-targets map.
+A subpackage can own the requirement. A matching name supports navigation,
+not proof of dependency closure or version inheritance.
+
+For example, Creek `gcc` watches `gcc16`. Review that binding when the
+default compiler changes. Do not compare the wrapper's major with a compiler
+release. Likewise, an OpenJDK GA tag does not include the packaged build
+number. A Fedora `source_review.distribution_url` links to packaging history
+without choosing a Fedora branch.
+
 `compare` and `watch` operate independently:
 
 | Policy Configuration | Effective Behavior |
@@ -420,7 +447,7 @@ When adding `[<package>.branches.<stream_id>]`, write the parent entry as a stan
 
 ```toml
 [openssl]
-track_label = "3.x"
+track_label = "4.x"
 monitors = { security = { vendor = "openssl", product = "openssl" }, eol = { product = "openssl", cycle_parts = 2 } }
 
 [openssl.branches."2027"]
@@ -434,7 +461,7 @@ This configuration produces the following effective policies across streams `"cr
 | Effective Field | `creek` | `2027` |
 | :--- | :--- | :--- |
 | `compare` | `openssl` | `openssl@3.0` |
-| `track_label` | `3.x` | `3.0-lts` |
+| `track_label` | `4.x` | `3.0-lts` |
 | `monitors.security` | Enabled (`openssl/openssl`) | Inherited (`openssl/openssl`) |
 | `monitors.eol` | Enabled (`cycle_parts = 2`) | Disabled (`false`) |
 
@@ -463,12 +490,17 @@ Define the series track in `versions.toml`, then bind only the LTS stream in `pa
 
 ```toml
 # versions.toml
-openssl = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-" }
+openssl = { source = "git", git = "https://github.com/openssl/openssl.git", prefix = "openssl-", include_regex = '^openssl-4[.][0-9]+[.][0-9]+$' }
+"openssl@3" = { source = "git", git = "https://github.com/openssl/openssl.git", prefix = "openssl-", include_regex = '^openssl-3[.][0-9]+[.][0-9]+$' }
 "openssl@3.0" = { source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-", include_regex = '^openssl-3\.0\.[0-9]+$' }
 
 # packages.toml
-[openssl]
+[openssl-3.branches.creek]
+compare = "openssl@3"
 track_label = "3.x"
+
+[openssl]
+track_label = "4.x"
 
 [openssl.branches."2027"]
 compare = "openssl@3.0"

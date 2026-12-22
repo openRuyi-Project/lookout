@@ -355,6 +355,8 @@ go-filippo-hpke = {source = "go_proxy", url = "https://proxy.golang.com.cn/filip
 go-filippo-nistec = {source = "go_proxy", url = "https://proxy.golang.com.cn/filippo.io/nistec/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-acarl005-stripansi = {source = "git", git = "https://github.com/acarl005/stripansi", use_commit = true, branch = "master"}
 go-github-adalogics-go-fuzz-headers = {source = "git", git = "https://github.com/AdaLogics/go-fuzz-headers", use_commit = true, branch = "main"}
+"go-github-adguardteam-golibs@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!adguard!team/golibs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-adhocore-gronx@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/adhocore/gronx/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-adrg-xdg = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/adrg/xdg/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-agext-levenshtein = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/agext/levenshtein/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-agnivade-levenshtein = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/agnivade/levenshtein/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -363,32 +365,51 @@ go-github-akamensky-argparse = {source = "go_proxy", url = "https://proxy.golang
 go-github-alecaivazis-survey-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!alec!aivazis/survey/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-assert = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/assert/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-assert-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/assert/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alecthomas-chroma@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alecthomas/chroma/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-jsonschema = {source = "git", git = "https://github.com/alecthomas/jsonschema", use_commit = true, branch = "master"}
 go-github-alecthomas-kingpin-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/kingpin/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-kong = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/kong/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alecthomas-mango-kong@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alecthomas/mango-kong/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-participle = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/participle/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-participle-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/participle/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-repr = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alecthomas/repr/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alecthomas-units = {source = "git", git = "https://github.com/alecthomas/units", use_commit = true, branch = "master"}
+"go-github-alfatraining-structtag@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alfatraining/structtag/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-alibabacloud-gateway-spi@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/alibabacloud-gateway-spi/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-darabonba-openapi-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/darabonba-openapi/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alibabacloud-go-debug = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alibabacloud-go/debug/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-endpoint-util@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/endpoint-util/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-openapi-util@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/openapi-util/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-alibabacloud-go-tea = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/alibabacloud-go/tea/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-tea-utils-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/tea-utils/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-tea-utils@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/tea-utils/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-alibabacloud-go-tea-xml@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/alibabacloud-go/tea-xml/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-aliyun-aliyun-oss-go-sdk = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/aliyun/aliyun-oss-go-sdk/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-aliyun-credentials-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/aliyun/credentials-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-allegro-bigcache-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/allegro/bigcache/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ameshkov-dnscrypt-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ameshkov/dnscrypt/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ameshkov-dnsstamps@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ameshkov/dnsstamps/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-andybalholm-brotli = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/andybalholm/brotli/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-andybalholm-cascadia = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/andybalholm/cascadia/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-anishathalye-porcupine = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/anishathalye/porcupine/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-anmitsu-go-shlex = {source = "git", git = "https://github.com/anmitsu/go-shlex", use_commit = true, branch = "master"}
 go-github-antchfx-xmlquery = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/antchfx/xmlquery/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-antchfx-xpath = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/antchfx/xpath/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-anthropics-anthropic-sdk-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/anthropics/anthropic-sdk-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-antihax-optional = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/antihax/optional/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-antlr4-go-antlr-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/antlr4-go/antlr/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-aokoli-goutils@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/aokoli/goutils/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apache-arrow-go-arrow = {source = "git", git = "https://github.com/apache/arrow", use_commit = true, branch = "main"}
 go-github-apache-arrow-go-v18 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apache/arrow-go/v18/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apache-beam = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apache/beam/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-apache-cassandra-gocql-driver-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/apache/cassandra-gocql-driver/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apache-thrift = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apache/thrift/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apapsch-go-jsonmerge-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apapsch/go-jsonmerge/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-aperturerobotics-json-iterator-lite = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/aperturerobotics/json-iterator-lite/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-aperturerobotics-protobuf-go-lite = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/aperturerobotics/protobuf-go-lite/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-apex-log@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/apex/log/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-apex-logs@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/apex/logs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-aphistic-sweet@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/aphistic/sweet/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apparentlymart-go-cidr = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apparentlymart/go-cidr/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apparentlymart-go-textseg = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apparentlymart/go-textseg/v16/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-apparentlymart-go-textseg-v15 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/apparentlymart/go-textseg/v15/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -400,6 +421,7 @@ go-github-armon-go-metrics = {source = "go_proxy", url = "https://proxy.golang.c
 go-github-armon-go-radix = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/armon/go-radix/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-armon-go-socks5 = {source = "git", git = "https://github.com/armon/go-socks5", use_commit = true, branch = "master"}
 go-github-asaskevich-govalidator = {source = "git", git = "https://github.com/asaskevich/govalidator", include_regex = "^v[0-9]+(?:\\.[0-9]+){0,3}$", prefix = "v"}
+"go-github-atc0005-go-teams-notify-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/atc0005/go-teams-notify/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-atotto-clipboard = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/atotto/clipboard/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-aws-aws-lambda-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/aws/aws-lambda-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-aws-aws-msk-iam-sasl-signer-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/aws/aws-msk-iam-sasl-signer-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -413,6 +435,7 @@ go-github-aymanbagabas-go-udiff = {source = "go_proxy", url = "https://proxy.gol
 go-github-aymerick-douceur = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/aymerick/douceur/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-azure-azure-kusto-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!azure/azure-kusto-go/azkustodata/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-azure-azure-sdk-for-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!azure/azure-sdk-for-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-azure-go-amqp@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!azure/go-amqp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-azure-go-ansiterm = {source = "git", git = "https://github.com/Azure/go-ansiterm", use_commit = true, branch = "master"}
 go-github-azure-go-ntlmssp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!azure/go-ntlmssp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-azuread-microsoft-authentication-library-for-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!azure!a!d/microsoft-authentication-library-for-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -421,14 +444,18 @@ go-github-basgys-goxml2json = {source = "go_proxy", url = "https://proxy.golang.
 "go-github-basgys-goxml2json@commits" = {source = "git", git = "https://github.com/basgys/goxml2json", use_commit = true, branch = "master"}
 go-github-bazelbuild-rules-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bazelbuild/rules_go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bboreham-go-loser = {source = "git", git = "https://github.com/bboreham/go-loser", use_commit = true, branch = "main"}
+"go-github-beeper-argo-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/beeper/argo-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-beevik-etree@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/beevik/etree/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-beevik-ntp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/beevik/ntp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-benbjohnson-clock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/benbjohnson/clock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-benmathews-bench = {source = "git", git = "https://github.com/benmathews/bench", use_commit = true, branch = "master"}
 go-github-beorn7-perks = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/beorn7/perks/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bgentry-speakeasy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bgentry/speakeasy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-bitfield-script@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/bitfield/script/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bitly-go-hostpool = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bitly/go-hostpool/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bitly-go-simplejson = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bitly/go-simplejson/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bits-and-blooms-bitset = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bits-and-blooms/bitset/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-bkaradzic-go-lz4@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/bkaradzic/go-lz4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-blang-semver-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/blang/semver/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-blevesearch-segment = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/blevesearch/segment/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bmatcuk-doublestar = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bmatcuk/doublestar/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -438,23 +465,31 @@ go-github-boltdb-bolt = {source = "go_proxy", url = "https://proxy.golang.com.cn
 go-github-bombsimon-logrusr-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bombsimon/logrusr/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-boombuler-barcode = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/boombuler/barcode/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bradfitz-gomemcache-memcache = {source = "git", git = "https://github.com/bradfitz/gomemcache", use_commit = true, branch = "master"}
+"go-github-bradleyfalzon-ghinstallation-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/bradleyfalzon/ghinstallation/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-briandowns-spinner@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/briandowns/spinner/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-brianvoe-gofakeit-v7 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/brianvoe/gofakeit/v7/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bsm-gomega = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bsm/gomega/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bufbuild-protocompile = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bufbuild/protocompile/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-buger-jsonparser = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/buger/jsonparser/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-burntsushi-toml = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!burnt!sushi/toml/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bwesterb-go-ristretto = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bwesterb/go-ristretto/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-bwmarrin-discordgo@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/bwmarrin/discordgo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-bygui86-multi-profile-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/bygui86/multi-profile/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-bytedance-gopkg@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/bytedance/gopkg/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-caarlos0-env-v11@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/caarlos0/env/v11/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cactus-go-statsd-client = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cactus/go-statsd-client/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-campoy-embedmd-embedmd = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/campoy/embedmd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-campoy-embedmd-embedmd@commits" = {source = "git", git = "https://github.com/campoy/embedmd", use_commit = true, branch = "master"}
 go-github-casbin-casbin-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/casbin/casbin/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-casbin-govaluate = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/casbin/govaluate/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-catppuccin-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/catppuccin/go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ccojocar-zxcvbn-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ccojocar/zxcvbn-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cenkalti-backoff = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cenkalti/backoff/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cenkalti-backoff-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cenkalti/backoff/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cenkalti-backoff-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cenkalti/backoff/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cenkalti-backoff-v5 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cenkalti/backoff/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-census-instrumentation-opencensus-proto = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/census-instrumentation/opencensus-proto/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-cespare-subcmd@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/cespare/subcmd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cespare-xxhash = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cespare/xxhash/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cespare-xxhash-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cespare/xxhash/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-charlievieth-fastwalk = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/charlievieth/fastwalk/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -490,12 +525,15 @@ go-github-cli-browser = {source = "go_proxy", url = "https://proxy.golang.com.cn
 go-github-cli-go-gh-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cli/go-gh/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cli-safeexec = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cli/safeexec/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cli-shurcool-graphql = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cli/shurcoo!l-graphql/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-clickhouse-clickhouse-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!click!house/clickhouse-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-client9-misspell@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/client9/misspell/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-clipperhouse-displaywidth = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/clipperhouse/displaywidth/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-clipperhouse-stringish = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/clipperhouse/stringish/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-clipperhouse-uax29-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/clipperhouse/uax29/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cloudflare-circl = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cloudflare/circl/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cloudflare-golibs = {source = "git", git = "https://github.com/cloudflare/golibs", use_commit = true, branch = "master"}
 go-github-cloudfoundry-jibber-jabber = {source = "git", git = "https://github.com/cloudfoundry/jibber_jabber", use_commit = true, branch = "master"}
+"go-github-cloudwego-base64x@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/cloudwego/base64x/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cloudykit-fastprinter = {source = "git", git = "https://github.com/CloudyKit/fastprinter", use_commit = true, branch = "master"}
 go-github-cloudykit-jet = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!cloudy!kit/jet/v6/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cncf-xds = {source = "git", git = "https://github.com/cncf/xds", use_commit = true, branch = "main"}
@@ -534,25 +572,32 @@ go-github-cosnicolaou-pbzip2 = {source = "go_proxy", url = "https://proxy.golang
 go-github-cpuguy83-dockercfg = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cpuguy83/dockercfg/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cpuguy83-tar2go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cpuguy83/tar2go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-creack-pty = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/creack/pty/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-cucumber-gherkin-go-v13@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/cucumber/gherkin-go/v13/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cucumber-gherkin-go-v33 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cucumber/gherkin/go/v33/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cucumber-messages-go-v12 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cucumber/messages-go/v12/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cucumber-messages-go-v28 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cucumber/messages/go/v28/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-cyphar-filepath-securejoin = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/cyphar/filepath-securejoin/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-d4l3k-go-bfloat16 = {source = "git", git = "https://github.com/d4l3k/go-bfloat16", use_commit = true, branch = "main"}
 go-github-data-dog-go-sqlmock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!d!a!t!a-!d!o!g/go-sqlmock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-datadog-agent-payload-v5@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!data!dog/agent-payload/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-datadog-datadog-api-client-go-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!data!dog/datadog-api-client-go/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-datadog-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/datadog-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-datadog-go-v5 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/datadog-go/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-datadog-dd-sdk-go-testing@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!data!dog/dd-sdk-go-testing/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-go-sqllexer = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/go-sqllexer/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-gostackparse = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/gostackparse/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-mmh3 = {source = "git", git = "https://github.com/DataDog/mmh3", use_commit = true, branch = "master"}
 go-github-datadog-sketches-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/sketches-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-viper = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/viper/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-datadog-zstd = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!data!dog/zstd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-dave-dst@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/dave/dst/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-dave-jennifer@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/dave/jennifer/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-davecgh-go-spew = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/davecgh/go-spew/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-davecgh-go-spew@commits" = {source = "git", git = "https://github.com/davecgh/go-spew", use_commit = true, branch = "master"}
 go-github-dchest-siphash = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/dchest/siphash/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-decred-dcrd-crypto-blake256 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/decred/dcrd/crypto/blake256/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-decred-dcrd-dcrec-secp256k1-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/decred/dcrd/dcrec/secp256k1/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-denis-tingaikin-go-header@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/denis-tingaikin/go-header/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-dennwc-varint = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/dennwc/varint/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-deruina-timberjack = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!de!ruina/timberjack/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-dgraph-io-ristretto-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/dgraph-io/ristretto/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -563,6 +608,7 @@ go-github-digitalocean-godo = {source = "go_proxy", url = "https://proxy.golang.
 go-github-disintegration-imaging = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/disintegration/imaging/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-distribution-reference = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/distribution/reference/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-dlclark-regexp2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/dlclark/regexp2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-dlclark-regexp2-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/dlclark/regexp2/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-dmarkham-enumer = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/dmarkham/enumer/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-dnaeon-go-vcr = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/dnaeon/go-vcr/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-docker-go-connections = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/docker/go-connections/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -577,14 +623,21 @@ go-github-eapache-go-resiliency = {source = "go_proxy", url = "https://proxy.gol
 go-github-eapache-go-xerial-snappy = {source = "git", git = "https://github.com/eapache/go-xerial-snappy", use_commit = true, branch = "master"}
 go-github-eapache-queue = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/eapache/queue/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-ebitengine-purego = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/ebitengine/purego/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-eclipse-paho.golang@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/eclipse/paho.golang/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-eclipse-paho.mqtt.golang" = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/eclipse/paho.mqtt.golang/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-edsrzf-mmap-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/edsrzf/mmap-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-edsrzf-mmap-go@commits" = {source = "git", git = "https://github.com/edsrzf/mmap-go", use_commit = true, branch = "main"}
+"go-github-elastic-elastic-transport-go-v8@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/elastic/elastic-transport-go/v8/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-elastic-go-elasticsearch-v7 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/elastic/go-elasticsearch/v7/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-elastic-go-elasticsearch-v8@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/elastic/go-elasticsearch/v8/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-elastic-go-freelru@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/elastic/go-freelru/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-elastic-go-grok@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/elastic/go-grok/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-elastic-go-perf = {source = "git", git = "https://github.com/elastic/go-perf", use_commit = true, branch = "master"}
 go-github-elastic-go-structform = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/elastic/go-structform/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-elastic-lunes = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/elastic/lunes/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-elazarl-goproxy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/elazarl/goproxy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-elliotchance-orderedmap-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/elliotchance/orderedmap/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ema-qdisc@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ema/qdisc/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-emersion-go-sasl = {source = "git", git = "https://github.com/emersion/go-sasl", use_commit = true, branch = "master"}
 go-github-emersion-go-smtp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/emersion/go-smtp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-emicklei-go-restful-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/emicklei/go-restful/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -593,6 +646,8 @@ go-github-envoyproxy-go-control-plane = {source = "go_proxy", url = "https://pro
 go-github-envoyproxy-go-control-plane-envoy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/envoyproxy/go-control-plane/envoy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-envoyproxy-go-control-plane-ratelimit = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/envoyproxy/go-control-plane/ratelimit/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-envoyproxy-protoc-gen-validate = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/envoyproxy/protoc-gen-validate/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ergochat-irc-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ergochat/irc-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ergochat-readline@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ergochat/readline/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-erikgeiser-coninput = {source = "git", git = "https://github.com/erikgeiser/coninput", use_commit = true, branch = "main"}
 go-github-erofs-go-erofs = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/erofs/go-erofs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-etcd-io-bbolt = {source = "go_proxy", url = "https://proxy.golang.com.cn/go.etcd.io/bbolt/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -606,6 +661,7 @@ go-github-fatih-camelcase = {source = "go_proxy", url = "https://proxy.golang.co
 go-github-fatih-color = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/fatih/color/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-fatih-set = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/fatih/set/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-fatih-structs = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/fatih/structs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-fatih-structtag@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/fatih/structtag/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-felixge-fgprof = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/felixge/fgprof/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-felixge-httpsnoop = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/felixge/httpsnoop/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-flopp-go-findfont = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/flopp/go-findfont/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -619,12 +675,14 @@ go-github-frankban-quicktest = {source = "go_proxy", url = "https://proxy.golang
 go-github-fraugster-parquet-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/fraugster/parquet-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-fsnotify-fsnotify = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/fsnotify/fsnotify/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-fxamacker-cbor-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/fxamacker/cbor/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-fzipp-gocyclo@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/fzipp/gocyclo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gabriel-vasile-mimetype = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gabriel-vasile/mimetype/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gdamore-encoding = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gdamore/encoding/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gdamore-tcell-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gdamore/tcell/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gdamore-tcell-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gdamore/tcell/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gehirninc-crypt = {source = "git", git = "https://github.com/GehirnInc/crypt", use_commit = true, branch = "master"}
 go-github-getkin-kin-openapi = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/getkin/kin-openapi/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ghodss-yaml@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ghodss/yaml/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gin-contrib-cors = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gin-contrib/cors/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gin-contrib-sse = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gin-contrib/sse/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gin-gonic-gin = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gin-gonic/gin/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -650,6 +708,7 @@ go-github-go-loger-logr = {source = "go_proxy", url = "https://proxy.golang.com.
 go-github-go-logfmt-logfmt = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-logfmt/logfmt/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-logr-stdr = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-logr/stdr/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-logr-zapr = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-logr/zapr/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-go-logr-zerologr@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/go-logr/zerologr/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-martini-martini = {source = "git", git = "https://github.com/go-martini/martini", include_regex = "^v[0-9]+(?:\\.[0-9]+){0,3}$", prefix = "v"}
 go-github-go-ole-go-ole = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-ole/go-ole/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-openapi-analysis = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-openapi/analysis/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -673,12 +732,19 @@ go-github-go-redis-redis = {source = "go_proxy", url = "https://proxy.golang.com
 go-github-go-redis-redis-v8 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-redis/redis/v8/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-resty-resty-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-resty/resty/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-sql-driver-mysql = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-sql-driver/mysql/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-go-stack-stack@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/go-stack/stack/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-task-slim-sprig = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-task/slim-sprig/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-task-slim-sprig-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-task/slim-sprig/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-go-task-slim-sprig-v3@commits" = {source = "git", git = "https://github.com/go-task/slim-sprig", use_commit = true, branch = "master"}
 go-github-go-test-deep = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-test/deep/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-go-toolsmith-typep@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/go-toolsmith/typep/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-viper-mapstructure-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-viper/mapstructure/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-go-xmlfmt-xmlfmt@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/go-xmlfmt/xmlfmt/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-go-zookeeper-zk = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/go-zookeeper/zk/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-gobuffalo-envy@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gobuffalo/envy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-gobuffalo-logger@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gobuffalo/logger/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-gobuffalo-packd@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gobuffalo/packd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-gobuffalo-packr-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gobuffalo/packr/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gobwas-glob = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gobwas/glob/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gobwas-httphead = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gobwas/httphead/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gobwas-pool = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gobwas/pool/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -689,6 +755,7 @@ go-github-goccy-go-yaml = {source = "go_proxy", url = "https://proxy.golang.com.
 go-github-godbus-dbus = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/godbus/dbus/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gofrs-flock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gofrs/flock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gofrs-uuid = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gofrs/uuid/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-gogo-googleapis@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gogo/googleapis/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gogo-protobuf = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gogo/protobuf/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gohugoio-hashstructure = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gohugoio/hashstructure/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gokillers-libsodium-go = {source = "git", git = "https://github.com/GoKillers/libsodium-go", use_commit = true, branch = "master"}
@@ -698,36 +765,49 @@ go-github-golang-groupcache = {source = "git", git = "https://github.com/golang/
 go-github-golang-jwt-jwt-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/golang-jwt/jwt/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-golang-jwt-jwt-v5 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/golang-jwt/jwt/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-golang-mock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/golang/mock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-golang-plus-errors@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/golang-plus/errors/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-golang-plus-testing@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/golang-plus/testing/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-golang-plus-uuid@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/golang-plus/uuid/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-golang-protobuf = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/golang/protobuf/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-golang-snappy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/golang/snappy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-golangci-misspell@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/golangci/misspell/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-golangci-revgrep@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/golangci/revgrep/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gomodule-redigo = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gomodule/redigo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-goodsign-monday = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/goodsign/monday/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-btree = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/btree/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-google-cel-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/cel-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-certtostore = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/certtostore/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-deck = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/deck/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-flatbuffers = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/flatbuffers/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-gnostic-models = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/gnostic-models/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-cmdtest = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-cmdtest/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-cmp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-cmp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-google-go-configfs-tsm@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/go-configfs-tsm/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-google-go-github-v41@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/go-github/v41/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-google-go-github-v43@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/go-github/v43/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-github-v59 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-github/v59/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-intervals = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-intervals/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-pkcs11 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-pkcs11/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-querystring = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-querystring/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-google-go-sev-guest@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/go-sev-guest/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-go-tpm = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/go-tpm/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-gofuzz = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/gofuzz/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-gopacket = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/gopacket/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-jsonschema-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/jsonschema-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-licensecheck = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/licensecheck/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-google-logger@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/logger/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-martian-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/martian/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-google-martian-v3@commits" = {source = "git", git = "https://github.com/google/martian", use_commit = true, branch = "master"}
 go-github-google-renameio = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/renameio/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-renameio-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/renameio/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-s2a-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/s2a-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-shlex = {source = "git", git = "https://github.com/google/shlex", use_commit = true, branch = "master"}
+"go-github-google-subcommands@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/google/subcommands/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-google-uuid = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/google/uuid/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-googleapis-enterprise-certificate-proxy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/googleapis/enterprise-certificate-proxy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-googleapis-gax-go-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/googleapis/gax-go/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-googleapis-gax-go-v2@commits" = {source = "git", git = "https://github.com/googleapis/gax-go", use_commit = true, branch = "main"}
+"go-github-googleapis-gnostic@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/googleapis/gnostic/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-googlecloudplatform-opentelemetry-operations-go-detectors-gcp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!google!cloud!platform/opentelemetry-operations-go/detectors/gcp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-googlecloudplatform-opentelemetry-operations-go-exporter-metric = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!google!cloud!platform/opentelemetry-operations-go/exporter/metric/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-googlecloudplatform-opentelemetry-operations-go-internal-cloudmock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!google!cloud!platform/opentelemetry-operations-go/internal/cloudmock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -739,10 +819,12 @@ go-github-gorilla-csrf = {source = "go_proxy", url = "https://proxy.golang.com.c
 go-github-gorilla-css = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gorilla/css/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gorilla-handlers = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gorilla/handlers/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gorilla-mux = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gorilla/mux/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-gorilla-schema@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gorilla/schema/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gorilla-securecookie = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gorilla/securecookie/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gorilla-sessions = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gorilla/sessions/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gorilla-websocket = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/gorilla/websocket/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-gorilla-websocket@commits" = {source = "git", git = "https://github.com/gorilla/websocket", use_commit = true, branch = "main"}
+"go-github-gosuri-uitable@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/gosuri/uitable/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-grafana-regexp = {source = "git", git = "https://github.com/grafana/regexp", use_commit = true, branch = "main"}
 go-github-grbit-go-json = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/grbit/go-json/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-gregjones-httpcache = {source = "git", git = "https://github.com/gregjones/httpcache", use_commit = true, branch = "master"}
@@ -763,11 +845,13 @@ go-github-hashicorp-go-bexpr = {source = "go_proxy", url = "https://proxy.golang
 go-github-hashicorp-go-checkpoint = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-checkpoint/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-cleanhttp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-cleanhttp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-connlimit = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-connlimit/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-hashicorp-go-envparse@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/hashicorp/go-envparse/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-gatedio = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-gatedio/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-hclog = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-hclog/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-hmac-drbg = {source = "git", git = "https://github.com/hashicorp/go-hmac-drbg", use_commit = true, branch = "master"}
 go-github-hashicorp-go-immutable-radix = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-immutable-radix/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-immutable-radix-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-immutable-radix/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-hashicorp-go-memdb@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/hashicorp/go-memdb/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-msgpack = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-msgpack/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-msgpack-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-msgpack/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hashicorp-go-multierror = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hashicorp/go-multierror/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -798,10 +882,12 @@ go-github-henvic-httpretty = {source = "go_proxy", url = "https://proxy.golang.c
 go-github-hetznercloud-hcloud-go-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hetznercloud/hcloud-go/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hexops-gotextdiff = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hexops/gotextdiff/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hjson-hjson-go-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hjson/hjson-go/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-hodgesds-perf-utils@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/hodgesds/perf-utils/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-hpcloud-tail = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/hpcloud/tail/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-huandu-go-assert = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/huandu/go-assert/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-huandu-go-clone = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/huandu/go-clone/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-huandu-xstrings = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/huandu/xstrings/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-hudl-fargo@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/hudl/fargo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-huml-lang-go-huml = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/huml-lang/go-huml/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-iancoleman-orderedmap = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/iancoleman/orderedmap/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-iancoleman-strcase = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/iancoleman/strcase/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -810,6 +896,7 @@ go-github-ibm-sarama = {source = "go_proxy", url = "https://proxy.golang.com.cn/
 go-github-icza-backscanner = {source = "git", git = "https://github.com/icza/backscanner", use_commit = true, branch = "master"}
 go-github-icza-mighty = {source = "git", git = "https://github.com/icza/mighty", use_commit = true, branch = "master"}
 go-github-igrmk-treemap-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/igrmk/treemap/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-imdario-mergo@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/imdario/mergo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-inconshreveable-mousetrap = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/inconshreveable/mousetrap/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-influxdata-influxdb-client-go-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/influxdata/influxdb-client-go/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-influxdata-influxdb1-client = {source = "git", git = "https://github.com/influxdata/influxdb1-client", use_commit = true, branch = "master"}
@@ -822,7 +909,10 @@ go-github-ionos-cloud-sdk-go-v6 = {source = "go_proxy", url = "https://proxy.gol
 go-github-itchyny-go-yaml = {source = "git", git = "https://github.com/itchyny/go-yaml", use_commit = true, branch = "main"}
 go-github-itchyny-timefmt-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/itchyny/timefmt-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-jackc-puddle-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/jackc/puddle/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-jaegertracing-jaeger-idl@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/jaegertracing/jaeger-idl/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-jarcoal-httpmock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/jarcoal/httpmock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-jaypipes-ghw@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/jaypipes/ghw/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-jaypipes-pcidb@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/jaypipes/pcidb/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-jbenet-go-context = {source = "git", git = "https://github.com/jbenet/go-context", use_commit = true, branch = "master"}
 go-github-jbuchbinder-go-gmetric = {source = "git", git = "https://github.com/jbuchbinder/go-gmetric", use_commit = true, branch = "master"}
 go-github-jcmturner-aescts-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/jcmturner/aescts/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -840,6 +930,7 @@ go-github-jinzhu-now = {source = "go_proxy", url = "https://proxy.golang.com.cn/
 go-github-jlaffaye-ftp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/jlaffaye/ftp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-jlaffaye-ftp@commits" = {source = "git", git = "https://github.com/jlaffaye/ftp", use_commit = true, branch = "master"}
 go-github-jmespath-go-jmespath = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/jmespath/go-jmespath/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-jmoiron-sqlx@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/jmoiron/sqlx/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-johncgriffin-overflow = {source = "git", git = "https://github.com/JohnCGriffin/overflow", use_commit = true, branch = "master"}
 go-github-joho-godotenv = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/joho/godotenv/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-jonboulle-clockwork = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/jonboulle/clockwork/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -860,12 +951,14 @@ go-github-karimkhaleel-jsonschema = {source = "git", git = "https://github.com/k
 go-github-kataras-golog = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kataras/golog/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kataras-jwt = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kataras/jwt/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kballard-go-shellquote = {source = "git", git = "https://github.com/kballard/go-shellquote", use_commit = true, branch = "master"}
+"go-github-kelseyhightower-envconfig@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/kelseyhightower/envconfig/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kevinburke-ssh-config = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kevinburke/ssh_config/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kimmachinegun-automemlimit = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!kim!machine!gun/automemlimit/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kisielk-sqlstruct = {source = "git", git = "https://github.com/kisielk/sqlstruct", use_commit = true, branch = "master"}
 go-github-klauspost-asmfmt = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/klauspost/asmfmt/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-klauspost-compress = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/klauspost/compress/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-klauspost-cpuid-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/klauspost/cpuid/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-klauspost-cpuid@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/klauspost/cpuid/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-klauspost-filepathx = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/klauspost/filepathx/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-klauspost-pgzip = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/klauspost/pgzip/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-klauspost-readahead = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/klauspost/readahead/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -879,9 +972,11 @@ go-github-konsorten-go-windows-terminal-sequences = {source = "go_proxy", url = 
 go-github-kr-fs = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kr/fs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kr-logfmt = {source = "git", git = "https://github.com/kr/logfmt", use_commit = true, branch = "main"}
 go-github-kr-pretty = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kr/pretty/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-kr-pty@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/kr/pty/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kr-text = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kr/text/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kylelemons-godebug = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kylelemons/godebug/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-kyokomi-emoji-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/kyokomi/emoji/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-larksuite-oapi-sdk-go-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/larksuite/oapi-sdk-go/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-leaanthony-go-ansi-parser = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/leaanthony/go-ansi-parser/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-leodido-go-urn = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/leodido/go-urn/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lesismal-llib = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lesismal/llib/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -893,9 +988,12 @@ go-github-lestrrat-go-httprc = {source = "go_proxy", url = "https://proxy.golang
 go-github-lestrrat-go-iter = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lestrrat-go/iter/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lestrrat-go-jwx-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lestrrat-go/jwx/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lestrrat-go-option = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lestrrat-go/option/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-lestrrat-go-strftime@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/lestrrat-go/strftime/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lib-pq = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lib/pq/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lightstep-go-expohisto = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lightstep/go-expohisto/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-line-line-bot-sdk-go-v8@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/line/line-bot-sdk-go/v8/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-linode-linodego = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/linode/linodego/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-lithammer-dedent@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/lithammer/dedent/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lithammer-shortuuid = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lithammer/shortuuid/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lithammer-shortuuid-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/lithammer/shortuuid/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-lk4d4-joincontext = {source = "git", git = "https://github.com/lk4d4/joincontext", use_commit = true, branch = "master"}
@@ -913,26 +1011,36 @@ go-github-makenowjust-heredoc = {source = "go_proxy", url = "https://proxy.golan
 go-github-maruel-natural = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/maruel/natural/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-masterminds-goutils = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!masterminds/goutils/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-masterminds-semver-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!masterminds/semver/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-masterminds-semver@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!masterminds/semver/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-masterminds-sprig-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!masterminds/sprig/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-masterminds-squirrel@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!masterminds/squirrel/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-masterminds-vcs@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!masterminds/vcs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-matryer-is = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/matryer/is/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-colorable = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-colorable/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-ieproxy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-ieproxy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-isatty = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-isatty/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-localereader = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-localereader/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mattn-go-pointer@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mattn/go-pointer/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-runewidth = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-runewidth/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-shellwords = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-shellwords/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mattn-go-sqlite3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mattn/go-sqlite3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mattn-go-xmlrpc@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mattn/go-xmlrpc/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-matttproud-golang-protobuf-extensions = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/matttproud/golang_protobuf_extensions/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-maxatome-go-testdeep = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/maxatome/go-testdeep/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mdlayher-ethtool@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mdlayher/ethtool/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mdlayher-genetlink@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mdlayher/genetlink/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mdlayher-kobject = {source = "git", git = "https://github.com/mdlayher/kobject", use_commit = true, branch = "master"}
 go-github-mdlayher-netlink = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mdlayher/netlink/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mdlayher-socket = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mdlayher/socket/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mdlayher-vsock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mdlayher/vsock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mdlayher-wifi@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mdlayher/wifi/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mdp-qrterminal-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mdp/qrterminal/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mfridman-tparse = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mfridman/tparse/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-mgutz-ansi = {source = "git", git = "https://github.com/mgutz/ansi", use_commit = true, branch = "master"}
 go-github-mgutz-str = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mgutz/str/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-michel-laterman-proxy-connect-dialer-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/michel-laterman/proxy-connect-dialer-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-microcosm-cc-bluemonday = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/microcosm-cc/bluemonday/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-microsoft-applicationinsights-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/microsoft/!application!insights-!go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-microsoft-go-winio = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!microsoft/go-winio/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-microsoft-hcsshim = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!microsoft/hcsshim/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-miekg-dns = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/miekg/dns/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -952,6 +1060,7 @@ go-github-minio-kes-go = {source = "go_proxy", url = "https://proxy.golang.com.c
 go-github-minio-kms-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/minio/kes-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-minio-kms-go-kes = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/minio/kms-go/kes/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-minio-kms-go-kms = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/minio/kms-go/kms/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-minio-madmin-go-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/minio/madmin-go/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-minio-md5-simd = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/minio/md5-simd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-minio-minio-go-v6 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/minio/minio-go/v6/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-minio-minio-go-v7 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/minio/minio-go/v7/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -992,18 +1101,27 @@ go-github-modern-go-reflect2 = {source = "go_proxy", url = "https://proxy.golang
 go-github-mohae-deepcopy = {source = "git", git = "https://github.com/mohae/deepcopy", use_commit = true, branch = "master"}
 go-github-montanaflynn-stats = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/montanaflynn/stats/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-morikuni-aec = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/morikuni/aec/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mozillazg-go-httpheader@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mozillazg/go-httpheader/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-mozillazg-go-pinyin@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/mozillazg/go-pinyin/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-muesli-ansi = {source = "git", git = "https://github.com/muesli/ansi", use_commit = true, branch = "main"}
 go-github-muesli-cancelreader = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/muesli/cancelreader/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-muesli-clusters = {source = "git", git = "https://github.com/muesli/clusters", use_commit = true, branch = "master"}
 go-github-muesli-gamut = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/muesli/gamut/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-muesli-gitcha@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/muesli/gitcha/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-muesli-go-app-paths@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/muesli/go-app-paths/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-muesli-kmeans = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/muesli/kmeans/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-muesli-mango-cobra@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/muesli/mango-cobra/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-muesli-mango-pflag@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/muesli/mango-pflag/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-muesli-mango@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/muesli/mango/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-muesli-reflow = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/muesli/reflow/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-muesli-roff@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/muesli/roff/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-muesli-termenv = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/muesli/termenv/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-munnerz-goautoneg = {source = "git", git = "https://github.com/munnerz/goautoneg", use_commit = true, branch = "master"}
 go-github-mwitkow-go-conntrack = {source = "git", git = "https://github.com/mwitkow/go-conntrack", use_commit = true, branch = "master"}
 go-github-mxk-go-flowrate = {source = "git", git = "https://github.com/mxk/go-flowrate", use_commit = true, branch = "master"}
 go-github-mymmrac-telego = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/mymmrac/telego/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-natefinch-atomic = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/natefinch/atomic/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-natesales-q@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/natesales/q/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-nats-io-jwt-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/nats-io/jwt/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-nats-io-nats.go" = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/nats-io/nats.go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-nats-io-nkeys = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/nats-io/nkeys/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1013,6 +1131,8 @@ go-github-nbio-st = {source = "git", git = "https://github.com/nbio/st", use_com
 go-github-ncruces-go-strftime = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/ncruces/go-strftime/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-ncw-directio = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/ncw/directio/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-netflix-go-env = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!netflix/go-env/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-newmo-oss-go-caller@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/newmo-oss/go-caller/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-newmo-oss-gotestingmock@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/newmo-oss/gotestingmock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-nfnt-resize = {source = "git", git = "https://github.com/nfnt/resize", use_commit = true, branch = "master"}
 go-github-niemeyer-pretty = {source = "git", git = "https://github.com/niemeyer/pretty", use_commit = true, branch = "master"}
 go-github-nlpodyssey-gopickle = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/nlpodyssey/gopickle/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1041,6 +1161,7 @@ go-github-onsi-ginkgo-v2 = {source = "go_proxy", url = "https://proxy.golang.com
 go-github-onsi-gomega = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/onsi/gomega/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-op-go-logging = {source = "git", git = "https://github.com/op/go-logging", include_regex = "^v[0-9]+(?:\\.[0-9]+){0,3}$", prefix = "v"}
 go-github-open-dingtalk-dingtalk-stream-sdk-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/open-dingtalk/dingtalk-stream-sdk-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-open-telemetry-opentelemetry-collector-contrib@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/open-telemetry/opentelemetry-collector-contrib/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-openai-openai-go-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/openai/openai-go/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-opencontainers-go-digest = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/opencontainers/go-digest/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-opencontainers-image-spec = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/opencontainers/image-spec/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1050,6 +1171,7 @@ go-github-opencontainers-selinux = {source = "go_proxy", url = "https://proxy.go
 go-github-openshift-api = {source = "git", git = "https://github.com/openshift/api", use_commit = true, branch = "master"}
 go-github-openshift-build-machinery-go = {source = "git", git = "https://github.com/openshift/build-machinery-go", use_commit = true, branch = "master"}
 go-github-opentracing-opentracing-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/opentracing/opentracing-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-openzipkin-zipkin-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/openzipkin/zipkin-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-orcaman-concurrent-map-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/orcaman/concurrent-map/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-oschwald-maxminddb-golang = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/oschwald/maxminddb-golang/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-outcaste-io-ristretto = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/outcaste-io/ristretto/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1080,6 +1202,24 @@ go-github-phpdave11-gofpdi = {source = "go_proxy", url = "https://proxy.golang.c
 go-github-phuslu-log = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/phuslu/log/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-phuslu-lru = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/phuslu/lru/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-pierrec-lz4-v4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/pierrec/lz4/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pilebones-go-udev@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pilebones/go-udev/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-datachannel@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/datachannel/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-dtls-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/dtls/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-ice-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/ice/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-interceptor@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/interceptor/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-logging@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/logging/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-mdns@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/mdns/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-randutil@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/randutil/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-rtcp@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/rtcp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-rtp@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/rtp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-sctp@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/sctp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-sdp-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/sdp/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-srtp-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/srtp/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-stun@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/stun/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-transport-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/transport/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-transport-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/transport/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-turn-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/turn/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-pion-webrtc-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/pion/webrtc/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-pjbgf-sha1cd = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/pjbgf/sha1cd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-pkg-browser = {source = "git", git = "https://github.com/pkg/browser", use_commit = true, branch = "master"}
 go-github-pkg-errors = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/pkg/errors/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1096,18 +1236,25 @@ go-github-power-devops-perfstat = {source = "git", git = "https://github.com/pow
 go-github-pquerna-cachecontrol = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/pquerna/cachecontrol/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-pquerna-ffjson = {source = "git", git = "https://github.com/pquerna/ffjson", use_commit = true, branch = "master"}
 go-github-prashantv-gostub = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prashantv/gostub/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-prometheus-alertmanager@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/prometheus/alertmanager/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-prometheus-client-golang = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/client_golang/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-prometheus-client-golang@commits" = {source = "git", git = "https://github.com/prometheus/client_golang", use_commit = true, branch = "main"}
 go-github-prometheus-client-model = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/client_model/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-prometheus-common = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/common/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-prometheus-community-go-runit@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/prometheus-community/go-runit/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-prometheus-exporter-toolkit = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/exporter-toolkit/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-prometheus-otlptranslator = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/otlptranslator/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-prometheus-procfs = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/procfs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-prometheus-prom2json@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/prometheus/prom2json/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-prometheus-sigv4 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/prometheus/sigv4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-protonmail-go-crypto = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!proton!mail/go-crypto/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-puerkitobio-goquery = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!puerkito!bio/goquery/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-puerkitobio-purell@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!puerkito!bio/purell/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-puzpuzpuz-xsync = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/puzpuzpuz/xsync/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-puzpuzpuz-xsync-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/puzpuzpuz/xsync/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-quic-go-go-ossfuzz-seeds@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/quic-go/go-ossfuzz-seeds/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-quic-go-qpack@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/quic-go/qpack/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-quic-go-quic-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/quic-go/quic-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rabbitmq-amqp091-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rabbitmq/amqp091-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rakyll-embedmd = {source = "git", git = "https://github.com/rakyll/embedmd", include_regex = "^v[0-9]+(?:\\.[0-9]+){0,3}$", prefix = "v"}
 go-github-ravenox-go-jsoncommentstrip = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/!rave!no!x/go-jsoncommentstrip/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1119,6 +1266,7 @@ go-github-richardartoul-molecule = {source = "go_proxy", url = "https://proxy.go
 go-github-rivo-tview = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rivo/tview/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rivo-uniseg = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rivo/uniseg/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rjeczalik-notify = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rjeczalik/notify/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-robfig-cron-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/robfig/cron/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rodaine-table = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rodaine/table/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rogpeppe-fastuuid = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rogpeppe/fastuuid/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-rogpeppe-go-internal = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/rogpeppe/go-internal/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1134,6 +1282,7 @@ go-github-ryanuber-columnize = {source = "go_proxy", url = "https://proxy.golang
 go-github-ryanuber-go-glob = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/ryanuber/go-glob/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-safchain-ethtool = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/safchain/ethtool/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-sagikazarmark-locafero = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/sagikazarmark/locafero/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-sagikazarmark-slog-shim@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/sagikazarmark/slog-shim/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-sahilm-fuzzy = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/sahilm/fuzzy/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-samber-lo = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/samber/lo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-sanity-io-litter = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/sanity-io/litter/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1154,7 +1303,10 @@ go-github-segmentio-encoding-json = {source = "go_proxy", url = "https://proxy.g
 go-github-segmentio-fasthash = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/segmentio/fasthash/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-segmentio-go-camelcase = {source = "git", git = "https://github.com/segmentio/go-camelcase", use_commit = true, branch = "master"}
 go-github-sergi-go-diff = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/sergi/go-diff/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-sethgrid-pester@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/sethgrid/pester/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-severecloud-vksdk-v3@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!severe!cloud/vksdk/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-shirou-gopsutil-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/shirou/gopsutil/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-shirou-gopsutil-v4@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/shirou/gopsutil/v4/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-shirou-w32 = {source = "git", git = "https://github.com/shirou/w32", use_commit = true, branch = "master"}
 go-github-shoenig-go-m1cpu = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/shoenig/go-m1cpu/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-shoenig-test = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/shoenig/test/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1168,10 +1320,14 @@ go-github-slack-go-slack = {source = "go_proxy", url = "https://proxy.golang.com
 go-github-smallnest-ringbuffer = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/smallnest/ringbuffer/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-smallstep-pkcs7 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/smallstep/pkcs7/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-smarty-assertions = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/smarty/assertions/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-smarty-gunit@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/smarty/gunit/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-smartystreets-goconvey = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/smartystreets/goconvey/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-soheilhy-cmux = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/soheilhy/cmux/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-sony-gobreaker = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/sony/gobreaker/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-sorairolake-lzip-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/sorairolake/lzip-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-sourcegraph-conc@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/sourcegraph/conc/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-sourcegraph-go-diff@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/sourcegraph/go-diff/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-sourcegraph-jsonrpc2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/sourcegraph/jsonrpc2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-spaolacci-murmur3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/spaolacci/murmur3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-spf13-afero = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/spf13/afero/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-spf13-cast = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/spf13/cast/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1189,6 +1345,7 @@ go-github-stathat-go = {source = "go_proxy", url = "https://proxy.golang.com.cn/
 go-github-stefanberger-go-pkcs11uri = {source = "git", git = "https://github.com/stefanberger/go-pkcs11uri", use_commit = true, branch = "master"}
 go-github-stefanhaller-git-todo-parser = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/stefanhaller/git-todo-parser/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-github-stefanhaller-git-todo-parser@commits" = {source = "git", git = "https://github.com/stefanhaller/git-todo-parser", use_commit = true, branch = "main"}
+"go-github-sthorne-odoh-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/sthorne/odoh-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-stoewer-go-strcase = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/stoewer/go-strcase/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-streadway-handy = {source = "git", git = "https://github.com/streadway/handy", use_commit = true, branch = "master"}
 go-github-stretchr-objx = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/stretchr/objx/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1200,6 +1357,8 @@ go-github-syndtr-goleveldb = {source = "go_proxy", url = "https://proxy.golang.c
 go-github-tchap-go-patricia-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tchap/go-patricia/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tebeka-strftime = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tebeka/strftime/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tencent-connect-botgo = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tencent-connect/botgo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tencentyun-cos-go-sdk-v5@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tencentyun/cos-go-sdk-v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tenntenn-modver@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tenntenn/modver/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tetratelabs-wazero = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tetratelabs/wazero/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tg123-go-htpasswd = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tg123/go-htpasswd/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-therootcompany-xz = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/therootcompany/xz/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1213,15 +1372,22 @@ go-github-tidwall-wal = {source = "go_proxy", url = "https://proxy.golang.com.cn
 go-github-tilinna-clock = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tilinna/clock/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tinylib-msgp = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tinylib/msgp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tj-assert = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tj/assert/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tj-go-buffer@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tj/go-buffer/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tj-go-spin@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tj/go-spin/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tjfoc-gmsm@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tjfoc/gmsm/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tklauser-go-numcpus = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tklauser/numcpus/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tklauser-go-sysconf = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tklauser/go-sysconf/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tmc-grpc-websocket-proxy = {source = "git", git = "https://github.com/tmc/grpc-websocket-proxy", use_commit = true, branch = "master"}
 go-github-tonistiigi-go-archvariant = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tonistiigi/go-archvariant/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tredoe-osutil@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tredoe/osutil/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tree-sitter-go-tree-sitter@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tree-sitter/go-tree-sitter/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-tree-sitter-tree-sitter-cpp@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/tree-sitter/tree-sitter-cpp/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-trivago-grok = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/trivago/grok/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-trivago-tgo = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/trivago/tgo/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tsosunchia-powclient = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/tsosunchia/powclient/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-tv42-httpunix = {source = "git", git = "https://github.com/tv42/httpunix", use_commit = true, branch = "master"}
 go-github-twitchyliquid64-golang-asm = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/twitchyliquid64/golang-asm/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-twmb-franz-go@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/twmb/franz-go/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-twmb-murmur3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/twmb/murmur3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-ua-parser-uap-go = {source = "git", git = "https://github.com/ua-parser/uap-go", use_commit = true, branch = "master"}
 go-github-ugorji-go-codec = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/ugorji/go/codec/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1238,6 +1404,7 @@ go-github-valyala-histogram = {source = "go_proxy", url = "https://proxy.golang.
 go-github-vbatts-go-mtree = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vbatts/go-mtree/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-vbatts-tar-split = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vbatts/tar-split/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-vbauerster-mpb-v8 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vbauerster/mpb/v8/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-vektah-gqlparser-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/vektah/gqlparser/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-viant-assertly = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/viant/assertly/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-viant-toolbox = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/viant/toolbox/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-viant-xunsafe = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/viant/xunsafe/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1250,10 +1417,13 @@ go-github-vividcortex-gohistogram = {source = "go_proxy", url = "https://proxy.g
 go-github-vjeantet-grok = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vjeantet/grok/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-vmihailenco-msgpack-v5 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vmihailenco/msgpack/v5/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-vmihailenco-tagparser-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vmihailenco/tagparser/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-volcengine-ve-tos-golang-sdk-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/volcengine/ve-tos-golang-sdk/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-vultr-govultr-v3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/vultr/govultr/v3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-wcharczuk-go-chart = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/wcharczuk/go-chart/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-wi2l-jettison = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/w!i2!l/jettison/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-wifx-gonetworkmanager-v2@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/!wifx/gonetworkmanager/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-wk8-go-ordered-map-v2 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/wk8/go-ordered-map/v2/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-wlynxg-anet@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/wlynxg/anet/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-woodsbury-decimal128 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/woodsbury/decimal128/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-x448-float16 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/x448/float16/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-xanzy-ssh-agent = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/xanzy/ssh-agent/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -1285,6 +1455,7 @@ go-github-zclconf-go-cty-debug = {source = "git", git = "https://github.com/zclc
 go-github-zeebo-assert = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/zeebo/assert/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-zeebo-errs = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/zeebo/errs/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-github-zeebo-xxh3 = {source = "go_proxy", url = "https://proxy.golang.com.cn/github.com/zeebo/xxh3/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
+"go-github-ziutek-mymysql@release" = {source = "go_proxy", url = "https://proxy.golang.org/github.com/ziutek/mymysql/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-go-mau-util = {source = "go_proxy", url = "https://proxy.golang.com.cn/go.mau.fi/util/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 go-go-mau-zeroconfig = {source = "go_proxy", url = "https://proxy.golang.com.cn/go.mau.fi/zeroconfig/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
 "go-go.elastic-fastjson" = {source = "go_proxy", url = "https://proxy.golang.com.cn/go.elastic.co/fastjson/@latest", prefix = "v", from_pattern = "[+]incompatible$", to_pattern = ""}
@@ -2013,7 +2184,8 @@ opensc = {source = "anitya_stable", anitya_id = 2559, prefix = "v"}
 openscap = {source = "git", git = "https://github.com/OpenSCAP/openscap.git", exclude_regex = ".*(alpha|beta|rc|dev).*", include_regex = "[0-9]+(?:\\.[0-9]+){1,3}"}
 opensp = {source = "regex", url = "https://sourceforge.net/projects/openjade/rss?path=/", regex = "OpenSP\\-([0-9]+(?:\\.[0-9]+)+)\\.tar\\.gz"}
 openssh = {source = "anitya_stable", anitya_id = 2565, prefix = "v"}
-openssl = {source = "jq", url = "https://release-monitoring.org/api/v2/versions/?project_id=2566", filter = "first(.stable_versions[] | select(test(\"\\\\Av?3\\\\.[0-9]+(?:\\\\.[0-9]+)*\\\\z\")))", prefix = "v"}
+openssl = {source = "git", git = "https://github.com/openssl/openssl.git", prefix = "openssl-", include_regex = "^openssl-4[.][0-9]+[.][0-9]+$"}
+"openssl@3" = {source = "git", git = "https://github.com/openssl/openssl.git", prefix = "openssl-", include_regex = "^openssl-3[.][0-9]+[.][0-9]+$"}
 "openssl@3.0" = {source = "github", github = "openssl/openssl", use_max_tag = true, prefix = "openssl-", include_regex = "^openssl-3\\.0\\.[0-9]+$"}
 openvpn = {source = "git", git = "https://github.com/OpenVPN/openvpn.git", prefix = "v", exclude_regex = ".*(alpha|beta|pre|rc).*", include_regex = "v[0-9]+(?:\\.[0-9]+){1,3}"}
 openvswitch = {source = "anitya_stable", anitya_id = 2568, prefix = "v"}
@@ -4684,7 +4856,7 @@ rust-levenshtein-1 = {source = "crates_index", cratesio = "levenshtein", series 
 rust-lexical-parse-float-1 = {source = "crates_index", cratesio = "lexical-parse-float", series = "1"}
 rust-lexical-parse-integer-1 = {source = "crates_index", cratesio = "lexical-parse-integer", series = "1"}
 rust-lexical-util-1 = {source = "crates_index", cratesio = "lexical-util", series = "1"}
-"rust-lexopt-0.3" = {source = "github", github = "blyxxyz/lexopt", use_latest_release = true, prefix = "v"}
+"rust-lexopt-0.3" = {source = "crates_index", cratesio = "lexopt", series = "0.3"}
 "rust-libadwaita-0.8" = {source = "crates_index", cratesio = "libadwaita", series = "0.8"}
 "rust-libadwaita-0.9" = {source = "crates_index", cratesio = "libadwaita", series = "0.9"}
 "rust-libadwaita-sys-0.8" = {source = "crates_index", cratesio = "libadwaita-sys", series = "0.8"}
@@ -4700,6 +4872,7 @@ rust-libflate-2 = {source = "crates_index", cratesio = "libflate", series = "2"}
 rust-libflate-lz77-2 = {source = "crates_index", cratesio = "libflate_lz77", series = "2"}
 "rust-libfuse-fs-0.1" = {source = "crates_index", cratesio = "libfuse-fs", series = "0.1"}
 "rust-libfuzzer-sys-0.4" = {source = "crates_index", cratesio = "libfuzzer-sys", series = "0.4"}
+"rust-libgit2-sys-0.17" = {source = "crates_index", cratesio = "libgit2-sys", series = "0.17"}
 "rust-libgit2-sys-0.18" = {source = "crates_index", cratesio = "libgit2-sys", series = "0.18"}
 "rust-libloading-0.8" = {source = "crates_index", cratesio = "libloading", series = "0.8"}
 "rust-libm-0.2" = {source = "crates_index", cratesio = "libm", series = "0.2"}
@@ -5977,6 +6150,7 @@ rust-walkdir-2 = {source = "crates_index", cratesio = "walkdir", series = "2"}
 "rust-want-0.3" = {source = "crates_index", cratesio = "want", series = "0.3"}
 "rust-wasi-0.11" = {source = "crates_index", cratesio = "wasi", series = "0.11"}
 "rust-wasi-0.14" = {source = "crates_index", cratesio = "wasi", series = "0.14"}
+"rust-wasi-0.9" = {source = "crates_index", cratesio = "wasi", series = "0.9"}
 rust-wasip2-1 = {source = "crates_index", cratesio = "wasip2", series = "1"}
 "rust-wasip3-0.4" = {source = "crates_index", cratesio = "wasip3", series = "0.4"}
 rust-wasite-1 = {source = "crates_index", cratesio = "wasite", series = "1"}
@@ -6455,3 +6629,98 @@ zsh = {source = "regex", url = "https://sourceforge.net/projects/zsh/rss?path=/"
 zstd = {source = "anitya_stable", anitya_id = 12083, prefix = "v"}
 zxing-cpp = {source = "anitya_stable", anitya_id = 101246, prefix = "v"}
 zziplib = {source = "anitya_stable", anitya_id = 13802, prefix = "v"}
+
+# Creek tag and explicitly named branch observations, never upgrade candidates.
+"ada@release" = {source = "git", git = "https://github.com/ada-url/ada.git", include_regex = "^v4[.][0-9]+[.][0-9]+$", prefix = "v"}
+"antlr4-cpp-runtime@release" = {source = "git", git = "https://github.com/antlr/antlr4.git", include_regex = "^4[.][0-9]+[.][0-9]+$"}
+"async-profiler@release" = {source = "git", git = "https://github.com/async-profiler/async-profiler.git", include_regex = "^v4[.][0-9]+$", prefix = "v"}
+"box2d@release" = {source = "git", git = "https://github.com/erincatto/box2d.git", include_regex = "^v3[.][0-9]+[.][0-9]+$", prefix = "v"}
+"box64@release" = {source = "git", git = "https://github.com/ptitSeb/box64.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"buildx@release" = {source = "git", git = "https://github.com/docker/buildx.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"clinfo@release" = {source = "git", git = "https://github.com/Oblomov/clinfo.git", include_regex = "^3[.][0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$"}
+"clonezilla@release" = {source = "git", git = "https://github.com/stevenshiau/clonezilla.git", include_regex = "^v5[.][0-9]+[.][0-9]+$", prefix = "v"}
+"direnv@release" = {source = "git", git = "https://github.com/direnv/direnv.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"docker-cli@release" = {source = "git", git = "https://github.com/docker/cli.git", include_regex = "^v29[.][0-9]+[.][0-9]+$", prefix = "v"}
+"dragonbox@release" = {source = "git", git = "https://github.com/jk-jeon/dragonbox.git", include_regex = "^1[.][0-9]+[.][0-9]+$"}
+"drbl@release" = {source = "git", git = "https://github.com/stevenshiau/drbl.git", include_regex = "^v5[.][0-9]+[.][0-9]+$", prefix = "v"}
+"dropwatch@release" = {source = "git", git = "https://github.com/nhorman/dropwatch.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"firebird@release" = {source = "git", git = "https://github.com/FirebirdSQL/firebird.git", include_regex = "^v5[.][0-9]+[.][0-9]+$", prefix = "v"}
+"firecracker@release" = {source = "git", git = "https://github.com/firecracker-microvm/firecracker.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"frozen@release" = {source = "git", git = "https://github.com/serge-sans-paille/frozen.git", include_regex = "^1[.][0-9]+[.][0-9]+$"}
+"fwupd-efi@release" = {source = "git", git = "https://github.com/fwupd/fwupd-efi.git", include_regex = "^1[.][0-9]+$"}
+"fwupd@release" = {source = "git", git = "https://github.com/fwupd/fwupd.git", include_regex = "^2[.][0-9]+[.][0-9]+$"}
+"glow@release" = {source = "git", git = "https://github.com/charmbracelet/glow.git", include_regex = "^v3[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-4d63-gocheckcompilerdirectives@release" = {source = "git", git = "https://github.com/leighmcculloch/gocheckcompilerdirectives.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-4d63-gochecknoglobals@release" = {source = "git", git = "https://github.com/leighmcculloch/gochecknoglobals.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-buf-go-protovalidate@release" = {source = "git", git = "https://github.com/bufbuild/protovalidate-go.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-charm-bubbles-v2@release" = {source = "git", git = "https://github.com/charmbracelet/bubbles.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-charm-bubbletea-v2@release" = {source = "git", git = "https://github.com/charmbracelet/bubbletea.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-charm-huh-v2@release" = {source = "git", git = "https://github.com/charmbracelet/huh.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-charm-lipgloss-v2@release" = {source = "git", git = "https://github.com/charmbracelet/lipgloss.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-charm-log-v2@release" = {source = "git", git = "https://github.com/charmbracelet/log.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-code-cloudfoundry-clock@release" = {source = "git", git = "https://github.com/cloudfoundry/clock.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-dev.gaijin-go-exhaustruct-v4@release" = {source = "git", git = "https://github.com/GaijinEntertainment/go-exhaustruct.git", include_regex = "^v4[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-dev.gaijin-go-exhaustruct-v5@release" = {source = "git", git = "https://github.com/GaijinEntertainment/go-exhaustruct.git", include_regex = "^v5[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-dev.gaijin-go-golib@release" = {source = "git", git = "https://github.com/GaijinEntertainment/golib.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-fyne-systray@release" = {source = "git", git = "https://github.com/fyne-io/systray.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-go-simpler-sloglint@release" = {source = "git", git = "https://github.com/go-simpler/sloglint.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-go.augendre-fatcontext@release" = {source = "git", git = "https://github.com/Crocmagnon/fatcontext.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-go.einride-aip@release" = {source = "git", git = "https://github.com/einride/aip-go.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-gopkg-src-d-go-billy.v4@release" = {source = "git", git = "https://github.com/src-d/go-billy.git", include_regex = "^v4[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-howett-plist@release" = {source = "git", git = "https://github.com/DHowett/go-plist.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-k8s-cloud-provider@release" = {source = "git", git = "https://github.com/kubernetes/cloud-provider.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-k8s-cluster-bootstrap@release" = {source = "git", git = "https://github.com/kubernetes/cluster-bootstrap.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-k8s-kube-proxy@release" = {source = "git", git = "https://github.com/kubernetes/kube-proxy.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-k8s-metrics@release" = {source = "git", git = "https://github.com/kubernetes/metrics.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-k8s-sigs-structured-merge-diff-v4@release" = {source = "git", git = "https://github.com/kubernetes-sigs/structured-merge-diff.git", include_regex = "^v4[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-moul-http2curl-v2@release" = {source = "git", git = "https://github.com/moul/http2curl.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-mvdan-gofumpt@release" = {source = "git", git = "https://github.com/mvdan/gofumpt.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-rsc-qr@release" = {source = "git", git = "https://github.com/rsc/qr.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"gum@release" = {source = "git", git = "https://github.com/charmbracelet/gum.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"kustomize@release" = {source = "git", git = "https://github.com/kubernetes-sigs/kustomize.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"libcds@release" = {source = "git", git = "https://github.com/khizmax/libcds.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"libcmis@release" = {source = "git", git = "https://github.com/tdf/libcmis.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"libeot@release" = {source = "git", git = "https://github.com/umanwizard/libeot.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"libfcache@release" = {source = "git", git = "https://github.com/libyal/libfcache.git", include_regex = "^20[0-9]{6}$"}
+"libfdata@release" = {source = "git", git = "https://github.com/libyal/libfdata.git", include_regex = "^20[0-9]{6}$"}
+"libnumbertext@release" = {source = "git", git = "https://github.com/Numbertext/libnumbertext.git", include_regex = "^1[.][0-9]+[.][0-9]+$"}
+"libstaroffice@release" = {source = "git", git = "https://github.com/fosnola/libstaroffice.git", include_regex = "^0[.][0-9]+[.][0-9]+$"}
+"libstoragemgmt@release" = {source = "git", git = "https://github.com/libstorage/libstoragemgmt.git", include_regex = "^1[.][0-9]+[.][0-9]+$"}
+"libudev-zero@release" = {source = "git", git = "https://github.com/illiliti/libudev-zero.git", include_regex = "^1[.][0-9]+[.][0-9]+$"}
+"libva-utils@release" = {source = "git", git = "https://github.com/intel/libva-utils.git", include_regex = "^2[.][0-9]+[.][0-9]+$"}
+"lief@release" = {source = "git", git = "https://github.com/lief-project/LIEF.git", include_regex = "^1[.][0-9]+[.][0-9]+$"}
+"llvm23@release" = {source = "git", git = "https://github.com/llvm/llvm-project.git", include_regex = "^llvmorg-23[.][0-9]+[.][0-9]+$", prefix = "llvmorg-"}
+"lpsolve@release" = {source = "git", git = "https://github.com/lp-solve/lp_solve.git", include_regex = "^5[.][0-9]+[.][0-9]+[.][0-9]+$"}
+"mythes@release" = {source = "git", git = "https://github.com/hunspell/mythes.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"noctalia@release" = {source = "git", git = "https://github.com/noctalia-dev/noctalia.git", include_regex = "^v5[.][0-9]+[.][0-9]+$", prefix = "v"}
+"node-exporter@release" = {source = "git", git = "https://github.com/prometheus/node_exporter.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"opencl-headers@release" = {source = "git", git = "https://github.com/KhronosGroup/OpenCL-Headers.git", include_regex = "^v20[0-9]{2}[.][0-9]{2}[.][0-9]{2}$", prefix = "v"}
+"pam@release" = {source = "git", git = "https://github.com/linux-pam/linux-pam.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"partclone@release" = {source = "git", git = "https://github.com/Thomas-Tsai/partclone.git", include_regex = "^0[.][0-9]+[.][0-9]+$"}
+"polkit@release" = {source = "git", git = "https://github.com/polkit-org/polkit.git", include_regex = "^[0-9]{3}$"}
+"postgresql-pgvector@release" = {source = "git", git = "https://github.com/pgvector/pgvector.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"prometheus@release" = {source = "git", git = "https://github.com/prometheus/prometheus.git", include_regex = "^v3[.][0-9]+[.][0-9]+$", prefix = "v"}
+"python-torch-ruyiai@commits" = {source = "git", git = "https://github.com/RuyiAI-Stack/pytorch.git", use_commit = true, branch = "riscv"}
+"softhsm@release" = {source = "git", git = "https://github.com/softhsm/SoftHSMv2.git", include_regex = "^2[.][0-9]+[.][0-9]+$"}
+"spdk@release" = {source = "git", git = "https://github.com/spdk/spdk.git", include_regex = "^v26[.][0-9]+$", prefix = "v"}
+"suitesparse@release" = {source = "git", git = "https://github.com/DrTimothyAldenDavis/SuiteSparse.git", include_regex = "^v7[.][0-9]+[.][0-9]+$", prefix = "v"}
+"tomlplusplus@release" = {source = "git", git = "https://github.com/marzer/tomlplusplus.git", include_regex = "^v3[.][0-9]+[.][0-9]+$", prefix = "v"}
+"vkpeak@release" = {source = "git", git = "https://github.com/nihui/vkpeak.git", include_regex = "^20[0-9]{6}$"}
+"ydotool@release" = {source = "git", git = "https://github.com/ReimuNotMoe/ydotool.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"zopfli@release" = {source = "git", git = "https://github.com/google/zopfli.git", include_regex = "^zopfli-1[.][0-9]+[.][0-9]+$", prefix = "zopfli-"}
+"zoxide@release" = {source = "git", git = "https://github.com/ajeetdsouza/zoxide.git", include_regex = "^v0[.][0-9]+[.][0-9]+$", prefix = "v"}
+"zxcvbn-c@release" = {source = "git", git = "https://github.com/tsyrogit/zxcvbn-c.git", include_regex = "^v2[.][0-9]+$", prefix = "v"}
+
+# A build tag (+N) is not an OpenJDK GA release. Keep the GA suffix visible.
+"openjdk-17@ga" = {source = "git", git = "https://github.com/openjdk/jdk17u.git", include_regex = "^jdk-17[.]0[.][0-9]+(?:[.][0-9]+)*-ga$", prefix = "jdk-"}
+"openjdk-21@ga" = {source = "git", git = "https://github.com/openjdk/jdk21u.git", include_regex = "^jdk-21[.]0[.][0-9]+(?:[.][0-9]+)*-ga$", prefix = "jdk-"}
+"openjdk-25@ga" = {source = "git", git = "https://github.com/openjdk/jdk25u.git", include_regex = "^jdk-25[.]0[.][0-9]+(?:[.][0-9]+)*-ga$", prefix = "jdk-"}
+"openjdk-latest@27-ga" = {source = "git", git = "https://github.com/openjdk/jdk27u.git", include_regex = "^jdk-27[.]0[.][0-9]+(?:[.][0-9]+)*-ga$", prefix = "jdk-"}
+"mock@release" = {source = "git", git = "https://github.com/rpm-software-management/mock.git", include_regex = "^mock-[0-9]+[.][0-9]+(?:[.][0-9]+)?-1$", prefix = "mock-", from_pattern = "-1$", to_pattern = ""}
+"capnproto@release" = {source = "git", git = "https://github.com/capnproto/capnproto.git", include_regex = "^v1[.][0-9]+[.][0-9]+$", prefix = "v"}
+"buddy-mlir@release" = {source = "git", git = "https://github.com/buddy-compiler/buddy-mlir.git", include_regex = "^release/v0[.]1[.][0-9]+$", prefix = "release/v"}
+"go-github-emicklei-go-restful@release" = {source = "git", git = "https://github.com/emicklei/go-restful.git", include_regex = "^v2[.][0-9]+[.][0-9]+$", prefix = "v"}
+"go-github-antithesishq-antithesis-sdk-go@noop" = {source = "git", git = "https://github.com/antithesishq/antithesis-sdk-go.git", include_regex = "^v0[.][0-9]+[.][0-9]+-default-no-op$", prefix = "v"}
+"go-googlecloud-go-internal@release" = {source = "git", git = "https://github.com/googleapis/google-cloud-go.git", include_regex = "^release-[0-9]+$"}
+# The SPEC checks this header against its local certdata snapshot, not the NSS release.
+"ca-certificates-mozilla@builtins" = {source = "regex", url = "https://raw.githubusercontent.com/mozilla/nss/master/lib/ckfw/builtins/nssckbi.h", regex = '(?m)^#define[ \t]+NSS_BUILTINS_LIBRARY_VERSION[ \t]+"([0-9]+[.][0-9]+)"[ \t]*$'}

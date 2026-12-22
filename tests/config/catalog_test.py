@@ -7,14 +7,16 @@
 """Contract and invariant tests for base catalog loading."""
 
 import os
+import re
 import tomllib
 from dataclasses import FrozenInstanceError, replace
 from itertools import permutations, product
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
-from lookout.config import ConfigError, ResolvedCatalog, load_catalog_dir
+from lookout.config import ConfigError, ResolvedCatalog, VersionTrack, load_catalog_dir
 from lookout.config.streams import parse_streams
 from lookout.config.versions import parse_versions
 
@@ -71,12 +73,61 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
         assert policy.watch == (non_comparable,)
     assert shipped_catalog.policy_for("openssl", "creek").comparison_track == "openssl"
     assert shipped_catalog.policy_for("openssl", "2027").comparison_track == "openssl@3.0"
-    assert shipped_catalog.tracks["openssl"].source == "jq"
     assert shipped_catalog.tracks["python-msgspec"].source == "anitya_stable"
     assert shipped_catalog.policy_for("python-msgspec", "creek").comparison_track == (
         "python-msgspec"
     )
     assert len(shipped_catalog.catalog_digest) == 64
+
+
+def test_creek_release_watches_do_not_change_other_streams_or_spec_inputs(
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    catalog = shipped_catalog
+    for name in ("pam", "llvm23", "python-torch-ruyiai"):
+        assert catalog.tracking_mode(name, "creek") == "watching"
+        assert catalog.tracking_mode(name, "2027") == "untracked"
+    assert catalog.policy_for("pam", "creek").monitors["rpm_spec"]["local_sources"] == (
+        "macros.pam",
+    )
+    assert catalog.tracks["python-torch-ruyiai@commits"].options["branch"] == "riscv"
+
+
+def test_creek_rules_separate_implementation_watches_and_release_series(
+    shipped_catalog: ResolvedCatalog,
+) -> None:
+    cat = shipped_catalog
+    for name, track in (("gcc", "gcc16"), ("llvm-defaults", "llvm23@release")):
+        assert cat.tracking_mode(name, "creek") == "watching"
+        assert cat.policy_for(name, "creek").watch == (track,)
+        assert cat.tracking_mode(name, "2027") == "untracked"
+    for package, expected in (("openssl", "4.1.0"), ("openssl-3", "3.6.5")):
+        policy = cat.policy_for(package, "creek")
+        assert policy.comparison_track
+        pattern = str(cat.tracks[policy.comparison_track].options["include_regex"])
+        for version in ("4.1.0", "3.6.5", "4.1.0-beta1", "3.6.5-rc1"):
+            assert bool(re.fullmatch(pattern, "openssl-" + version)) == (version == expected)
+    assert cat.tracking_mode("openssl-3", "2027") == "untracked"
+    for major in (17, 21, 25):
+        name = f"openjdk-{major}"
+        assert cat.tracking_mode(name, "creek") == "watching"
+        (watch,) = cat.active_watches(cat.policy_for(name, "creek"))
+        pattern = str(watch.options["include_regex"])
+        assert re.fullmatch(pattern, f"jdk-{major}.0.8.1-ga")
+        assert not re.fullmatch(pattern, f"jdk-{major}.0.9+1")
+        assert not re.fullmatch(pattern, f"jdk-{major + 1}.0.1-ga")
+
+
+def test_track_owns_the_options_it_fingerprints() -> None:
+    options = {"cratesio": "syn", "series": "2"}
+    track = VersionTrack("syn", "crates_index", MappingProxyType(options))
+    options["cratesio"] = "other"
+    assert track.options["cratesio"] == "syn"
+    assert replace(track).fingerprint == track.fingerprint
+    assert track == VersionTrack("syn", "crates_index", {"cratesio": "syn"}, series="2")
+    assert not track.accepts_version("3.0.0")
+    with pytest.raises(ConfigError):
+        VersionTrack("a", "pypi", {"pypi": "a"}, series="1")
 
 
 def test_crate_series_is_only_a_shorthand_for_the_same_probe() -> None:
@@ -95,7 +146,7 @@ def test_crate_series_is_only_a_shorthand_for_the_same_probe() -> None:
 @pytest.mark.parametrize("change", [
     {"source": "git"}, {"cratesio": "../x"}, {"include_regex": ".*"},
     {"series": 1}, {"series": "0"}, {"series": "0.0"}, {"series": "01"},
-    {"series": "1.2"}, {"series": "0.7.*"}, {"series": "0.7.0-rc.1"},
+    {"series": "1.2"}, {"series": "0.7.*"}, {"series": "0.7.0-rc.1"}, {"cratesio": "a" * 65},
 ])
 def test_ambiguous_crate_series_is_a_config_error(change: dict[str, object]) -> None:
     rule = {"source": "crates_index", "cratesio": "widget", "series": "0.7"}

@@ -337,7 +337,7 @@ def _cold_start(web: httpx2.Client, command: list[str], nv_log: Path) -> tuple[i
     assert ssl["obs_build"]["last_successful_version"] == "3.3.2"
     assert ssl["upstream_version"]["fact_state"] == "outdated"
     assert ssl["upstream_version"]["latest_version"] == "3.4.0"
-    assert ssl["upstream_version"]["track_label"] == "3.x"
+    assert ssl["upstream_version"]["track_label"] == "4.x"
     sbi = web.get("/api/v1/packages/opensbi").raise_for_status().json()
     assert sbi["spec"]["targets"]["rva23"]["status"] == "ok"
     assert sbi["spec"]["targets"]["x86_64"]["status"] == "not_applicable"
