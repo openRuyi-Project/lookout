@@ -28,6 +28,13 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
   A nonempty %check is **not** proof of a passing test.
 * `gaps`: untracked version comparisons, ordered by descending reverse dependency
   count then name. An absent comparison does not imply absent source evidence.
+  Each row includes a proposed_track object or null and a review_reason. These
+  are suggestions, never writes. Review exact Source0, stream policy and current
+  release before adding a namesake rule to versions.toml. Explicit removals,
+  watches, pinned patches, prereleases and conflicting identities are not filled.
+  A Go suggestion requires the declared module to agree with the repository,
+  tag and major. Check the module proxy and review the change in advisory
+  identity before replacing Git evidence.
 * `monitor`: repeat `--package` to sample a cohort. Omit it to consider the stream.
   A targeted registry check also reads the configured Rust compiler, but only
   checks and publishes the named packages. Ecosystem checks need the full
@@ -36,6 +43,14 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
   No entry in `outcomes` means no finding was produced, not a successful check.
   Public checks disclose project identifiers, exact versions or commit IDs to
   the respective provider. Do not use them for confidential inventories.
+
+A standard Cargo series can reuse a fresh registry index from the same project.
+One index supplies all requested lines; each excludes withdrawn and prerelease
+versions independently. Only due or new lines may borrow. Backoff, a newer
+track probe, an invalid index or an ambiguous identity cannot be overridden.
+The comparison expires no later than its inputs. Reuse does not count as a
+network probe, refresh the index or manufacture a last successful probe time.
+A cache miss uses the normal version runner.
 
 ## Cross-check a SPEC gap against published RPMs
 
@@ -88,8 +103,19 @@ inventory. No schema migration or alias table is needed. Until refreshed, old
 facts cannot establish an RPM binding and old repository indexes cannot supply
 new evidence.
 
-* Start at `/dependencies?stream=creek`. The JSON equivalent,
-  `/api/v1/dependencies?stream=creek`, reads one published inventory snapshot.
+* Start at `/dependencies?stream=creek`. **Review first** is a shortcut, not
+  an additional category: it shows version conflicts and build requirements
+  with no provider seen. Check whether the published requester matches the
+  SPEC before changing a constraint. **No provider seen** separates Rust
+  crate capabilities from other requirements; **Unverified** includes
+  providers that advertise a name without a version.
+* Search across groups by capability, package or binary. A package page links
+  to its exact requester scope (`source`), not a substring search. Each page
+  lists up to 25 groups. Expand a large group to page through its requesters;
+  targets share a row only when the displayed evidence agrees. A source can
+  appear in multiple groups. These counts are **not** broken package counts.
+* The full export at `/api/v1/dependencies?stream=creek` is unaffected by
+  display filters. It reads one published inventory snapshot.
   It groups unresolved, visible unmet requirements by result, relation, capability
   and constraint. Each site retains the consumer, target and evidence. Counts of
   matches, unchecked sites, unknown requirements, omitted entries and skipped
@@ -149,7 +175,9 @@ lock excludes competing users of the same cache (registry/license and
 security/KEV share locks). An OBS tick can finish during a probe. If the
 revision changes, the monitor rereads its input scope outside the writer,
 checks the published HEAD and entries, then fences that revision inside
-the write transaction. A displaced input or busy writer means exit 75;
+the write transaction. Extending a SPEC or candidate lease without changing
+its content does not displace a result or extend its original deadline.
+A shorter lease, changed input or busy writer means exit 75;
 retry from a new inventory. Failed publication stores neither cache nor results.
 
 Defaults: 100 requests, 45 seconds of request budget, 8 MiB per
@@ -162,6 +190,13 @@ retires unseen rows. Completed work can publish on exit 1:
   After a budget stop they continue with cached responses only. A skipped
   check is not a negative observation.
 
+* Ecosystem checks alternate Go and CPAN packages, preserving impact order
+  within each queue. The first queue alternates every ten minutes. One package
+  can need several requests; this is not an equal request allocation.
+* NVD uses the first page of each CPE query to schedule due work before
+  OSV and early refreshes after OSV. Early slots fall 20–60 minutes before
+  expiry, without changing the hard deadline. A host whose next allowed
+  request is outside the window yields to other hosts.
 * Security sends registry releases and exact commits before repository tags.
   Separate batches of up to 128 keys keep slow tag lookups out of otherwise
   fast requests. Completed batches publish in one revision-checked transaction.
@@ -169,7 +204,14 @@ retires unseen rows. Completed work can publish on exit 1:
   leaves priority unverified. Only POST to OSV `/v1/querybatch` gets a 30 s read
   timeout. Other timeouts stay at 12 s or less. The remaining request budget
   caps both. Running out of local time does not start a provider cooldown.
-* GitHub returns `github_complete=false` on interruption. A partial scan can
+* GitHub only uses a token explicitly selected by `--github-token-file`,
+  on issue-list and PR-file GETs to `api.github.com`. The collector's
+  `github_token_file` setting does not authorize a monitor. Authenticated
+  [conditional GETs](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#use-conditional-requests-if-appropriate)
+  still consume local slots. `github_full_scope` distinguishes samples
+  from repository sweeps. `github_pages_at` records the oldest successful
+  issue-list page check, not the CLI run time; interrupted scans return null.
+  GitHub returns `github_complete=false` on interruption. A partial scan can
   add confirmed paths and issue hints. Only a complete PR file list without
   any SPECS paths permits title or label hints for that PR. A
   [3,000-file ceiling](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)
@@ -331,12 +373,19 @@ and [pre-cutover observation](deployment.md). Neither endpoint checks a running 
 
 ## Current maintenance queues
 
-Use the **Maintenance queues** menu, or pass one `action` on `/`,
+Use the **Current work** menu, or pass one `action` on `/`,
 `/api/v1/packages` or `/api/v1/worklist`. For example,
 `/api/v1/worklist?stream=creek&action=kev&sort=impact&monitoring=true`.
 Search, facets and export apply to the same queue. Each response uses one
 read snapshot and clock. At a later time, evidence may expire even without
 a revision change. An unpublished inventory returns 503, not an empty queue.
+
+**Clear filters** and leaving a queue are different actions. A last-reported
+state can include expired evidence. Follow a package link from a report and
+use the return link to recover the selected page and filters, not a frozen
+snapshot. On `/status`, open a domain's stale or error count to see its packages.
+Counts overlap across domains. On `/security`, only candidates with CVE IDs
+can be compared by CVE; `/kev` lists upstream events even without a local match.
 
 | action | Evidence required |
 | --- | --- |

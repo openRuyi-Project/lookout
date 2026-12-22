@@ -10,12 +10,14 @@ import json
 import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import zip_longest
 from typing import Any, Literal, cast
 from urllib.parse import quote
 
 from packaging.version import Version
 
 from lookout.domains.upstream_version.models import (
+    go_root_module,
     is_valid_go_module_path,
     parse_semver,
     semver_sort_key,
@@ -44,6 +46,22 @@ _GO_ARCHIVE = re.compile(
 
 def _escaped(name: str) -> str:
     return quote(re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name), safe="/!")
+
+
+def go_proposal(s: Subject) -> dict[str, str] | None:
+    """A repository alone cannot establish a module path or major version."""
+    base = s.rpm_version
+    if not base or parse_semver(base) != (base, None) or s.version != f"v{base}":
+        return None
+    if not s.project or not s.project.startswith("https://github.com/"):
+        return None
+    module = go_root_module(s.project.removeprefix("https://"), base)
+    if module != s.go_module or not is_valid_go_module_path(module):
+        return None
+    return {
+        "source": "go_proxy", "url": f"https://proxy.golang.org/{_escaped(module)}/@latest",
+        "prefix": "v", "from_pattern": "[+]incompatible$", "to_pattern": "",
+    }
 
 
 def _tag(version: str) -> str:
@@ -360,6 +378,19 @@ class _Packages:
         )
 
 
+def poll_order(subjects: Sequence[Subject], now: int, *, explicit: bool) -> list[Subject]:
+    """Preserve impact order inside each ecosystem, not across unrelated providers."""
+    go = [s for s in subjects if s.ecosystem == "Go"]
+    cpan = [
+        s for s in subjects
+        if s.ecosystem == "CPAN" and requirements_scope(s, explicit=explicit) == "check"
+    ]
+    # A single package can exhaust a small budget. Alternate first pick on
+    # successive ten-minute polls; an empty lane leaves the other all the work.
+    lanes = (cpan, go) if (now // 600) % 2 else (go, cpan)
+    return [s for pair in zip_longest(*lanes) for s in pair if s is not None]
+
+
 def prepare(
     subjects: Sequence[Subject], pool: FetchPool, *, explicit: bool
 ) -> Callable[[Subject], Iterable[Finding]]:
@@ -430,7 +461,9 @@ def requirements_scope(s: Subject, *, explicit: bool) -> Literal["check", "skip"
         or monitor_disabled(_DOMAIN, s.disabled)
     ):
         return "inactive"
-    if explicit or s.candidate or "upstream_requirements" in s.monitors:
+    rule = s.monitors.get("upstream_requirements", {})
+    current = rule.get("current") is True or (s.ecosystem == "Go" and "go" in rule)
+    if explicit or s.candidate or current:
         return "check"
     return "skip"
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from lookout.config import PackagePolicy, ResolvedCatalog, VersionTrack
+from lookout.config.versions import crate_series
 from lookout.domains.rpm_spec.models import (
     SourceIdentity,
     SpecFact,
@@ -19,8 +20,10 @@ from lookout.domains.rpm_spec.models import (
     decode_spec_fact,
     is_usable_rpm_version,
 )
+from lookout.domains.upstream_requirements.models import public_pypi_version
 from lookout.domains.upstream_version.models import (
     decode_upstream_version_fact,
+    parse_semver,
     resolve_source_release,
     source_snapshot,
     source_tag,
@@ -53,20 +56,31 @@ class Inventory:
     entries: dict[str, Entry]
     total: int
 
-    def same_inputs(self, other: Inventory) -> bool:
-        if self.head != other.head or self.entries.keys() != other.entries.keys():
-            return False
+    def input_drift(self, other: Inventory) -> str | None:
+        """Return the first reason an in-flight result cannot be published."""
+        if self.stream_id != other.stream_id or self.head != other.head:
+            return "stream or Git HEAD changed"
+        if self.entries.keys() != other.entries.keys():
+            return "package set changed"
         # versions is derived from every entry below. Comparing that shared
         # mapping once per package would make the drift check quadratic.
         for name, entry in self.entries.items():
             fresh = other.entries[name]
             subject = replace(entry.subject, versions=fresh.subject.versions)
-            # Renewal alone cannot invalidate a release check. A shorter lease can.
+            # The result retains its original deadlines. Only a shorter
+            # lease could let it outlive its evidence.
             if fresh.deadline < entry.deadline:
-                return False
-            if replace(entry, subject=subject, deadline=fresh.deadline) != fresh:
-                return False
-        return True
+                return "SPEC lease shortened"
+            if fresh.subject.candidate != subject.candidate:
+                return "candidate changed"
+            if fresh.candidate_deadline < entry.candidate_deadline:
+                return "candidate lease shortened"
+            if replace(
+                entry, subject=subject, deadline=fresh.deadline,
+                candidate_deadline=fresh.candidate_deadline,
+            ) != fresh:
+                return "package inputs changed"
+        return None
 
 
 def _candidate(row: sqlite3.Row, policy: PackagePolicy, track: VersionTrack | None) -> str | None:
@@ -125,6 +139,49 @@ def identify_source(
     ):
         return replace(base, source_repository=spec.url), "reviewed_repository"
     return base, "no_registry"
+
+
+def track_proposal(
+    entry: Entry, policy: PackagePolicy, removed: frozenset[str] = frozenset()
+) -> tuple[dict[str, str] | None, str]:
+    """Propose a namesake track for review, never a new effective binding."""
+    s = entry.subject
+    if entry.track or entry.version_state != "untracked":
+        return None, "already_bound"
+    if s.name in removed:
+        return None, "overlay_removed"
+    if policy.comparison_track != s.name or policy.watch:
+        return None, "explicit_policy"
+    if entry.origin == "source_tag" and s.go_module:
+        from .ecosystems import go_proposal
+
+        rule = go_proposal(s)
+        return rule, "go_root_release" if rule else "needs_module_review"
+    if entry.origin != "source0":
+        return None, "needs_registry_identity"
+    return _registry_proposal(s)
+
+
+def _registry_proposal(s: Subject) -> tuple[dict[str, str] | None, str]:
+    if not s.project:
+        return None, "needs_registry_identity"
+    if s.version != s.rpm_version:
+        return None, "version_mismatch"
+    if s.ecosystem == "PyPI":
+        version = public_pypi_version(s.version)
+        if version is None or version.is_prerelease:
+            return None, "needs_release_policy"
+        return {"source": "pypi", "pypi": s.project}, "pypi_release"
+    if s.ecosystem != "crates.io":
+        return None, "needs_release_policy"
+    # Only a plain release round-trips; neither prerelease nor build labels may be lost.
+    if parse_semver(s.version) != (s.version, None):
+        return None, "needs_release_policy"
+    series = crate_series(s.version)
+    # The name can corroborate a maintenance line, never establish crate identity.
+    if series == s.version or s.name != f"rust-{s.project.replace('_', '-')}-{series}":
+        return None, "needs_series_policy"
+    return {"source": "crates_index", "cratesio": s.project, "series": series}, "crate_series"
 
 
 def _entry(

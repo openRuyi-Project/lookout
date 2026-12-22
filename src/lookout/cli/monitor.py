@@ -18,8 +18,14 @@ from urllib.parse import urlsplit
 
 from lookout.cli._common import add_catalog_arguments
 from lookout.cli.collect import CollectorBusy, collection_writer, exclusive_run
-from lookout.config import CatalogManager, ResolvedCatalog
-from lookout.domains.monitoring.inventory import Entry, load_inventory, monitor_scope
+from lookout.config import CatalogManager
+from lookout.config.runtime import load_secret_file
+from lookout.domains.monitoring.inventory import (
+    Entry,
+    load_inventory,
+    monitor_scope,
+    track_proposal,
+)
 from lookout.domains.monitoring.models import SCOPES, effective_disabled
 from lookout.kernel import (
     StalePublicationError,
@@ -63,8 +69,9 @@ def _row(entry: Entry) -> dict[str, Any]:
 
 
 def _inspect(
-    conn: sqlite3.Connection, catalog: ResolvedCatalog, args: argparse.Namespace, now: int
+    conn: sqlite3.Connection, manager: CatalogManager, args: argparse.Namespace, now: int
 ) -> dict[str, Any]:
+    catalog = manager.current
     stream = str(args.stream)
     gaps = args.command == "gaps"
     inv = load_inventory(
@@ -83,7 +90,13 @@ def _inspect(
         "catalog_digest": catalog.catalog_digest,
     }
     if gaps:
-        return data | {"total": inv.total, "items": [_row(e) for e in inv.entries.values()]}
+        items: list[dict[str, Any]] = []
+        for name, entry in inv.entries.items():
+            proposal, reason = track_proposal(
+                entry, catalog.policy_for(name, stream), manager.removed_tracks
+            )
+            items.append(_row(entry) | {"proposed_track": proposal, "review_reason": reason})
+        return data | {"total": inv.total, "items": items}
     name = str(args.package)
     entry = inv.entries.get(name)
     if entry is None:
@@ -133,6 +146,11 @@ def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
     feed_only = args.check == "kev"
     if feed_only and args.package:
         raise ValueError("--check kev refreshes a global catalog; omit --package")
+    token = None
+    if args.github_token_file is not None:
+        if args.check != "github":
+            raise ValueError("--github-token-file requires --check github")
+        token = load_secret_file(args.github_token_file, "--github-token-file")
     # Only overlap probes that cannot replace each other's HTTP cache entries.
     scope_key = {"license": "registry", "kev": "security"}.get(args.check, args.check)
     db = manager.settings.db_path
@@ -143,7 +161,9 @@ def _poll(manager: CatalogManager, args: argparse.Namespace) -> dict[str, Any]:
         open_client(DEFAULT_TIMEOUT) as http,
     ):
         now = now_sec(None)
-        client = EvidenceClient(conn, http, now, args.max_requests, args.max_seconds)
+        client = EvidenceClient(
+            conn, http, now, args.max_requests, args.max_seconds, github_token=token
+        )
         if feed_only:
             return refresh_kev(client, publish=publish)
         selected: frozenset[str] = frozenset(args.package)
@@ -188,9 +208,12 @@ def run(manager: CatalogManager, args: argparse.Namespace) -> int:
             data = _repository(manager, args)
         elif args.command == "monitor":
             data = _poll(manager, args)
+            if args.summary:
+                # Large review lists need not fit a single journal record.
+                data.pop("review", None)
         else:
             with closing(open_reader(manager.settings.db_path)) as conn:
-                data = _inspect(conn, manager.current, args, now_sec(None))
+                data = _inspect(conn, manager, args, now_sec(None))
         print(json.dumps(data, ensure_ascii=False))
         if args.command == "repo-check":
             return int(any(t["state"] == "error" for t in data["targets"].values()))
@@ -219,7 +242,7 @@ def _budget(raw: str) -> int:
 def configure_parsers(sub: Any) -> None:
     for command, help_text in (
         ("explain", "Inspect one published package and its rule provenance offline"),
-        ("gaps", "Rank untracked packages by reverse dependencies offline"),
+        ("gaps", "Rank untracked packages and suggest Source0 tracks for offline review"),
         ("repo-check", "Index published RPM versions, providers and requirement owners"),
         ("monitor", "Check a published inventory against a bounded public provider"),
     ):
@@ -242,12 +265,18 @@ def configure_parsers(sub: Any) -> None:
         elif command == "gaps":
             parser.add_argument("--limit", type=_budget, default=0, help="Zero lists all matches")
         else:
+            parser.add_argument(
+                "--github-token-file", help="Dedicated read-only credential for --check github"
+            )
             parser.add_argument("--check", choices=(*SCOPES, "kev"), required=True)
             parser.add_argument(
                 "--package", action="append", default=[], help="Repeat for a sample"
             )
             parser.add_argument(
                 "--max-requests", type=_budget, default=100, help="Zero uses cache only"
+            )
+            parser.add_argument(
+                "--summary", action="store_true", help="Omit the package review list from JSON"
             )
             parser.add_argument("--max-seconds", type=_budget, default=45)
         parser.set_defaults(handler=run)

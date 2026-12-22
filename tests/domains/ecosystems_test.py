@@ -16,7 +16,7 @@ import httpx2
 import pytest
 
 from lookout.domains.monitoring.collector.http import EvidenceClient
-from lookout.domains.monitoring.ecosystems import check_many
+from lookout.domains.monitoring.ecosystems import check_many, poll_order
 from lookout.domains.monitoring.models import BudgetReached, FetchError, FetchNotFound, Subject
 from lookout.kernel import commit_package_batch, open_writer
 
@@ -31,6 +31,16 @@ _GO = Subject(
     mappings={"go": "compiler"},
 )
 _PERL = Subject("perl-x", "2.4", "CPAN", "X", candidate="2.5", versions={"perl": "5.32.0"})
+
+
+def test_one_slot_rotates_across_ecosystems_without_reordering_peers() -> None:
+    go = [replace(_GO, name=n) for n in ("go-z", "go-a", "go-b")]
+    skipped = replace(_PERL, candidate=None, name="provider")
+    subjects = [*go, skipped, _PERL]
+    # A current-only provider can supply evidence without taking a polling slot.
+    assert poll_order(subjects, 435, explicit=False) == [go[0], _PERL, *go[1:]]
+    assert poll_order(subjects, 1036, explicit=False) == [_PERL, *go]
+    assert poll_order(subjects, 1036, explicit=True) == [skipped, go[0], _PERL, *go[1:]]
 
 
 class _Fixture:
@@ -207,11 +217,11 @@ def test_no_candidate_or_disabled_checks_do_not_fetch() -> None:
     disabled = replace(_GO, disabled=frozenset({"yanked", "upstream_requirements"}))
     assert not any(check_many([current, disabled], fixture).values())
     assert fixture.asked == []
-    assert (
-        check_many([current], fixture, selected=frozenset({current.name}))[current.name][0].state
-        == "error"
-    )
-    assert fixture.asked == ["X@2.4"]
+    scheduled = replace(current, monitors={"upstream_requirements": {"current": True}})
+    for package, selection in ((scheduled, frozenset[str]()), (current, frozenset({current.name}))):
+        assert check_many([package], fixture, selected=selection)[current.name][0].state == "error"
+        assert fixture.asked == ["X@2.4"]
+        fixture.asked.clear()
 
 
 def test_go_contradictory_module_identity_suppresses_all_queries() -> None:

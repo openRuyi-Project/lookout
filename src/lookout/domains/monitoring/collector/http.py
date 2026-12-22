@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 import httpx2
 
+from lookout.config import SecretToken
 from lookout.domains.upstream_requirements.models import pypi_subject_key
 from lookout.kernel import UpstreamEvidenceWrite
 from lookout.kernel.http import InvalidResponse, read_conditional, request_headers
@@ -114,8 +115,13 @@ def _compact(host: str, raw: bytes) -> str:
 
 class EvidenceClient:
     def __init__(
-        self, conn: sqlite3.Connection, client: httpx2.Client, now: int, budget: int, seconds: int
+        self, conn: sqlite3.Connection, client: httpx2.Client, now: int, budget: int, seconds: int,
+        *, github_token: SecretToken | None = None,
     ) -> None:
+        if github_token and not re.fullmatch(r"[!-~]+", github_token.reveal()):
+            raise ValueError("Invalid GitHub credential")
+        self._github_token = github_token
+        self.github_pages_at: int | None = None
         self.conn = conn
         self.client = client
         self.now = now
@@ -145,7 +151,7 @@ class EvidenceClient:
         self._size = 0
         self._memory: dict[str, tuple[_Document, int]] = {}
 
-    def registry_order(self, urls: set[str]) -> dict[str, tuple[bool, int]]:
+    def refresh_order(self, urls: set[str]) -> dict[str, tuple[bool, int]]:
         """Cold first; use spare capacity for a stable early slot, never a longer lease."""
         # Failed keys have no package observation. Schedule by HTTP resource,
         # shared by all maintenance lines, and only load the requested slice.
@@ -178,8 +184,13 @@ class EvidenceClient:
         order: dict[str, tuple[bool, int]] = {}
         for key, (attempted, deadline, ttl) in latest.items():
             left = deadline - self.now
-            # Stagger the last hour across twelve slots. The hard expiry does not move.
-            if ttl == _DEFAULT_TTL and 0 < left <= (1 + int(key[-8:], 16) % 12) * 300:
+            # NVD polls every ten minutes. Leave at least one missed tick
+            # before hard expiry; an early attempt never extends the lease.
+            slot = int(key[-8:], 16)
+            lead = (1 + slot % 12) * 300
+            if key.startswith("services.nvd.nist.gov:"):
+                lead = (2 + slot % 5) * 600
+            if ttl == _DEFAULT_TTL and 0 < left <= lead:
                 self._early.add(key)
             order[keys[key]] = (left > 0, attempted)
         return order
@@ -210,25 +221,39 @@ class EvidenceClient:
                 raise
         return self._attempt(url, host, None, tag, 3.0)
 
+    def _take_slot(self, host: str) -> float:
+        now = time.monotonic()
+        if self.remaining <= 0 or now >= self.stop:
+            raise BudgetReached("request or time budget exhausted")
+        if host in self._cooldown:
+            raise ProbeDeferred("Provider cooling down: " + host)
+        # An unavailable NVD slot is not a spent OSV budget.
+        ready = self._resume.get(host, now)
+        if ready >= self.stop:
+            raise ProbeDeferred("Next request outside this window: " + host)
+        if ready > now:
+            time.sleep(ready - now)
+        start = time.monotonic()
+        if start >= self.stop:
+            raise BudgetReached("request or time budget exhausted")
+        self.remaining -= 1
+        self.sent[host] += 1
+        self._resume[host] = start + _SPACING.get(host, 0.1)
+        return self.stop - start
+
     def _attempt(
         self, url: str, host: str, body: dict[str, Any] | None, tag: str | None, cap: float
     ) -> tuple[_Document | None, str | None]:
-        if host in self._cooldown:
-            raise ProbeDeferred("Provider cooling down: " + host)
-        delay = max(0.0, self._resume.get(host, 0.0) - time.monotonic())
-        if self.remaining <= 0 or time.monotonic() + delay >= self.stop:
-            raise BudgetReached("request or time budget exhausted")
-        if delay:
-            time.sleep(delay)
-        remaining = self.stop - time.monotonic()
-        if remaining <= 0:
-            raise BudgetReached("request or time budget exhausted")
+        remaining = self._take_slot(host)
         timeout = min(cap, remaining)
         read = min(30.0, remaining) if body is not None and url == OSV_BATCH_URL else timeout
-        self.remaining -= 1
-        self.sent[host] += 1
-        self._resume[host] = time.monotonic() + _SPACING.get(host, 0.1)
         headers = request_headers(etag=tag if body is None else None)
+        # Never attach a credential to the multi-provider client or to redirects.
+        if self._github_token and body is None and host == "api.github.com" and re.fullmatch(
+            r"/repos/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/(?:issues|pulls/[0-9]+/files)",
+            urlsplit(url).path,
+        ):
+            headers["Authorization"] = "Bearer " + self._github_token.reveal()
         with self.client.stream(
             "POST" if body is not None else "GET",
             url,
@@ -410,7 +435,7 @@ class EvidenceClient:
                     )
                     self._check_deferred(host, msg)
                 if url.endswith(("/identifiers/purl", "/querybatch")):
-                    raise BudgetReached("Provider unavailable: " + host) from None
+                    raise ProbeDeferred("Provider unavailable: " + host) from None
                 raise FetchError("Provider unavailable") from None
             if self.remaining != before and isinstance(data, bytes):
                 self._size += len(data)
@@ -419,15 +444,17 @@ class EvidenceClient:
                 self.renewed[host] += 1
             if key in self.writes or host == "endoflife.date":
                 self._memory[fp] = (data, deadline)
-        return self._consume(host, ttl, consumers, data, deadline, before)
+        return self._consume(url, host, ttl, consumers, data, deadline, before)
 
     def _consume(
-        self, host: str, ttl: int, consumers: tuple[tuple[str, str], ...],
+        self, url: str, host: str, ttl: int, consumers: tuple[tuple[str, str], ...],
         data: _Document, deadline: int, before: int,
     ) -> bytes:
         if self.remaining == before:
             self.hits += 1
         if host == "api.github.com" and ttl == POLL_SECONDS:
+            if urlsplit(url).path.endswith("/issues"):
+                self.github_pages_at = min(self.github_pages_at or self.now, deadline - ttl)
             # Page polls and confirmed links have different clocks. Anchor
             # both to the successful fetch, never the time of a cache replay.
             deadline += LINK_SECONDS - POLL_SECONDS

@@ -66,7 +66,7 @@ def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, 
     findings: dict[str, Finding] = {}
     reason = None
     try:
-        for name, finding in advisory.scan(subjects, fetch):
+        for name, finding in advisory.scan(subjects, fetch, refresh_order=fetch.refresh_order):
             findings[name] = finding
     except BudgetReached as exc:
         reason = str(exc)
@@ -77,7 +77,7 @@ def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, 
 
 def _order_registry(subjects: list[Subject], fetch: EvidenceClient) -> None:
     urls = {s.name: url for s in subjects if (url := registry.registry_url(s))}
-    order = fetch.registry_order(set(urls.values()))
+    order = fetch.refresh_order(set(urls.values()))
     # Stable ties preserve impact order. A retrying high-impact crate
     # cannot consume the first slot on every timer tick.
     subjects.sort(key=lambda s: order.get(urls.get(s.name, ""), (False, 0)))
@@ -102,7 +102,8 @@ def _evaluate(
         return _security(subjects, fetch)
     if check == "ecosystems":
         assess = ecosystems.prepare(usable, fetch, explicit=bool(selected))
-        return _independent(subjects, fetch, assess)
+        order = ecosystems.poll_order(subjects, fetch.now, explicit=bool(selected))
+        return _independent(order, fetch, assess)
     if check == "registry" and fetch.remaining:
         _order_registry(subjects, fetch)
     return _independent(subjects, fetch, lambda s: _single_package(check, s, fetch))
@@ -360,8 +361,8 @@ def _publication_revision(
     current = load_inventory(
         conn, catalog, inv.stream_id, now, selected=monitor_scope(check, selected, catalog)
     )
-    if not inv.same_inputs(current):
-        raise StalePublicationError("monitor inputs changed during collection; rerun the pass")
+    if reason := inv.input_drift(current):
+        raise StalePublicationError(f"monitor inputs changed during collection: {reason}; rerun")
     return current.revision
 
 
@@ -412,7 +413,14 @@ def run_checks(
         "observations_written": len(writes),
         "interrupted": reason,
         **(
-            {"github_complete": reason is None, "github_deferred": sorted(deferred)}
+            {
+                "catalog_digest": catalog.catalog_digest,
+                "stream_fingerprint": catalog.streams[sid].fingerprint,
+                "github_complete": reason is None and client.github_pages_at is not None,
+                "github_deferred": sorted(deferred),
+                "github_full_scope": not selected and client.github_pages_at is not None,
+                "github_pages_at": client.github_pages_at if reason is None else None,
+            }
             if check == "github" else {}
         ),
         "review": [

@@ -9,7 +9,7 @@
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import batched, starmap
 from typing import Annotated, Any
 from urllib.parse import quote, urlencode
@@ -370,27 +370,38 @@ class _NvdPage(BaseModel):
     vulnerabilities: list[_Entry]
 
 
-def _nvd_matches(prefix: str, version: str, fetch: Fetch) -> _Matches:
-    matches: _Matches = {}
-    start, total = 0, None
-    for _ in range(50):
+@dataclass(frozen=True, slots=True)
+class _NvdQuery:
+    subject: Subject
+    prefix: str
+    project: str
+    version: str
+
+    def url(self, start: int = 0) -> str:
         params = urlencode(
             dict(
-                cpeName=f"{prefix}{version}:*:*:*:*:*:*:*",
+                cpeName=f"{self.prefix}{self.version}:*:*:*:*:*:*:*",
                 isVulnerable="",
                 noRejected="",
                 startIndex=start,
                 resultsPerPage=200,
             )
         )
-        page = _NvdPage.model_validate_json(fetch(f"{_NVD}?{params}"), strict=True)
+        return f"{_NVD}?{params}"
+
+
+def _nvd_matches(query: _NvdQuery, fetch: Fetch) -> _Matches:
+    matches: _Matches = {}
+    start, total = 0, None
+    for _ in range(50):
+        page = _NvdPage.model_validate_json(fetch(query.url(start)), strict=True)
         if page.startIndex != start or total not in (None, page.totalResults):
             break
         total = page.totalResults
         for entry in page.vulnerabilities:
             if entry.cve.vulnStatus == "Rejected":
                 continue
-            if not any(config.mentions(prefix) for config in entry.cve.configurations):
+            if not any(config.mentions(query.prefix) for config in entry.cve.configurations):
                 raise ValueError("NVD CPE mismatch")
             matches[entry.cve.id] = entry.cve
         start += len(page.vulnerabilities)
@@ -401,7 +412,7 @@ def _nvd_matches(prefix: str, version: str, fetch: Fetch) -> _Matches:
     raise ValueError("Incomplete NVD page")
 
 
-def _nvd(s: Subject, cfg: Mapping[str, Any], fetch: Fetch) -> Finding:
+def _nvd_query(s: Subject, cfg: Mapping[str, Any]) -> _NvdQuery | None:
     vendor, product, part = cfg.get("vendor"), cfg.get("product"), cfg.get("part", "a")
     version = s.rpm_version or s.version
     if (
@@ -412,13 +423,10 @@ def _nvd(s: Subject, cfg: Mapping[str, Any], fetch: Fetch) -> Finding:
         )
         or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}", version)
     ):
-        return Finding("security", "unknown", "NVD needs an exact version and a reviewed CPE")
+        return None
     prefix = f"cpe:2.3:{part}:{vendor}:{product}:"
-    try:
-        project = f"{vendor}:{product}" if part == "a" else f"{part}:{vendor}:{product}"
-        return _finding(s, ("NVD", project, version), _nvd_matches(prefix, version, fetch))
-    except ValueError, FetchError:
-        return _ERROR
+    project = f"{vendor}:{product}" if part == "a" else f"{part}:{vendor}:{product}"
+    return _NvdQuery(s, prefix, project, version)
 
 
 def _batches(keys: Iterable[_Key]) -> Iterator[tuple[_Key, ...]]:
@@ -432,11 +440,33 @@ def _batches(keys: Iterable[_Key]) -> Iterator[tuple[_Key, ...]]:
         yield from batched(group, 128, strict=False)
 
 
-def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Finding]]:
+type RefreshOrder = Callable[[set[str]], dict[str, tuple[bool, int]]]
+
+
+def _nvd_lanes(
+    queries: list[_NvdQuery], refresh_order: RefreshOrder | None,
+) -> tuple[list[_NvdQuery], list[_NvdQuery]]:
+    if not queries or not refresh_order:
+        return queries, []
+    jobs = [(q.url(), q) for q in queries]
+    order = refresh_order({url for url, _ in jobs})
+    ranked = [(order.get(url, (False, 0)), q) for url, q in jobs]
+    due: list[_NvdQuery] = []
+    warm: list[_NvdQuery] = []
+    for (fresh, _), q in sorted(ranked, key=lambda job: job[0]):
+        (warm if fresh else due).append(q)
+    return due, warm
+
+
+def scan(
+    subjects: Sequence[Subject], pool: FetchPool, *,
+    refresh_order: RefreshOrder | None = None,
+) -> Iterator[tuple[str, Finding]]:
     """Yield only finished decisions. An interruption is not a negative OSV result."""
     # A deferred NVD lookup must not discard OSV work (or vice versa).
     deferred = None
     grouped: dict[_Key, list[Subject]] = defaultdict(list)
+    queries: list[_NvdQuery] = []
     for subject in subjects:
         if "security" in subject.disabled:
             continue
@@ -445,15 +475,32 @@ def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Fi
             continue
         cfg = subject.monitors.get("security", {})
         if provider == "NVD":
-            read = pool.for_signals((subject.name, "security"))
-            try:
-                yield subject.name, _nvd(subject, cfg, read)
-            except ProbeDeferred as exc:
-                deferred = deferred or str(exc)
+            if query := _nvd_query(subject, cfg):
+                queries.append(query)
+            else:
+                yield subject.name, Finding(
+                    "security", "unknown", "NVD needs an exact version and a reviewed CPE"
+                )
         elif key := _subject_key(subject, cfg):
             grouped[key].append(subject)
         else:
             yield subject.name, Finding("security", "unknown", "No exact release or commit")
+
+    def nvd(batch: list[_NvdQuery]) -> Iterator[tuple[str, Finding]]:
+        nonlocal deferred
+        for q in batch:
+            name = q.subject.name
+            try:
+                matches = _nvd_matches(q, pool.for_signals((name, "security")))
+                yield name, _finding(q.subject, ("NVD", q.project, q.version), matches)
+            except ProbeDeferred as exc:
+                deferred = deferred or str(exc)
+            except ValueError, FetchError:
+                yield name, _ERROR
+
+    # Spend spare slots on early renewals only after due work from both sources.
+    due, warm = _nvd_lanes(queries, refresh_order)
+    yield from nvd(due)
 
     def reader(keys: Iterable[_Key]) -> Fetch:
         return pool.for_signals(*((s.name, "security") for k in keys for s in grouped[k]))
@@ -468,6 +515,7 @@ def scan(subjects: Sequence[Subject], pool: FetchPool) -> Iterator[tuple[str, Fi
             for s in grouped[key]:
                 yield s.name, _finding(s, key, complete[key]) if key in complete else _ERROR
 
+    yield from nvd(warm)
     if deferred:
         raise ProbeDeferred(deferred)
 

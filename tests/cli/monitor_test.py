@@ -8,7 +8,7 @@
 
 import json
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
 from itertools import chain
 from pathlib import Path
@@ -21,13 +21,26 @@ from fastapi.testclient import TestClient
 
 from lookout.cli import main
 from lookout.cli.collect import collection_writer
-from lookout.config import CatalogManager
+from lookout.config import CatalogManager, PackagePolicy, SecretToken
+from lookout.config.packages import parse_packages
 from lookout.domains.monitoring import advisory
 from lookout.domains.monitoring.collector import run_checks
 from lookout.domains.monitoring.collector.http import BudgetReached, EvidenceClient, FetchError
-from lookout.domains.monitoring.inventory import load_inventory, monitor_scope
+from lookout.domains.monitoring.inventory import (
+    Entry,
+    load_inventory,
+    monitor_scope,
+    track_proposal,
+)
 from lookout.domains.monitoring.kev import KEV_URL, parse_catalog, read_kev
-from lookout.domains.monitoring.models import REVIEW_STATES, SCOPES, Finding, resource_key
+from lookout.domains.monitoring.models import (
+    REVIEW_STATES,
+    SCOPES,
+    Finding,
+    ProbeDeferred,
+    Subject,
+    resource_key,
+)
 from lookout.domains.rpm_spec.models import (
     DisabledCheck,
     SpecFact,
@@ -167,7 +180,67 @@ def test_explain_no_track_and_gaps(
     assert main(["gaps", *args, "--limit", "1"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["total"] == 2 and len(report["items"]) == 1
+    assert report["items"][0]["proposed_track"] == {
+        "source": "crates_index", "cratesio": "syn", "series": "1",
+    }
     assert main(["explain", *args, "absent"]) == 2
+
+
+def test_gaps_respect_an_explicit_removal_even_without_a_base_track(
+    published: tuple[Path, list[str]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    db, args = published
+    with (db.parent / "lookout.toml").open("a", encoding="utf-8") as f:
+        f.write("\n[versions]\nrust-syn-1 = false\n")
+    assert main(["gaps", *args]) == 0
+    first, second = json.loads(capsys.readouterr().out)["items"]
+    assert first["proposed_track"] is None and first["review_reason"] == "overlay_removed"
+    assert second["proposed_track"]["series"] == "2"
+
+
+@pytest.mark.parametrize(
+    ("name", "version", "project", "expected"),
+    [
+        (
+            "rust-lib-x-0.2", "0.2.1", "lib_x",
+            {"source": "crates_index", "cratesio": "lib_x", "series": "0.2"},
+        ),
+        ("rust-syn-1", "2.0.1", "syn", None),
+        ("rust-syn-2", "2.0.1", "other", None),
+        ("rust-syn-2", "2.0.1+git", "syn", None),
+        ("rust-syn-2", "2.0.1-rc.1", "syn", None),
+        ("rust-syn-0.0.1", "0.0.1", "syn", None),
+        ("python-foo", "1.0", "foo", {"source": "pypi", "pypi": "foo"}),
+        ("python-foo", "1.0b2", "foo", None),
+    ],
+)
+def test_track_proposals_require_release_identity_and_policy(
+    name: str, version: str, project: str, expected: dict[str, str] | None,
+) -> None:
+    ecosystem = "PyPI" if project == "foo" else "crates.io"
+    subject = Subject(name, version, ecosystem, project, rpm_version=version)
+    entry = Entry(subject, _HEAD, 10, 0, "source0", None, "untracked", 0, (), False)
+    policy = PackagePolicy(name, name)
+    assert track_proposal(entry, policy)[0] == expected
+    if expected:
+        assert track_proposal(replace(entry, origin="conflict"), policy)[0] is None
+        assert track_proposal(entry, replace(policy, comparison_track=None))[0] is None
+        assert track_proposal(entry, replace(policy, watch=("foo",)))[0] is None
+        assert track_proposal(replace(entry, track=name), policy)[0] is None
+
+
+def test_go_proposal_requires_the_exact_module_and_a_root_tag() -> None:
+    repo = "github.com/Team/sample"
+    subject = Subject(
+        "widget", "v2.0.1", "GIT", f"https://{repo}", rpm_version="2.0.1", go_module=repo + "/v2"
+    )
+    entry = Entry(subject, _HEAD, 10, 0, "source_tag", None, "untracked", 0, (), False)
+    policy = PackagePolicy("widget", "widget")
+    rule, _ = track_proposal(entry, policy)
+    assert rule and rule["url"] == "https://proxy.golang.org/github.com/!team/sample/v2/@latest"
+    for module in (None, repo, repo + "/v3", repo + "/submodule/v2"):
+        other = replace(entry, subject=replace(subject, go_module=module))
+        assert track_proposal(other, policy)[0] is None
 
 
 @pytest.mark.parametrize("check", ["security", "registry"])
@@ -196,6 +269,9 @@ def test_selected_registry_needs_only_the_mapped_compiler(
 def test_monitor_scopes_cover_publication_review_and_display() -> None:
     assert set(chain.from_iterable(SCOPES.values())) == MONITOR_DOMAINS == REVIEW_STATES.keys()
     assert DOMAIN_LABELS.keys() >= MONITOR_DOMAINS
+    switches = MONITOR_DOMAINS | {"requires", "upstream_requirements"}
+    raw = {"demo": {"monitors": dict.fromkeys(switches, False)}}
+    assert parse_packages(raw, "policy")["demo"].shared.disabled_monitors == switches
 
 
 def test_explain_inherited_disable_is_not_an_unrun_check(
@@ -631,12 +707,14 @@ def test_github_budget_resumes_and_only_complete_passes_retire_links(
     assert main([*cmd, "2"]) == 1
     first = json.loads(capsys.readouterr().out)
     assert not first["github_complete"] and first["interrupted"]
+    assert first["github_pages_at"] is None
     assert first["review"] == [{"package": _NAMES[0], "domain": "github", "state": "active"}]
     assert first["observations_written"] == 1
     now += 601  # The issue listing expired, but PR #1 has not changed.
     assert main([*cmd, "2"]) == 0
     resumed = json.loads(capsys.readouterr().out)
     assert resumed["github_complete"] and resumed["outcomes"] == {"github:active": 2}
+    assert resumed["github_full_scope"] and resumed["github_pages_at"] == now
     assert len(calls) == 4 and calls[-1].endswith("/pulls/2/files")
 
     # The same GitHub pages must not move to history when only SPEC expires.
@@ -644,6 +722,7 @@ def test_github_budget_resumes_and_only_complete_passes_retire_links(
     assert main([*cmd, "0"]) == 0
     replay = json.loads(capsys.readouterr().out)
     assert replay["observations_written"] == 0 and replay["requests"] == {}
+    assert replay["github_pages_at"] == resumed["github_pages_at"]
     with closing(open_reader(db)) as reader:
         query = PackageQuery("creek")
         assert set(action_scope(reader, catalog, query, "open_pr", now).names or ()) == set(_NAMES)
@@ -1014,7 +1093,7 @@ def test_early_refresh_needs_spare_capacity_and_never_extends_an_offline_lease(
             (end - 3601, 1, False), (end - 1, 0, False), (end - 1, 1, True),
         ):
             read = EvidenceClient(conn, http, tick, budget, 30)
-            read.registry_order({url})
+            read.refresh_order({url})
             assert read(url) == raw
             assert bool(read.sent) is renewed
             assert read.deadline == (tick + 21600 if renewed else end)
@@ -1065,7 +1144,7 @@ def test_new_pypi_profile_supersedes_direct_cache_and_gets_an_early_slot(
         assert not offline.writes and offline.deadline == 21800
 
         early = EvidenceClient(conn, http, 21799, 1, 10)
-        early.registry_order({url})
+        early.refresh_order({url})
         early(url)
         assert early.sent == {"pypi.org": 1} and early.deadline == 43399
 
@@ -1109,3 +1188,160 @@ def test_go_signals_survive_independent_budget_stops(
         cached = poll(0)
         assert cached["interrupted"] and cached["outcomes"] == {"ecosystem_requires:compatible": 1}
         assert cached["observations_written"] == 0
+
+
+def test_github_scan_contract_and_explicit_token(
+    published: tuple[Path, list[str]], capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.shadow_soak import GitHubRun
+
+    db, args = published
+    secret = db.with_name("monitor.token")
+    secret.write_text("test-only-value\n", encoding="ascii")
+    secret.chmod(0o600)
+    cmd = ["monitor", *args, "--github-token-file", str(secret), "--summary", "--check"]
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        assert req.headers["Authorization"] == "Bearer test-only-value"
+        return httpx2.Response(200, stream=httpx2.ByteStream(b"[]"))
+
+    real = httpx2.Client
+
+    def client(**kw: Any) -> httpx2.Client:
+        return real(transport=httpx2.MockTransport(reply), **kw)
+
+    monkeypatch.setattr(httpx2, "Client", client)
+    assert main([*cmd, "security"]) == 2
+    assert main([*cmd, "github", "--package", _NAMES[0]]) == 0
+    sample = GitHubRun.model_validate_json(capsys.readouterr().out, strict=True)
+    assert not sample.github_full_scope
+    assert main([*cmd, "github"]) == 0
+    out = capsys.readouterr().out
+    full = GitHubRun.model_validate_json(out, strict=True)
+    assert full.github_full_scope and full.github_complete
+    assert full.github_pages_at == sample.github_pages_at and "review" not in json.loads(out)
+    assert "test-only-value" not in out
+    secret.chmod(0o644)
+    assert main([*cmd, "github"]) == 2
+    assert "test-only-value" not in capsys.readouterr().err
+
+
+def test_github_credentials_do_not_follow_other_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        if req.url.path.endswith("/files"):
+            assert req.headers["Authorization"] == "Bearer test-only"
+            return httpx2.Response(302, headers={"Location": "https://pypi.org/redirect"})
+        assert req.url.path != "/redirect" and "Authorization" not in req.headers
+        return httpx2.Response(200, stream=httpx2.ByteStream(b"[]"))
+
+    monkeypatch.setattr("lookout.domains.monitoring.collector.http._SPACING", {})
+    with (
+        closing(open_writer(tmp_path / "db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply), follow_redirects=True) as http,
+    ):
+        read = EvidenceClient(conn, http, 100, 3, 5, github_token=SecretToken("test-only"))
+        with pytest.raises(FetchError):
+            read("https://api.github.com/repos/org/name/pulls/2/files")
+        assert read("https://pypi.org/pypi/foo/1/json") == b"[]"
+        assert read("https://api.github.com/other") == b"[]"
+        assert "test-only" not in repr(read.writes)
+
+
+def _reviewed(name: str) -> Subject:
+    return Subject(name, "1", monitors={"security": {"vendor": "demo", "product": name}})
+
+
+def test_nvd_local_slot_miss_leaves_osv_its_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    nvd = "services.nvd.nist.gov"
+    monkeypatch.setattr("lookout.domains.monitoring.collector.http._SPACING", {nvd: 120})
+
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        data = (
+            b'{"totalResults":0,"startIndex":0,"vulnerabilities":[]}'
+            if req.url.host == nvd else b'{"results":[{}]}'
+        )
+        return httpx2.Response(200, stream=httpx2.ByteStream(data))
+
+    subjects = [_reviewed("a"), _reviewed("b"), Subject("c", "1", "PyPI", "c")]
+    with (
+        closing(open_writer(tmp_path / "db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        read = EvidenceClient(conn, http, 100, 2, 30)
+        findings: dict[str, Finding] = {}
+        with pytest.raises(ProbeDeferred):
+            for name, result in advisory.scan(subjects, read, refresh_order=read.refresh_order):
+                findings[name] = result
+        assert read.sent == {nvd: 1, "api.osv.dev": 1}
+        assert set(findings) == {"a", "c"}
+        assert all(r.state == "no_match" for r in findings.values())
+
+
+def test_nvd_early_slot_prefers_oldest_and_never_renews_on_failure(tmp_path: Path) -> None:
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        if req.headers.get("If-None-Match") == '"old"':
+            return httpx2.Response(503)
+        body = b'{"totalResults":0,"startIndex":0,"vulnerabilities":[]}'
+        return httpx2.Response(200, headers={"ETag": '"old"'}, stream=httpx2.ByteStream(body))
+
+    with (
+        closing(open_writer(tmp_path / "db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        subjects = [_reviewed("later"), _reviewed("earlier")]
+
+        def poll(t: int, batch: list[Subject], budget: int = 1) -> EvidenceClient:
+            read = EvidenceClient(conn, http, t, budget, 30)
+            try:
+                list(advisory.scan(batch, read, refresh_order=read.refresh_order))
+            finally:
+                if read.writes:
+                    commit_package_batch(conn, upstream_evidence=tuple(read.writes.values()), now=t)
+            return read
+
+        poll(100, subjects[1:])
+        poll(200, subjects[:1])
+        assert not poll(21700 - 1, subjects, 0).sent
+        with pytest.raises(ProbeDeferred):
+            poll(21700 - 1, subjects)
+        rows = conn.execute(
+            "SELECT checked_at, stale_at, check_state FROM upstream_evidence ORDER BY checked_at"
+        )
+        assert [tuple(row) for row in rows] == [(100, 21700, "degraded"), (200, 21800, "ok")]
+
+
+def test_due_nvd_then_osv_then_early_nvd(tmp_path: Path) -> None:
+    def reply(req: httpx2.Request) -> httpx2.Response:
+        if req.url.host == "api.osv.dev":
+            return httpx2.Response(200, stream=httpx2.ByteStream(b'{"results":[{}]}'))
+        if "If-None-Match" in req.headers:
+            return httpx2.Response(304)
+        body = b'{"totalResults":0,"startIndex":0,"vulnerabilities":[]}'
+        return httpx2.Response(200, headers={"ETag": '"ok"'}, stream=httpx2.ByteStream(body))
+
+    with (
+        closing(open_writer(tmp_path / "db")) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
+    ):
+        def tick(t: int, *subjects: Subject) -> list[str]:
+            read = EvidenceClient(conn, http, t, 1, 30)
+            with suppress(BudgetReached):
+                list(advisory.scan(subjects, read, refresh_order=read.refresh_order))
+            commit_package_batch(conn, upstream_evidence=tuple(read.writes.values()), now=t)
+            return list(read.renewed)
+
+        nvd = "services.nvd.nist.gov"
+        older, newer = _reviewed("old"), _reviewed("new")
+        assert tick(100, older) == tick(200, newer) == [nvd]
+        work = newer, older, Subject("lib", "1", "PyPI", "lib")
+        assert tick(21701, *work) == [nvd]
+        assert tick(21702, *work) == ["api.osv.dev"]
+        assert tick(21703, *work) == [nvd]
+        assert [r[0] for r in conn.execute(
+            "SELECT checked_at FROM upstream_evidence WHERE etag IS NOT NULL ORDER BY 1"
+        )] == [21701, 21703]
