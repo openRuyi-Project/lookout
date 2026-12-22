@@ -8,7 +8,7 @@
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -25,6 +25,9 @@ from lookout.config._common import (
     validate_track_id,
 )
 
+RELEASE_TRIPLE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+CRATE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
 
 @dataclass(frozen=True, slots=True)
 class VersionTrack:
@@ -32,27 +35,48 @@ class VersionTrack:
 
     track_id: str
     source: str
-    options: Mapping[str, ScalarValue] = field(default_factory=lambda: MappingProxyType({}))
+    options: Mapping[str, ScalarValue] = field(default_factory=dict[str, ScalarValue])
     series: str | None = field(default=None, kw_only=True, compare=False)
+    context: InitVar[str | None] = field(default=None, kw_only=True)
     fingerprint: str = field(init=False)
 
-    def __post_init__(self) -> None:
-        fp = entity_fingerprint({"source": self.source, **self.options})
+    def accepts_version(self, version: str) -> bool:
+        """The runner strips build metadata; never publish a preview or a different line."""
+        if self.series is None:
+            return True
+        return bool(RELEASE_TRIPLE.fullmatch(version)) and crate_series(version) == self.series
+
+    def __post_init__(self, context: str | None) -> None:
+        ctx = context or f"tracks.{self.track_id}"
+        options = _parse_scalar_options(self.options, ctx)
+        if "source" in options:
+            raise ConfigError(f"{ctx}: source is not a provider option")
+        if "series" in options or self.series is not None:
+            if self.series is not None and "series" in options:
+                raise ConfigError(f"{ctx}: duplicate series")
+            line = require_trimmed_str(options.pop("series", self.series), f"{ctx}.series")
+            compiled = _series_options(options.get("cratesio"), line, ctx)
+            # dataclasses.replace passes the already compiled options back to the constructor.
+            if self.source != "crates_index" or not (
+                options.keys() == {"cratesio"} or self.series == line and options == compiled
+            ):
+                raise ConfigError(f"{ctx}: series requires only source='crates_index' and cratesio")
+            object.__setattr__(self, "series", line)
+            options = compiled
+        object.__setattr__(self, "options", MappingProxyType(options))
+        fp = entity_fingerprint({"source": self.source, **options})
         object.__setattr__(self, "fingerprint", fp)
 
 
 def _parse_scalar_options(
     raw: Mapping[str, Any],
     context: str,
-    *,
-    skip_key: str | None = None,
 ) -> dict[str, ScalarValue]:
     options: dict[str, ScalarValue] = {}
     for key, val in raw.items():
-        if key != skip_key:
-            opt_ctx = f"{context}.{key}"
-            validate_identifier(key, opt_ctx)
-            options[key] = require_scalar(val, opt_ctx)
+        opt_ctx = f"{context}.{key}"
+        validate_identifier(key, opt_ctx)
+        options[key] = require_scalar(val, opt_ctx)
     return options
 
 
@@ -64,37 +88,27 @@ def crate_series(base: str) -> str:
     return f"0.{minor}" if minor != "0" else base
 
 
-def _expand_series(
-    source: str, options: dict[str, ScalarValue], context: str
-) -> str:
-    series = require_trimmed_str(options.pop("series"), f"{context}.series")
-    if source != "crates_index" or options.keys() != {"cratesio"}:
-        raise ConfigError(f"{context}: series requires only source='crates_index' and cratesio")
-    crate = require_trimmed_str(options["cratesio"], f"{context}.cratesio")
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", crate):
+def _series_options(project: object, series: str, context: str) -> dict[str, ScalarValue]:
+    crate = require_trimmed_str(project, f"{context}.cratesio")
+    if not CRATE_NAME.fullmatch(crate):
         raise ConfigError(f"{context}: invalid cratesio name")
     if not re.fullmatch(r"[1-9][0-9]*|0\.[1-9][0-9]*|0\.0\.(?:0|[1-9][0-9]*)", series):
         raise ConfigError(f"{context}.series: expected a major, 0.minor or exact 0.0.patch")
     # Compile before hashing: changing the spelling alone must not invalidate a probe.
     suffix = r"\.[0-9]+" * (2 - series.count("."))
-    options.update(
+    return dict(
+        cratesio=crate,
         include_regex="^" + re.escape(series) + suffix + r"(?:\+[^ ]+)?$",
         from_pattern="[+].*$",
         to_pattern="",
     )
-    return series
 
 
 def _parse_track(track_id: str, raw: Mapping[str, Any], context: str) -> VersionTrack:
     source = required_field(raw, "source", context, require_trimmed_str)
-    options = _parse_scalar_options(raw, context, skip_key="source")
-    series = _expand_series(source, options, context) if "series" in options else None
-    return VersionTrack(
-        track_id=track_id,
-        series=series,
-        source=source,
-        options=MappingProxyType(options),
-    )
+    options = dict(raw)
+    del options["source"]
+    return VersionTrack(track_id, source, options, context=context)
 
 
 def _apply_version_entries(

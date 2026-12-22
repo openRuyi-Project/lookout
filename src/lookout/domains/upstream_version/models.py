@@ -8,13 +8,14 @@
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast, get_args
 from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 from lookout.config import PackagePolicy, VersionTrack
+from lookout.config.versions import CRATE_NAME, RELEASE_TRIPLE
 from lookout.domains.contract import decode_record, json_adapter
 from lookout.domains.rpm_spec.models import SourceIdentity, SpecFact, is_usable_rpm_version
 
@@ -34,8 +35,6 @@ type VersionFactState = Literal[
 
 _VALID_FACT_STATES = frozenset(get_args(VersionFactState.__value__))
 _COMMIT_HASH_RE: Final[re.Pattern[str]] = re.compile(r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")
-_CRATE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
-_CRATE_ARCHIVE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GO_ROOT_MODULE_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9.-]*\.[a-z0-9-]+$")
 _GO_RESERVED_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$"
@@ -56,9 +55,8 @@ _SNAPSHOT_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
 )
 _BAD_BRANCH_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\s~^:?*\[\\]")
 
-_NUM_PART = r"(?:0|[1-9][0-9]*)"
 _SEMVER_RE: Final[re.Pattern[str]] = re.compile(
-    rf"^(?P<base>{_NUM_PART}\.{_NUM_PART}\.{_NUM_PART})"
+    rf"^(?P<base>{RELEASE_TRIPLE.pattern})"
     r"(?:-(?P<preview>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
@@ -190,6 +188,7 @@ class UpstreamVersionFact:
         """A reused track ID need not refer to the same upstream."""
         return (
             self.comparison_track == policy.comparison_track
+            and (track is None or track.track_id == self.comparison_track)
             and self.comparison_track_fingerprint == (track.fingerprint if track else None)
         )
 
@@ -217,6 +216,7 @@ class UpstreamVersionFact:
             track
             and self.fact_state == "outdated"
             and self.latest_version
+            and track.accepts_version(self.latest_version)
             and self.upstream_id
             and spec_commit
             and packaged_version
@@ -279,26 +279,49 @@ def normalize_revision_time(value: object) -> str | None:
         return None
 
 
-def active_crate_releases(document: bytes | str, project: str | None) -> tuple[str, ...]:
-    """Validate the entire sparse document before sharing any release across lines."""
-    seen: set[str] = set()
-    releases: list[str] = []
-    for line in document.splitlines():
-        value = json.loads(line)
+def crate_versions(
+    records: Iterable[object], project: str | None, *, api: bool = False
+) -> dict[str, dict[str, object]]:
+    """Retain exact artifact keys for withdrawals; both endpoints describe the same crate."""
+    name_key, version_key = ("crate", "num") if api else ("name", "vers")
+    versions: dict[str, dict[str, object]] = {}
+    for value in records:
         if not isinstance(value, dict):
-            raise ValueError("Invalid Cargo index row")
+            raise ValueError("Invalid crate record")
         row = cast(dict[str, object], value)
-        name, version, yanked = row.get("name"), row.get("vers"), row.get("yanked")
-        if project is not None and (not isinstance(name, str) or name.lower() != project.lower()):
-            raise ValueError("Cargo index project mismatch")
-        if not isinstance(version, str) or not version or type(yanked) is not bool:
-            raise ValueError("Invalid Cargo release")
-        if version in seen:
-            raise ValueError("Duplicate Cargo release")
-        seen.add(version)
-        if not yanked:
-            releases.append(version)
-    return tuple(releases)
+        name, version = row.get(name_key), row.get(version_key)
+        if not isinstance(name, str) or not CRATE_NAME.fullmatch(name):
+            raise ValueError("Invalid crate name")
+        if project is not None and name != project:
+            raise ValueError("Cargo project mismatch")
+        project = name
+        if not isinstance(version, str) or not parse_semver(version) or version in versions:
+            raise ValueError("Invalid or duplicate crate release")
+        versions[version] = row
+    if not versions:
+        raise ValueError("Empty crate response")
+    return versions
+
+
+def cargo_index(document: bytes | str, project: str | None) -> dict[str, dict[str, object]]:
+    return crate_versions(map(json.loads, document.splitlines()), project)
+
+
+def active_crate_versions(versions: Mapping[str, Mapping[str, object]]) -> tuple[str, ...]:
+    """Cargo forbids duplicate versions even when only the build label differs."""
+    if len({v.partition("+")[0] for v in versions}) != len(versions):
+        raise ValueError("Ambiguous Cargo release")
+    if any(type(row.get("yanked")) is not bool for row in versions.values()):
+        raise ValueError("Unknown withdrawal status")
+    return tuple(v for v, row in versions.items() if not row["yanked"])
+
+
+def active_crate_releases(
+    document: bytes | str, project: str | None = None
+) -> tuple[str, tuple[str, ...]]:
+    versions = cargo_index(document, project)
+    name = str(next(iter(versions.values()))["name"])
+    return name, active_crate_versions(versions)
 
 
 def parse_semver(value: str | None) -> tuple[str, str | None] | None:
@@ -370,7 +393,7 @@ def resolve_plugin_request_url(entry: Mapping[str, Any]) -> str:
             raise ValueError(f"{source}: choose {field} or url, not both")
         value = entry[field]
         if source == "crates_index":
-            if not isinstance(value, str) or not _CRATE_NAME_RE.fullmatch(value):
+            if not isinstance(value, str) or not CRATE_NAME.fullmatch(value):
                 raise ValueError("crates_index: invalid cratesio name")
             lower = value.lower()
             if len(lower) == 1:
@@ -430,7 +453,7 @@ def _split_https_url(raw_url: str, *, allow_fragment: bool) -> SplitResult | Non
 
 def _crates_index_identity(path: str) -> tuple[str, str] | None:
     name = path.rsplit("/", 1)[-1]
-    if not re.fullmatch(r"^[a-z0-9_-]+$", name):
+    if not CRATE_NAME.fullmatch(name):
         return None
     canonical = resolve_plugin_request_url({"source": "crates_index", "cratesio": name})
     return ("crates.io", name) if path == urlsplit(canonical).path else None
@@ -464,7 +487,11 @@ def _direct_registry_identity(source: str, options: Mapping[str, Any]) -> tuple[
         from packaging.utils import canonicalize_name
 
         return ("PyPI", canonicalize_name(pypi))
-    if source == "cratesio" and isinstance(crate := options.get("cratesio"), str) and crate:
+    # Only the sparse URL is lowercased. The archive and index records retain the name.
+    if (
+        source in ("cratesio", "crates_index") and "url" not in options
+        and isinstance(crate := options.get("cratesio"), str) and CRATE_NAME.fullmatch(crate)
+    ):
         return ("crates.io", crate)
     return None
 
@@ -540,13 +567,19 @@ def observed_track_commit(track: VersionTrack, evidence: TrackProbeEvidence) -> 
     return candidate if is_commit_hash(candidate) else None
 
 
+def _source_zero(spec: _SpecSource) -> tuple[str | None, str | None]:
+    # Absence permits a declared track. Conflicting target expansions do not.
+    urls = [ref.location for ref in spec.sources if ref.number == 0]
+    if len(urls) > 1:
+        return None, "Ambiguous Source0 across targets"
+    if not urls or not is_usable_rpm_version(spec.version):
+        return None, None
+    return urls[0], None
+
+
 def extract_primary_source_url(spec: _SpecSource) -> str | None:
     """Return the unambiguous Source0 URL when SpecFact has a consensus packaged version."""
-    if not is_usable_rpm_version(spec.version):
-        return None
-    # Reject multi-target specs that expanded conflicting Source0 locations.
-    source_zero = [item.location for item in spec.sources if item.number == 0]
-    return source_zero[0] if len(source_zero) == 1 else None
+    return _source_zero(spec)[0]
 
 
 def _pypi_sdist_release(path: str, clean_url: str) -> SourceReleaseEvidence | None:
@@ -578,7 +611,7 @@ def _crates_archive_release(host: str, path: str, clean_url: str) -> SourceRelea
     if not path.startswith(prefix):
         return None
     name, sep, archive = path[len(prefix) :].partition("/")
-    if not sep or not _CRATE_ARCHIVE_NAME_RE.fullmatch(name):
+    if not sep or not CRATE_NAME.fullmatch(name):
         return None
     if archive.endswith("/download"):
         ver = archive.removesuffix("/download")
@@ -619,7 +652,7 @@ def go_root_module(repository: str, base: str) -> str:
     return repository if major in {"0", "1"} else f"{repository}/v{major}"
 
 
-def _go_release_from_source(
+def go_release_from_source(
     raw_url: str,
     rpm_version: str,
     expected_identity: tuple[str, str] | None,
@@ -656,17 +689,19 @@ def resolve_source_release(
     expected_identity: tuple[str, str] | None,
 ) -> tuple[SourceReleaseEvidence | None, str | None]:
     """Distinguish absent registry evidence from a contradictory Source0."""
-    raw_url = extract_primary_source_url(spec)
-    if raw_url is None or spec.version is None:
-        return None, None
-    release = release_from_registry_url(raw_url)
+    raw_url, conflict = _source_zero(spec)
+    if conflict or spec.version is None:
+        return None, conflict
+    release = release_from_registry_url(raw_url) if raw_url else None
     if release is None:
         if (
             expected_identity and expected_identity[0] == "Go"
             and spec.go_module and spec.go_module != expected_identity[1]
         ):
             return None, "SPEC Go module differs from configured upstream track"
-        return _go_release_from_source(raw_url, spec.version, expected_identity), None
+        if raw_url is None:
+            return None, None
+        return go_release_from_source(raw_url, spec.version, expected_identity), None
     # A known conflict is not a missing archive. Never fall back to plain RPM comparison.
     if expected_identity and expected_identity != (release.ecosystem, release.name):
         verified = release if release_matches_rpm_version(release, spec.version) else None
@@ -750,11 +785,8 @@ def _same_track_repository(track: VersionTrack, repository: str) -> bool:
     return configured == repository
 
 
-def source_snapshot(spec: _SpecSource) -> tuple[str, str, str | None, str] | None:
-    """A packaged snapshot exists independently of any branch we choose to watch."""
-    raw_url = extract_primary_source_url(spec)
-    if raw_url is None or spec.version is None:
-        return None
+def archive_commit(raw_url: str) -> tuple[str, str, str] | None:
+    """Identify an individual archive, not necessarily the packaged version."""
     parsed = _split_https_url(raw_url, allow_fragment=True)
     if parsed is None or not parsed.hostname or "." not in parsed.hostname or "%" in parsed.path:
         return None
@@ -764,9 +796,15 @@ def source_snapshot(spec: _SpecSource) -> tuple[str, str, str | None, str] | Non
         return None
     eff_host, forge, repo_part, commit = matched
     repository = _archive_repository(eff_host, repo_part)
-    if repository is None:
-        return None
+    return (repository, commit, forge) if repository else None
 
+
+def source_snapshot(spec: _SpecSource) -> tuple[str, str, str | None, str] | None:
+    """A packaged snapshot exists independently of any branch we choose to watch."""
+    raw_url = extract_primary_source_url(spec)
+    if not raw_url or not spec.version or not (anchor := archive_commit(raw_url)):
+        return None
+    repository, commit, forge = anchor
     corroborated, packaged_date = _corroborate_snapshot_version(spec.version, commit)
     if not corroborated:
         return None
@@ -936,6 +974,12 @@ def evaluate_package_version(
     else:
         identity, upstream_id = _track_identifiers(track)
         commit_mode = tracks_commits(track.source, track.options)
+        if track_evidence and (
+            policy.comparison_track != track.track_id
+            or not track_evidence.matches(track)
+            or not track.accepts_version(track_evidence.version)
+        ):
+            track_evidence = None
         if not commit_mode and track_evidence is not None:
             latest = track_evidence.version
         decision = _compare(

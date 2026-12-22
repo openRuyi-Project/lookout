@@ -38,7 +38,6 @@ from lookout.domains.upstream_version.models import (
     encode_track_probe_evidence,
     encode_upstream_version_fact,
     evaluate_package_version,
-    parse_semver,
     resolve_plugin_request_url,
     semver_sort_key,
 )
@@ -144,8 +143,8 @@ class _Slot:
     stale_at: int | None
     next_due: int
     error: str | None
+    last_attempt_at: int
     failures: int = 0
-    checked_at: int | None = None
 
     def due(self, ts: int) -> bool:
         # Backoff survives expiration of a retained success.
@@ -233,8 +232,8 @@ def _cached_tracks(
     for chunk in batched(tracks, SQL_CHUNK_SIZE, strict=False):
         rows = conn.execute(
             f"""
-            SELECT subject_key, input_fingerprint, observed_at, checked_at, stale_at, failure_count,
-                   next_due_at, last_error, evidence_json FROM upstream_evidence
+            SELECT subject_key, input_fingerprint, observed_at, last_attempt_at, stale_at,
+                   failure_count, next_due_at, last_error, evidence_json FROM upstream_evidence
             WHERE domain = ? AND subject_key IN ({",".join("?" * len(chunk))})
             """,
             (VERSION_DOMAIN_ID, *chunk),
@@ -254,6 +253,8 @@ def _cached_tracks(
                     raise StorageError(f"invalid evidence for track {tid!r}") from err
                 if not evidence.matches(track):
                     raise StorageError(f"stored evidence mismatches track {tid!r}")
+                if not track.accepts_version(evidence.version):
+                    continue
             cached[tid] = _Slot(
                 track,
                 evidence,
@@ -261,26 +262,27 @@ def _cached_tracks(
                 row["stale_at"],
                 row["next_due_at"],
                 row["last_error"],
+                row["last_attempt_at"],
                 row["failure_count"],
-                row["checked_at"],
             )
     return cached
 
 
-def _series_heads(payload: str, project: str) -> dict[str, str]:
+def _series_heads(payload: str) -> tuple[str, dict[str, str]]:
     document = json.loads(payload)
     if not isinstance(document, str):
         raise ValueError("Expected a Cargo index")
     heads: dict[str, str] = {}
-    for release in active_crate_releases(document, project):
-        parsed = parse_semver(release)
-        if not parsed or parsed[1] is not None:
+    project, releases = active_crate_releases(document)
+    for release in releases:
+        # The index decoder already proved SemVer. A hyphen inside +build is not a preview.
+        base = release.partition("+")[0]
+        if "-" in base:
             continue
-        base = parsed[0]
         line = crate_series(base)
         if line not in heads or semver_sort_key(base) > semver_sort_key(heads[line]):
             heads[line] = base
-    return heads
+    return project, heads
 
 
 def _due_indexes(
@@ -290,7 +292,7 @@ def _due_indexes(
     for tid, track in tracks.items():
         if not track.series or track.source != "crates_index":
             continue
-        if (prior := slots.get(tid)) and (prior.error or not prior.due(ts)):
+        if (prior := slots.get(tid)) and not prior.due(ts):
             continue
         url = resolve_plugin_request_url({"source": track.source, **track.options})
         groups.setdefault(resource_key("index.crates.io", url), []).append(track)
@@ -325,17 +327,20 @@ def _borrow_indexes(
             continue
         group = groups[key]
         try:
-            heads = _series_heads(payload, str(group[0].options["cratesio"]))
+            project, heads = _series_heads(payload)
         except (ValueError, RecursionError):
             continue  # An unusable cache is not evidence that a release is absent.
         for track in group:
+            if track.options["cratesio"] != project:
+                continue
             tid = track.track_id
             prior = slots.get(tid)
-            if prior and prior.checked_at is not None and prior.checked_at >= checked:
+            # Backoff is finite. On expiry only a newer document can supersede a failure.
+            if prior and prior.last_attempt_at >= checked:
                 continue
             if version := heads.get(track.series or ""):
                 ev = TrackProbeEvidence(tid, track.source, track.fingerprint, version)
-                slots[tid] = _Slot(track, ev, observed, until, until, None, checked_at=checked)
+                slots[tid] = _Slot(track, ev, observed, until, until, None, checked)
 
 
 def _resolve_probe(
@@ -347,7 +352,7 @@ def _resolve_probe(
 ) -> tuple[_Slot, UpstreamEvidenceWrite]:
     ev = result.evidence if result else None
     tid = track.track_id
-    if ev is None or not ev.matches(track):
+    if ev is None or not ev.matches(track) or not track.accepts_version(ev.version):
         error = (result.error if result else None) or "missing or mismatched track result"
         due = ts + schedule.retry_delay(prior.failures if prior else 0)
         failed = UpstreamEvidenceWrite.failed(
@@ -360,8 +365,8 @@ def _resolve_probe(
             retain_prior_evidence=prior is not None,
         )
         if prior:
-            return replace(prior, next_due=due, error=error), failed
-        return _Slot(track, None, None, None, due, error), failed
+            return replace(prior, next_due=due, error=error, last_attempt_at=ts), failed
+        return _Slot(track, None, None, None, due, error, ts), failed
 
     due = ts + schedule.poll_interval_sec
     if prior is not None and prior.evidence == ev and prior.observed_at is not None:
@@ -383,7 +388,7 @@ def _resolve_probe(
             next_due_at=due,
         )
         observed_at = ts
-    return _Slot(track, ev, observed_at, ts + schedule.stale_after_sec, due, None), write
+    return _Slot(track, ev, observed_at, ts + schedule.stale_after_sec, due, None, ts), write
 
 
 def _probe_due(
@@ -588,7 +593,7 @@ def _schedule_write(
             writes.append(_failed(item, schedule))
     elif item.error:
         counts.degraded += 1
-        if not unchanged:
+        if not unchanged or plan.expires != item.expires:
             needed.append(item)
     elif plan.input_fp != item.fingerprint or plan.check_state != "ok":
         needed.append(item)

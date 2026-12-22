@@ -21,12 +21,14 @@ from lookout.domains.upstream_version.models import (
 )
 
 
-async def _fetch_versions(url: str) -> tuple[str, ...]:
+async def _fetch_versions(url: str) -> tuple[str, tuple[str, ...]]:
     response = await get_session().get(url)
-    parsed = urlsplit(url)
-    project = parsed.path.rsplit("/", 1)[-1] if parsed.hostname == "index.crates.io" else None
     try:
-        return active_crate_releases(response.body, project)
+        project, versions = active_crate_releases(response.body)
+        parsed = urlsplit(url)
+        if parsed.hostname == "index.crates.io" and not parsed.path.endswith("/" + project.lower()):
+            raise ValueError("Cargo index path mismatch")
+        return project, versions
     except (ValueError, RecursionError) as err:
         raise_version_error("invalid Cargo index record", cause=err)
 
@@ -45,5 +47,7 @@ async def get_version(
     except ValueError as err:
         raise_version_error("invalid Cargo index source", cause=err)
     # Return a fresh list per caller so nvchecker's in-place list filtering never mutates cache.
-    cached = await cache.get(url, _fetch_versions)
+    project, cached = await cache.get(url, _fetch_versions)
+    if conf.get("cratesio", project) != project:
+        raise_version_error("Cargo project mismatch")
     return list(cached)

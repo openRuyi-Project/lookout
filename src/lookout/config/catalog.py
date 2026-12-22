@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 from lookout.config._common import (
     ConfigError,
@@ -39,6 +39,8 @@ from lookout.config.packages import PackagePolicy, PackageRules, parse_packages
 from lookout.config.streams import StreamConfig, parse_streams
 from lookout.config.versions import VersionTrack, apply_version_overrides, parse_versions
 
+type TrackingMode = Literal["comparison", "watching", "untracked", "disabled"]
+
 _STREAMS_FILE = "streams.toml"
 _VERSIONS_FILE = "versions.toml"
 _PACKAGES_FILE = "packages.toml"
@@ -57,6 +59,16 @@ class ResolvedCatalog:
     track_options: Mapping[str, ScalarValue]
     catalog_digest: str
     dependencies: DependencyConfig = EMPTY_DEPENDENCIES
+
+    def tracking_mode(self, name: str, stream_id: str) -> TrackingMode:
+        """Configured capability, independent of poll health or the last version verdict."""
+        policy = self.declared_policy_for(name, stream_id)
+        primary = policy.comparison_track if policy else name
+        if primary is not None and primary in self.tracks:
+            return "comparison"
+        if policy and self.active_watches(policy):
+            return "watching"
+        return "disabled" if primary is None else "untracked"
 
     def active_watches(self, policy: PackagePolicy) -> tuple[VersionTrack, ...]:
         """Resolve each available watch once, in declared order."""

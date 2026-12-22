@@ -27,6 +27,8 @@ from lookout.config import (
     atomic_write_bytes,
 )
 from lookout.config.versions import parse_versions
+from lookout.domains.monitoring import advisory
+from lookout.domains.monitoring.inventory import load_inventory
 from lookout.domains.monitoring.models import resource_key
 from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SpecFact, SpecFileRef, encode_spec_fact
 from lookout.domains.upstream_version.collector import (
@@ -41,6 +43,7 @@ from lookout.domains.upstream_version.models import (
     TrackProbeEvidence,
     UpstreamVersionFact,
     decode_upstream_version_fact,
+    encode_track_probe_evidence,
 )
 from lookout.kernel import (
     EMPTY_FILTERS,
@@ -56,6 +59,7 @@ from lookout.kernel import (
     read_meta_state,
     sync_catalog_streams,
 )
+from tests.domains.advisory_test import Replay
 
 _SCHEDULE = VersionScheduleConfig(
     stale_after_sec=3600,
@@ -273,6 +277,29 @@ def test_multi_branch_dedup_explicit_series_tracks_and_zero_cost_second_pass(
         assert second["creek"].inactive_packages == 1
         assert second["creek"].commit_result is None
         assert read_meta_state(writer).revision == rev_before
+
+
+def test_release_watch_never_rebinds_packaged_git_tag(
+    shipped_catalog: ResolvedCatalog, tmp_path: Path,
+) -> None:
+    name = "go-github-pion-stun"
+    repo = "https://github.com/pion/stun"
+    assert not shipped_catalog.policy_for(name, "2027").watch
+    runner = FakeTrackRunner()
+    runner.responses[name + "@release"] = "0.6.2"
+    with closing(open_writer(tmp_path / "watch.sqlite3", now=100)) as db:
+        sync_catalog_streams(db, shipped_catalog, now=100)
+        _seed_stream_specs(
+            db, shipped_catalog, "creek", "a" * 40,
+            [(name, "0.6.1", f"{repo}/archive/v0.6.1.tar.gz")], now=100,
+        )
+        collect_upstream_versions(db, shipped_catalog, runner, stream_ids=("creek",), now=110)
+        fact = _read_version_fact(db, "creek", name)
+        assert fact and fact.watches[0].version == "0.6.2" and fact.latest_version is None
+        subject = load_inventory(db, shipped_catalog, "creek", 111).entries[name].subject
+        assert subject.candidate is None
+        finding = dict(advisory.scan([subject], Replay({"results": [{}]})))[name]
+        assert finding.query == ("GIT", repo, "v0.6.1")
 
 
 def test_backoff_retains_same_source_clears_rebound_source_and_handles_track_deletion(
@@ -654,13 +681,20 @@ def test_cargo_lines_share_only_the_original_registry_lease(
 
         # Failure at expiry starts track backoff. A new registry document cannot cancel it.
         assert collect_upstream_versions(db, catalog, runner, now=200)["creek"].failed_packages == 2
-        commit_upstream_evidence(db, [replace(_cargo_index(), next_due_at=300)], now=210)
+        renewal = replace(_cargo_index(), stale_after_sec=600, next_due_at=850)
+        commit_upstream_evidence(db, [renewal], now=210)
         retry = collect_upstream_versions(db, catalog, runner, now=220)["creek"]
         assert retry.retry_pending_packages == 2 and len(runner.calls) == 1
+        recovered = collect_upstream_versions(db, catalog, runner, now=500)["creek"]
+        assert recovered.updated_packages == 2 and len(runner.calls) == 1
+        repeat = collect_upstream_versions(db, catalog, runner, now=501)["creek"]
+        assert repeat.commit_result is None
 
 
 @pytest.mark.parametrize("index", [
     _cargo_index(fingerprint="different"),
+    _cargo_index(extra='\n{"name":"syn","vers":"2.0.0+other","yanked":false}'),
+    _cargo_index(extra='\n{"name":"syn","vers":"invalid","yanked":false}'),
     _cargo_index(extra='\n{"name":"other","vers":"1.99.0","yanked":false}'),
     _cargo_index(extra='\n{"name":"syn","vers":"2.0.0","yanked":true}'),
 ])
@@ -675,3 +709,49 @@ def test_untrusted_index_falls_back_to_track_probes(
         report = collect_upstream_versions(db, catalog, runner, now=150)["creek"]
         assert report.probed_tracks == report.updated_packages == 2
         assert runner.calls == [("rust-syn-1", "rust-syn-2")]
+
+
+def test_cross_series_cache_is_refetched_and_cross_series_response_is_rejected(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
+) -> None:
+    runner = FakeTrackRunner()
+    runner.responses.update({"rust-syn-1": "1.2.0", "rust-syn-2": "1.8.0"})
+    with closing(open_writer(tmp_path / "lines.db")) as db:
+        catalog = _cargo_inventory(db, fixture_catalog)
+        track = catalog.tracks["rust-syn-1"]
+        wrong = TrackProbeEvidence(track.track_id, track.source, track.fingerprint, "2.1.0")
+        cached = UpstreamEvidenceWrite.fresh(
+            domain=VERSION_DOMAIN_ID, subject_key=track.track_id,
+            input_fingerprint=track.fingerprint, evidence_json=encode_track_probe_evidence(wrong),
+            stale_after_sec=3600, next_due_at=1000,
+        )
+        commit_upstream_evidence(db, [cached], now=110)
+        report = collect_upstream_versions(db, catalog, runner, now=115)["creek"]
+        assert report.probed_tracks == 2 and report.failed_packages == 1
+        good = _read_version_fact(db, "creek", "rust-syn-1")
+        assert good and good.latest_version == "1.2.0"
+        assert _read_version_fact(db, "creek", "rust-syn-2") is None
+
+
+def test_watch_backoff_does_not_freeze_comparison_deadline(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
+) -> None:
+    runner = FakeTrackRunner()
+    runner.responses["glibc@commits"] = ("2026-12-01", "d" * 40)
+    runner.errors["glibc"] = "offline"
+    with closing(open_writer(tmp_path / "lease.db")) as db:
+        sync_catalog_streams(db, fixture_catalog)
+        _seed_stream_specs(
+            db, fixture_catalog, "creek", "a" * 40, [("glibc", "2.39", None)], now=105
+        )
+        collect_upstream_versions(db, fixture_catalog, runner, now=110)
+        shorter = ObservationWrite.revalidated(
+            stream_id="creek", name="glibc", domain=SPEC_DOMAIN_ID,
+            input_fingerprint="spec-fp-creek-glibc-2.39", stale_after_sec=20, next_due_at=140,
+        )
+        commit_package_batch(db, observations=[shorter], now=120)
+        report = collect_upstream_versions(db, fixture_catalog, runner, now=121)["creek"]
+        assert report.degraded_packages == 1 and report.probed_tracks == 0
+        assert db.execute(
+            "SELECT stale_at FROM observation_checks WHERE domain=?", (VERSION_DOMAIN_ID,)
+        ).fetchone()[0] == 140

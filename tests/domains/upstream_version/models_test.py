@@ -202,6 +202,41 @@ def test_commit_comparison_uses_corroborated_source0_never_spec_commit() -> None
     )
 
 
+@pytest.mark.parametrize("other_id, version", [
+    ("other", "2.1.0"), ("syn", "3.0.0"), ("syn", "2.1.0-rc.1"),
+])
+def test_only_selected_releases_authorize_upgrades(other_id: str, version: str) -> None:
+    track = VersionTrack("syn", "crates_index", {"cratesio": "syn"}, series="2")
+    policy = PackagePolicy("widget", "syn")
+    spec = _make_spec(version="2.0.0")
+    evidence = TrackProbeEvidence(other_id, track.source, track.fingerprint, version)
+    fact = evaluate_package_version("widget", policy, track, spec, evidence, spec_usable=True)
+    assert (fact.fact_state, fact.latest_version) == ("unknown", None)
+    if other_id == "syn":
+        old = replace(fact, fact_state="outdated", latest_version=version)
+        assert not old.release_candidate(
+            policy, track, spec_commit=spec.spec_commit, packaged_version=spec.version
+        )
+
+
+def test_contradictory_source_targets_are_not_an_absent_source() -> None:
+    sources = tuple(
+        SpecFileRef(0, f"https://static.crates.io/crates/Widget/{v}/download")
+        for v in ("1.0.0", "1.0.1")
+    )
+    track = VersionTrack("widget", "crates_index", {"cratesio": "Widget"})
+    ev = TrackProbeEvidence("widget", track.source, track.fingerprint, "1.1.0")
+
+    def compare(refs: tuple[SpecFileRef, ...]) -> UpstreamVersionFact:
+        return evaluate_package_version(
+            "widget", PackagePolicy("widget", "widget"), track,
+            _make_spec(sources=refs), ev, spec_usable=True,
+        )
+
+    assert compare(sources).fact_state == "unknown"
+    assert compare(sources[:1]).fact_state == "outdated"
+
+
 def test_ecosystem_release_comparison_and_source0_identity_conflict() -> None:
     crates_track = VersionTrack("serde", "crates_index", MappingProxyType({"cratesio": "serde"}))
     policy = PackagePolicy("rust-serde", comparison_track="serde")
@@ -334,6 +369,10 @@ def test_custom_nvchecker_source_plugins_contracts(monkeypatch: pytest.MonkeyPat
             cache=cache,
         )
         assert a == ["2.1.0"] and b == ["2.1.0"] and a is not b
+        with pytest.raises(RuntimeError, match="project mismatch"):
+            await crates_index.get_version(
+                "t3", {"source": "crates_index", "cratesio": "Widget"}, cache=cache
+            )
         assert get_mock.await_count == 1
 
         anitya_url = "https://release-monitoring.org/api/v2/versions/?project_id=5401"
