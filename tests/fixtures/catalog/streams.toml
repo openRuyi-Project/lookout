@@ -14,6 +14,7 @@ obs_api_url = "https://build.openruyi.cn/public"
 obs_web_url = "https://build.openruyi.cn"
 obs_project = "openruyi"
 spec_macro_packages = ["rpm-config-openruyi", "openruyi-linux-build"]
+spec_macros = { __python = "/usr/bin/python3", dist = ".or" }
 
 [creek.targets.rva23]
 label = "RISC-V RVA23"

@@ -56,6 +56,8 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
 
     assert {"creek", "2027"} <= set(shipped_catalog.streams.keys())
     assert all(stream.targets for stream in shipped_catalog.streams.values())
+    profile = shipped_catalog.streams["creek"].spec_macros
+    assert profile["__python"] == "/usr/bin/python3" and profile["dist"] == ".or"
     assert "__config__" not in shipped_catalog.tracks
     assert len(shipped_catalog.tracks) >= 5715
     # The packaged release series itself is beta-only. Probe it once, not
@@ -72,7 +74,8 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
         assert policy.comparison_track is None
         assert policy.watch == (non_comparable,)
     assert shipped_catalog.policy_for("openssl", "creek").comparison_track == "openssl"
-    assert shipped_catalog.policy_for("openssl", "2027").comparison_track == "openssl@3.0"
+    lts = shipped_catalog.policy_for("openssl", "2027")
+    assert (lts.comparison_track, lts.track_label) == ("openssl@3.0", "3.0-lts")
     assert shipped_catalog.tracks["python-msgspec"].source == "anitya_stable"
     assert shipped_catalog.policy_for("python-msgspec", "creek").comparison_track == (
         "python-msgspec"
@@ -103,6 +106,7 @@ def test_creek_rules_separate_implementation_watches_and_release_series(
         assert cat.tracking_mode(name, "2027") == "untracked"
     for package, expected in (("openssl", "4.1.0"), ("openssl-3", "3.6.5")):
         policy = cat.policy_for(package, "creek")
+        assert policy.track_label == expected.split(".", 1)[0] + ".x"
         assert policy.comparison_track
         pattern = str(cat.tracks[policy.comparison_track].options["include_regex"])
         for version in ("4.1.0", "3.6.5", "4.1.0-beta1", "3.6.5-rc1"):

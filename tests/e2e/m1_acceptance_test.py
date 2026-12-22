@@ -37,7 +37,7 @@ from tests.domains.rpm_spec.conftest import (
 )
 
 _MACRO_BOOTSTRAP = (
-    b"%openruyi_tag .or1\n"
+    b"%openruyi_tag %{dist}1\n"
     b"%buildsystem_cmake_conf() %nil\n"
     b"%buildsystem_cmake_build() %nil\n"
     b"%buildsystem_cmake_install() %nil\n"
@@ -337,7 +337,7 @@ def _cold_start(web: httpx2.Client, command: list[str], nv_log: Path) -> tuple[i
     assert ssl["obs_build"]["last_successful_version"] == "3.3.2"
     assert ssl["upstream_version"]["fact_state"] == "outdated"
     assert ssl["upstream_version"]["latest_version"] == "3.4.0"
-    assert ssl["upstream_version"]["track_label"] == "4.x"
+    assert ssl["upstream_version"]["track_label"] == "3.x"
     sbi = web.get("/api/v1/packages/opensbi").raise_for_status().json()
     assert sbi["spec"]["targets"]["rva23"]["status"] == "ok"
     assert sbi["spec"]["targets"]["x86_64"]["status"] == "not_applicable"
@@ -476,21 +476,22 @@ def _check_crash_recovery(
 )
 def test_m1_end_to_end_cli_collect_and_serve_lifecycle(
     repo_root: Path,
-    repo_catalog_dir: Path,
-    shipped_catalog: ResolvedCatalog,
+    fixture_catalog_dir: Path,
+    fixture_catalog: ResolvedCatalog,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(repo_root)
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(repo_root / "src"), str(repo_root)]))
+    # Inherit PYTHONPATH so the native gate runs the installed wheel, not the mounted src/.
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     bin_dir, nv_log = _install_local_nvchecker_stub(tmp_path)
     monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")]))
     origin = tmp_path / "origin"
-    obs = FakeObsServer("openruyi", dict(shipped_catalog.streams["creek"].targets))
+    creek = fixture_catalog.streams["creek"]
+    obs = FakeObsServer(creek.obs_project, dict(creek.targets))
     _seed_git_and_obs(origin, obs)
     overlay = tmp_path / "lookout.toml"
-    args = ["--catalog-dir", str(repo_catalog_dir), "--overlay", str(overlay)]
+    args = ["--catalog-dir", str(fixture_catalog_dir), "--overlay", str(overlay)]
     cli = [sys.executable, "-B", "-m", "lookout.cli"]
     command = [*cli, "collect", *args, "--stream", "creek"]
     with _obs_server(obs) as obs_url:
@@ -501,7 +502,11 @@ def test_m1_end_to_end_cli_collect_and_serve_lifecycle(
             'enabled_streams = ["creek"]\n\n'
             "[streams.creek]\n"
             f'git_repo_url = "{origin.resolve().as_uri()}"\n'
-            f'obs_api_url = "{obs_url}"\n',
+            f'obs_api_url = "{obs_url}"\n\n'
+            # Other tests use opensbi as the untracked control.
+            "[versions.opensbi]\n"
+            'source = "github"\n'
+            'github = "riscv-software-src/opensbi"\n',
             encoding="utf-8",
         )
         with _web_server([*cli, "serve", *args]) as web:
