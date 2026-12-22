@@ -545,22 +545,9 @@ def test_mixed_batch_consumer_self_edits_and_unchanged_capability_resubmit(
         assert _requires_due(writer) == {"b": ts, "c": 999}
 
 
-@pytest.mark.parametrize("multi_relation", [False, True])
-@pytest.mark.parametrize(
-    ("consumer_count", "inline", "queued", "drained"),
-    [
-        (64, 64, 0, 0),
-        (65, 0, 1, 65),
-    ],
-)
-def test_multi_constraint_consumers_never_truncate_distinct_package_fanout(
-    writer: sqlite3.Connection,
-    multi_relation: bool,
-    consumer_count: int,
-    inline: int,
-    queued: int,
-    drained: int,
-) -> None:
+def exercise_fanout(
+    writer: sqlite3.Connection, consumer_count: int, *, multi_relation: bool, batch_size: int,
+) -> tuple[int, int, int]:
     names = [f"p{idx:03d}" for idx in range(consumer_count)]
     edges = tuple(CapabilitySpec("x", "requires_run", "rva23", op) for op in (">= 1.0", "< 3.0"))
     build = (CapabilitySpec("x", "requires_build", "rva23"),)
@@ -574,12 +561,20 @@ def test_multi_constraint_consumers_never_truncate_distinct_package_fanout(
     assert _degrees(writer)["hub"] == consumer_count
     commit_package_batch(writer, observations=[_satisfied(n, "fp-1", 500) for n in names], now=115)
     result = commit_package_batch(writer, sources=[replace(_HUB, capabilities=())], now=120)
-    assert result.invalidated_downstream_count == inline
-    assert result.queued_dirty_count == queued
-    drain = partial(drain_dirty_capabilities, writer, batch_size=20, now=121)
-    assert sum(iter(drain, 0)) == drained
-    due = query_due_dependency_checks(writer, stream_id="creek", now=122, limit=100)
+    drain = partial(drain_dirty_capabilities, writer, batch_size=batch_size, now=121)
+    visits = sum(iter(drain, 0))
+    assert read_meta_state(writer).dirty_count == 0
+    due = query_due_dependency_checks(writer, stream_id="creek", now=122, limit=consumer_count + 1)
     assert {name for _, name in due} == set(names)
+    return result.invalidated_downstream_count, result.queued_dirty_count, visits
+
+
+@pytest.mark.parametrize("multi_relation", [False, True])
+@pytest.mark.parametrize(("count", "expected"), [(64, (64, 0, 0)), (65, (0, 1, 65))])
+def test_multi_constraint_consumers_never_truncate_distinct_package_fanout(
+    writer: sqlite3.Connection, multi_relation: bool, count: int, expected: tuple[int, int, int],
+) -> None:
+    assert exercise_fanout(writer, count, multi_relation=multi_relation, batch_size=20) == expected
 
 
 @pytest.fixture

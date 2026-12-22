@@ -5,3 +5,8 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 
 version = 1
+
+[[annotations]]
+path = "uv.lock"
+SPDX-FileCopyrightText = "2026 openRuyi Project Contributors"
+SPDX-License-Identifier = "MulanPSL-2.0"

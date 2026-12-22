@@ -13,14 +13,21 @@ build=$(cd "$(dirname "$0")/.." && pwd)
     echo "expected a disposable build archive, runtime.lock and .gate-deps" >&2
     exit 2
 }
+# Only host mount and namespace flags differ. Both engines test the same installed image.
+engine=${CONTAINER_ENGINE:-podman}
+case "$engine" in
+    podman) mode=ro,Z; options=(--http-proxy=false --userns=keep-id:uid=10001,gid=10001) ;;
+    docker) mode=ro; options=(--init=false) ;;  # The image already starts catatonit.
+    *) echo "Expected podman or docker" >&2; exit 2 ;;
+esac
 # Never mount the whole build directory: it can accumulate unrelated local files.
 mounts=()
 for path in src catalog deploy scripts tests pyproject.toml runtime.lock .gate-deps; do
     [[ -e "$build/$path" && ! -L "$build/$path" ]] || { echo "invalid gate input: $path" >&2; exit 2; }
-    mounts+=(--volume "$build/$path:/gate/$path:ro,Z")
+    mounts+=(--volume "$build/$path:/gate/$path:$mode")
 done
-exec podman run --rm --pull=never --network=none --http-proxy=false --read-only \
-    --security-opt=no-new-privileges --cap-drop=all --userns=keep-id:uid=10001,gid=10001 \
+exec "$engine" run "${options[@]}" --rm --pull=never --network=none --read-only \
+    --security-opt=no-new-privileges --cap-drop=all \
     --user=10001:10001 --memory=8g --pids-limit=512 \
     --tmpfs=/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777 \
     --env HOME=/tmp --env HYPOTHESIS_STORAGE_DIRECTORY=/tmp/hypothesis \

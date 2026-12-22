@@ -95,20 +95,12 @@ python scripts/check_boundaries.py
 
 ### Test contracts
 
-Use the project environment and set `PYTHONPATH="$PWD/src:$PWD"` at the root of
-the checkout under test. Check `lookout.__file__` before comparing checkouts.
-A tool environment may contain an editable install of a different checkout.
-
-| Scope | Command | What it checks |
-| --- | --- | --- |
-| Local changes | `python -m pytest -q` | Business examples, generated properties, API boundaries, storage and snapshot isolation |
-| Before merge | `python -m pytest -q -m exhaustive tests/kernel/evidence_test.py` | All 512 histories of three events with two input identities, each on a fresh SQLite database |
-| API campaign | `uv run --group contracts python -m pytest -q tests/web/openapi_sweep.py` | Schemathesis exercises the OpenAPI document against a temporary in-process ASGI app. No running server is needed. |
-
-Run the local checks on an unprivileged Linux host with native RPM bindings,
-Landlock and libseccomp before release. A skipped native comparison does not
-establish equivalence to librpm. Keep live-provider tests and high-fanout
-measurements outside the deterministic local suite.
+Use the [verification gates](ci.md) for the exact local and CI commands.
+The default suite covers offline business examples, generated properties,
+templates, API boundaries and storage isolation. The native container also
+checks all 512 histories of three events with two input identities, each on
+a fresh SQLite database. Live probes, schema campaigns and large fanouts
+are diagnostics, not part of the merge decision.
 
 - Specify known incidents as named examples. The sequence success, transient
   failure, then 304 must clear the error without changing when the evidence was

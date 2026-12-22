@@ -1,0 +1,87 @@
+# SPDX-FileCopyrightText: (C) 2026 Institute of Software, Chinese Academy of Sciences (ISCAS)
+# SPDX-FileCopyrightText: (C) 2026 openRuyi Project Contributors
+# SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
+#
+# SPDX-License-Identifier: MulanPSL-2.0
+
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_call:
+    inputs:
+      candidate:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.candidate }}
+
+jobs:
+  fast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Only main may produce release candidates
+        if: inputs.candidate
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          python-version: "3.14"
+          enable-cache: false
+      - run: uv sync --locked --no-install-project
+      - run: .venv/bin/python scripts/check.py
+
+  native:
+    needs: fast
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          python-version: "3.14"
+          enable-cache: false
+      - name: Test installed wheel, native RPM and sandbox
+        env:
+          CONTAINER_ENGINE: docker
+        run: bash scripts/candidate.sh "$RUNNER_TEMP/verified"
+      - name: Preserve this image, not a rebuild
+        if: inputs.candidate
+        run: |
+          cd "$RUNNER_TEMP/verified"
+          read -r revision image < candidate.txt
+          test "$revision" = "$GITHUB_SHA"
+          docker save --output image.tar "$image"
+          sha256sum candidate.txt image.tar fedora.image rpm-manifest.txt runtime.lock native.lock native.log > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.candidate
+        with:
+          name: lookout-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/verified/
+          if-no-files-found: error
+          retention-days: 14
+
+  result:
+    name: CI result
+    if: always()
+    needs: [fast, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          FAST: ${{ needs.fast.result }}
+          NATIVE: ${{ needs.native.result }}
+        run: test "$FAST" = success && test "$NATIVE" = success

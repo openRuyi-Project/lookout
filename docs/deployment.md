@@ -53,70 +53,51 @@ The containers run with `ReadOnly=true`, `NoNewPrivileges=true`, `DropCapability
 
 ## 2. Build the Container Image and Run Containerized Preflight
 
-Use Bash on the target Linux architecture with uv and Python 3.15. Archive two
-reviewed build inputs next to the committed source: the Fedora 45 digest and a
-hashed runtime dependency lock. Generate once per release, never silently
-re-resolve on rebuild. The RPM manifest documents packages installed by DNF;
-it is not a frozen repository. Preserve the image for exact rollback.
-
-```sh
-cd "$HOME/lookout-ng"
-set -o pipefail
-test -z "$(git status --porcelain)" || { echo 'commit the reviewed tree before building' >&2; exit 1; }
-REV=$(git rev-parse --verify HEAD)
-BUILD=$(mktemp -d)
-trap 'rm -rf -- "$BUILD"' EXIT
-git archive "$REV" | tar -x -C "$BUILD"
-INPUTS="$ROOT/build-$REV"
-if [[ ! -d "$INPUTS" ]]; then
-  mkdir "$INPUTS"
-  podman pull registry.fedoraproject.org/fedora:45
-  podman image inspect --format '{{.Digest}}' registry.fedoraproject.org/fedora:45 > "$INPUTS/fedora.digest"
-  uv pip compile --extra upstream --python-version 3.15 --generate-hashes \
-    "$BUILD/pyproject.toml" -o "$INPUTS/runtime.lock"
-fi
-BASE=$(cat "$INPUTS/fedora.digest")
-[[ $BASE =~ ^sha256:[0-9a-f]{64}$ ]]
-test -s "$INPUTS/runtime.lock"
-install -m 644 "$INPUTS/runtime.lock" "$BUILD/runtime.lock"
-podman build --build-arg "FEDORA_IMAGE=registry.fedoraproject.org/fedora@$BASE" \
-  --build-arg "SOURCE_REVISION=$REV" -t "localhost/openruyi-lookout-ng:$REV" "$BUILD"
-IMAGE=$(podman image inspect --format '{{.Id}}' "localhost/openruyi-lookout-ng:$REV")
-[[ $IMAGE =~ ^[0-9a-f]{64}$ ]]
-test "$(podman image inspect --format '{{index .Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$REV"
-printf '%s %s\n' "$REV" "$IMAGE" > "$ROOT/build-$REV.txt"
-podman run --pull=never --rm --network=none "$IMAGE" cat /app/rpm-manifest.txt > "$INPUTS/$IMAGE.rpms"
-sha256sum "$INPUTS/runtime.lock" "$INPUTS/$IMAGE.rpms"
-```
-
-**Linux native gate.** A host pytest run is diagnostic only. Gate the same
-candidate ID in a read-only, offline container with no configuration, tokens
-or database mounted. Keep test dependencies in the disposable archive, not
-in the shipped image. Freeze the native test group against the runtime lock once;
-never reuse a host virtual environment. Do not run this from a checkout.
+Use a clean checkout of the reviewed commit and the matching target
+architecture. Choose **one** source for the [candidate](ci.md). For a
+verified GitHub Actions artifact, extract it into a new private directory
+and set `ARTIFACT` to that absolute path. Otherwise build locally with uv
+and rootless Podman. Never replace a tested candidate by rebuilding a tag.
 
 ```sh
 set -euo pipefail
-if [[ ! -f "$INPUTS/native.lock" ]]; then
-  (cd "$BUILD" && uv pip compile --group native --python-version 3.15 --generate-hashes \
-    --constraints runtime.lock -o "$INPUTS/native.lock")
+cd "$HOME/lookout-ng"
+REV=$(git rev-parse --verify HEAD)
+changes=$(git status --porcelain)
+test -z "$changes"
+if [[ -n ${ARTIFACT:-} ]]; then
+  INPUTS=$ARTIFACT
+  (cd "$INPUTS" && sha256sum -c SHA256SUMS)
+  podman load -i "$INPUTS/image.tar"
+else
+  INPUTS="$ROOT/build-$REV"
+  bash scripts/candidate.sh "$INPUTS"
 fi
-sha256sum "$INPUTS/native.lock"
-# Install on the matching Linux architecture. Do not merge with an older test tree.
-mkdir "$BUILD/.gate-deps"
-uv pip install --require-hashes --only-binary :all: --python-version 3.15 \
-  --target "$BUILD/.gate-deps" -r "$INPUTS/native.lock"
-bash "$BUILD/scripts/native_gate.sh" "$IMAGE" 2>&1 | tee "$INPUTS/$IMAGE.native.log"
+read -r verified IMAGE < "$INPUTS/candidate.txt"
+test "$verified" = "$REV"
+[[ $IMAGE =~ ^[0-9a-f]{64}$ ]]
+test "$(podman image inspect --format '{{.Id}}' "$IMAGE")" = "$IMAGE"
+test "$(podman image inspect --format '{{index .Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$REV"
+BUILD=$(mktemp -d)
+trap 'rm -rf -- "$BUILD"' EXIT
+git archive "$REV" | tar -x -C "$BUILD"
+if [[ -n ${ARTIFACT:-} ]]; then
+  # Check the target kernel and Podman confinement without rebuilding the image.
+  install -m 644 "$INPUTS/runtime.lock" "$BUILD/runtime.lock"
+  uv pip install --require-hashes --only-binary :all: --python-version 3.15 \
+    --target "$BUILD/.gate-deps" -r "$INPUTS/native.lock"
+  chmod -R a+rX "$BUILD"
+  bash "$BUILD/scripts/native_gate.sh" "$IMAGE" 2>&1 | tee "$ROOT/$REV.target.log"
+fi
+cp "$INPUTS/candidate.txt" "$ROOT/build-$REV.txt"
 ```
 
-Require zero failures **and zero skips**, including the real RPM macro,
-Landlock and seccomp checks. Before loading test-only dependencies the gate
-imports the installed CLI and Web app and matches shipped modules, nvchecker
-plugins, catalog, preflight and reconciliation scripts against the archive.
-Only the test container needs executable scratch space for Git and nvchecker
-fixtures. Do not change the service units for the tests. Missing wheels, missing runtime
-macros or insufficient kernel support block that candidate; do not satisfy
-the gate by installing rpm-build only on the host.
+Require zero failures **and zero skips**. The offline test container checks
+the installed CLI, Web app, nvchecker plugins, catalog, locks and scripts
+without mounting credentials or live data. Its executable scratch space
+is for test fixtures only. Missing wheels, RPM macros or kernel support
+block the candidate. Keep the verified image for rollback; an RPM inventory
+is not a frozen repository.
 
 Run P1.1 preflight inside an ephemeral container with the exact confinement flags of the collector service before starting the first writer:
 
@@ -432,8 +413,28 @@ deferred links. Count each oldest issues-page timestamp once, not each
 successful replay. Missing scans or gaps block release independently of
 package freshness.
 
-Exit 0 is **only** the sampled health and GitHub coverage gate. It does not
-verify image IDs, individual findings, KEV freshness or host persistence. Before routing traffic:
+Exit 0 here covers sampled health and GitHub scans only. For the final
+gate, take the last sample, unfiltered JSON reconciliation and fresh backup
+in one quiet window (same revision, comparison within five minutes). Use the
+same Git HEAD on both sides. Restore the backup into a new isolated directory
+as `restored.sqlite3`, not a copy of a live WAL file. Put it in `$CLOSURE`
+beside `comparison.json` and the trusted candidate's `candidate.txt`.
+Capture `podman container inspect --format '{{.Image}}' lookout-ng-web`
+on the service host as `web-image.txt`. Transfer the files privately to
+the analysis host, then run:
+
+```sh
+PYTHONPATH="$PWD/src:$PWD" .venv/bin/python scripts/shadow_soak.py \
+  --closure "$CLOSURE" --preflight "$RUN_DIR/preflight-container-full.json" \
+  --github-runs "$RUN_DIR/github.jsonl" "$RUN_DIR"/status-*.json
+```
+
+The gate also checks the restored schema, integrity, foreign keys, pending
+work and full worklist, and refuses a mismatched image, stream, scope,
+snapshot or empty core comparison. Review all differences and exclusions:
+a valid comparison can still expose regressions. Neither a final image ID
+nor a matching database revision proves continuous deployment of that image.
+Retain the unit logs and inspect each writer's image before routing traffic:
 
 * Inspect `/api/v1/kev?stream=creek` (current feed, version and check/expiry
   times) and `/api/v1/security?stream=creek` (coverage counts and missing
@@ -443,6 +444,5 @@ verify image IDs, individual findings, KEV freshness or host persistence. Before
   absence: retain the actual start, successful exit (not 75), and later
   repository check time for all targets. Review source failures, explicit
   ecosystem checks and any exceptions, not just timer status.
-* Repeat same-window comparison and the isolated restore drill. Rehearse
-  switching back to the previous endpoint. Keep the previous instance intact
+* Rehearse switching back to the previous endpoint. Keep the previous instance intact
   until a human signs off.
