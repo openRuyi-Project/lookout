@@ -1321,8 +1321,9 @@ def _reviewed(name: str) -> Subject:
     return Subject(name, "1", monitors={"security": {"vendor": "demo", "product": name}})
 
 
+@pytest.mark.parametrize(("budget", "stop"), [(2, BudgetReached), (3, ProbeDeferred)])
 def test_nvd_local_slot_miss_leaves_osv_its_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int, stop: type[BudgetReached],
 ) -> None:
     nvd = "services.nvd.nist.gov"
     monkeypatch.setattr("lookout.domains.monitoring.collector.http._SPACING", {nvd: 120})
@@ -1339,11 +1340,14 @@ def test_nvd_local_slot_miss_leaves_osv_its_budget(
         closing(open_writer(tmp_path / "db")) as conn,
         httpx2.Client(transport=httpx2.MockTransport(reply)) as http,
     ):
-        read = EvidenceClient(conn, http, 100, 2, 30)
+        read = EvidenceClient(conn, http, 100, budget, 30)
         findings: dict[str, Finding] = {}
-        with pytest.raises(ProbeDeferred):
-            for name, result in advisory.scan(subjects, read, refresh_order=read.refresh_order):
+        with pytest.raises(stop) as caught:
+            for name, result in advisory.scan(
+                subjects, read, refresh_order=read.refresh_order, slot_ready=read.slot_ready,
+            ):
                 findings[name] = result
+        assert type(caught.value) is stop
         assert read.sent == {nvd: 1, "api.osv.dev": 1}
         assert set(findings) == {"a", "c"}
         assert all(r.state == "no_match" for r in findings.values())

@@ -10,7 +10,7 @@ import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from itertools import batched, starmap
+from itertools import batched, islice, starmap
 from typing import Annotated, Any
 from urllib.parse import quote, urlencode
 
@@ -461,6 +461,7 @@ def _nvd_lanes(
 def scan(
     subjects: Sequence[Subject], pool: FetchPool, *,
     refresh_order: RefreshOrder | None = None,
+    slot_ready: Callable[[str], bool] = lambda _: True,
 ) -> Iterator[tuple[str, Finding]]:
     """Yield only finished decisions. An interruption is not a negative OSV result."""
     # A deferred NVD lookup must not discard OSV work (or vice versa).
@@ -486,7 +487,7 @@ def scan(
         else:
             yield subject.name, Finding("security", "unknown", "No exact release or commit")
 
-    def nvd(batch: list[_NvdQuery]) -> Iterator[tuple[str, Finding]]:
+    def nvd(batch: Iterable[_NvdQuery]) -> Iterator[tuple[str, Finding]]:
         nonlocal deferred
         for q in batch:
             name = q.subject.name
@@ -498,14 +499,15 @@ def scan(
             except ValueError, FetchError:
                 yield name, _ERROR
 
-    # Spend spare slots on early renewals only after due work from both sources.
-    due, warm = _nvd_lanes(queries, refresh_order)
-    yield from nvd(due)
-
     def reader(keys: Iterable[_Key]) -> Fetch:
         return pool.for_signals(*((s.name, "security") for k in keys for s in grouped[k]))
 
+    # Give OSV a turn between rate-limited NVD starts, even after a cold restart.
+    due, warm = _nvd_lanes(queries, refresh_order)
+    pending = iter(due)
     for keys in _batches(grouped):
+        if slot_ready(_NVD):
+            yield from nvd(islice(pending, 1))
         try:
             complete = _osv(keys, reader)
         except ProbeDeferred as exc:
@@ -515,6 +517,7 @@ def scan(
             for s in grouped[key]:
                 yield s.name, _finding(s, key, complete[key]) if key in complete else _ERROR
 
+    yield from nvd(pending)
     yield from nvd(warm)
     if deferred:
         raise ProbeDeferred(deferred)

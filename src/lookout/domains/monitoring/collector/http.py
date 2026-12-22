@@ -151,6 +151,10 @@ class EvidenceClient:
         self._size = 0
         self._memory: dict[str, tuple[_Document, int]] = {}
 
+    def slot_ready(self, url: str) -> bool:
+        """Scheduling hint only; _take_slot still enforces cooldown and budgets."""
+        return self._resume.get(_host(url), 0.0) <= time.monotonic()
+
     def refresh_order(self, urls: set[str]) -> dict[str, tuple[bool, int]]:
         """Cold first; use spare capacity for a stable early slot, never a longer lease."""
         # Failed keys have no package observation. Schedule by HTTP resource,

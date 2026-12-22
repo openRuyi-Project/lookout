@@ -336,3 +336,19 @@ def test_nvd_cooldown_does_not_discard_an_independent_osv_batch() -> None:
     assert name == "lib" and result.state == "no_match"
     with pytest.raises(ProbeDeferred, match="NVD cooldown"):
         next(work)
+
+
+def test_due_nvd_spacing_is_available_to_multiple_osv_batches() -> None:
+    page: dict[str, object] = {"totalResults": 0, "startIndex": 0, "vulnerabilities": []}
+    replay = Replay(page, {"results": [{}] * 128}, {"results": [{}]}, page)
+    rpms = [
+        Subject(n, "1", monitors={"security": {"vendor": "demo", "product": n}})
+        for n in ("first", "second")
+    ]
+    libs = [Subject(f"lib{i}", "1", "PyPI", f"lib{i}") for i in range(129)]
+    slots = iter((True, False))
+    results = dict(advisory.scan(rpms + libs, replay, slot_ready=lambda _: next(slots)))
+    assert len(results) == 131 and all(f.state == "no_match" for f in results.values())
+    assert [urlsplit(url).hostname for url, _ in replay.calls] == [
+        "services.nvd.nist.gov", "api.osv.dev", "api.osv.dev", "services.nvd.nist.gov",
+    ]

@@ -296,8 +296,8 @@ sha256sum "$STAGE"/*
 
 Render the same schedule for shadow and release. The table in
 `deploy/optional/render-monitors.sh` is the only source of UTC slots and caps.
-Registry has 120 HTTP seconds every five minutes, ecosystems 90 every ten,
-and license 30 every ten. Each run allows at most 100 requests. The service
+Registry has 120 HTTP seconds every five minutes, security and ecosystems
+90 each every ten minutes, and license 30 every ten. Each run allows at most 100 requests. The service
 timeout adds 90 seconds for non-HTTP work. Registry and license retain one
 lock: license can fetch candidate releases missing from the registry run.
 The separate `--capacity-trial` switch is retired. Do not run a second
@@ -308,7 +308,12 @@ at least two six-hour cycles in isolation before starting the final 24-hour
 window. Compare per-host `http_renewals`, overdue keys, skipped ticks and wall
 time. Do not count PyPI requests as Rust throughput. Even with zero latency,
 2,059 cold keys take at least 21 registry ticks; seed a cold inventory before
-measuring steady-state recovery.
+measuring steady-state recovery. At 6.5 seconds between NVD request starts,
+90 seconds permits at most 14 starts, not 14 guaranteed renewals. Even 42
+single-page keys need at least three ticks. Prewarm a cold security cache and
+check NVD and OSV renewals separately. OSV batches use the gaps between
+due NVD requests. Only then may spare slots renew still-fresh NVD evidence;
+do not extend freshness to hide backlog.
 
 The renderer produces concrete `lookout-ng-monitor-<scope>` names so old
 `lookout-ng-monitor@<scope>.container.d/budget.conf` files cannot override

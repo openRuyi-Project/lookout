@@ -31,7 +31,7 @@ while read -r scope slot requests seconds; do
 done <<'BUDGETS'
 eol         00/10   100 30
 kev         01/10   100 30
-security    02/10   100 30
+security    02/10   100 90
 registry    03/5    100 120
 github      04/5    100 30
 license     06/10   100 30

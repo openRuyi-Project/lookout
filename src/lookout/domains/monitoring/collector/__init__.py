@@ -70,7 +70,9 @@ def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, 
     findings: dict[str, Finding] = {}
     reason = None
     try:
-        for name, finding in advisory.scan(subjects, fetch, refresh_order=fetch.refresh_order):
+        for name, finding in advisory.scan(
+            subjects, fetch, refresh_order=fetch.refresh_order, slot_ready=fetch.slot_ready,
+        ):
             findings[name] = finding
     except BudgetReached as exc:
         reason = str(exc)
