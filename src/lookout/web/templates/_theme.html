@@ -47,8 +47,7 @@ SPDX-License-Identifier: MulanPSL-2.0
   h1 { font-size: clamp(1.25rem,2vw,1.5rem); letter-spacing: -.026em; line-height: 1.18 }
   h2 { font-size: 1.05rem; letter-spacing: -.02em }
   small, .meta-text, .meta { color: var(--dim); font-size: .8rem }
-  code, pre { font: .93em/1.45 ui-monospace, SFMono-Regular, Consolas, monospace }
-  pre { white-space: pre-wrap; padding: 14px; background: var(--soft); border-radius: 8px }
+  code { font: .93em/1.45 ui-monospace, SFMono-Regular, Consolas, monospace }
   .wrap { width: min(1520px,100% - 2 * var(--gutter)); margin-inline: auto }
   .sr, .skip-link:not(:focus) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
   .skip-link:focus { position: fixed; inset: 1rem auto auto 1rem; z-index: 5; padding: 12px; background: var(--card) }
@@ -92,13 +91,18 @@ SPDX-License-Identifier: MulanPSL-2.0
   select { font-weight: 550 }
   .reset { color: var(--dim); padding: 7px }
   .monitor a, .monitor code { overflow-wrap: anywhere }
-  .presets + .presets { border-top: 1px solid var(--edge); margin-top: 12px; padding-top: 10px }
+  .queue-picker,.references { border-top: 1px solid var(--edge); padding-top: 8px; margin-top: 10px }
+  .queue-picker summary,.health summary { color: var(--accent); font-weight: 600; padding: 8px 10px }
+  .queue-picker summary:hover,.health summary:hover { text-decoration: underline }
+  .queue-picker nav { padding: 4px 0 0 8px; border-left: 2px solid var(--line) }
+  .filter-help { font-size: 13px; padding: 12px 16px 0; background: var(--soft); color: var(--dim) }
+  .chips .clear { text-decoration: underline }
   .presets h2 { color: var(--dim); font: 600 11.5px/1.4 ui-monospace, monospace; text-transform: uppercase; letter-spacing: .075em; padding: 5px 10px 7px }
   .presets a { display: flex; align-items: baseline; justify-content: space-between; padding: 6px 10px; gap: 6px; color: var(--ink); font-size: 13px; font-weight: 500 }
   .presets a:hover { color: var(--accent); background: var(--card) }
   .presets a[aria-current] { color: var(--accent); box-shadow: inset 3px 0; background: var(--mint); font-weight: 680 }
   .presets span { font: 12px ui-monospace, monospace; color: var(--dim) }
-  .filter-grid a[aria-current], .chips a:not(:last-child) { background: var(--mint); color: var(--accent) }
+  .filter-grid a[aria-current], .chips a:not(.clear) { background: var(--mint); color: var(--accent) }
   .filters summary { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 580; color: var(--dim);
     position: absolute; top: 12px; right: 12px; border: 1px solid var(--edge); border-radius: 4px; padding: 5px 9px; min-height: 38px }
   .filters summary::-webkit-details-marker { display:none }
@@ -120,6 +124,9 @@ SPDX-License-Identifier: MulanPSL-2.0
   tbody th { font-weight: 620 }
   .matrix thead th { position: sticky; top: 0; z-index: 1; box-shadow: 0 1px var(--line) }
   .matrix tbody tr:is(:hover,:focus-within) { background: var(--soft) }
+  .matrix tbody tr:target,.review-table tr:target { background: var(--mint) }
+  .matrix tr,.matrix tbody a,.dep-table a,.review-table tr { scroll-margin-block-start: 64px }
+  .matrix .package a:focus-visible,.matrix .checks a:focus-visible { text-decoration: underline }
   .matrix { table-layout: fixed }
   @media (width > 720px) {
     .matrix tr > :first-child { width: 24%; padding-left: 16px }
@@ -181,14 +188,32 @@ SPDX-License-Identifier: MulanPSL-2.0
   .report [aria-current] { font-weight: 680; color: var(--accent) }
   .report .meta,.report .notes { margin: 0; padding: 10px 16px }
   .rpm-lines { list-style: none; padding: 0; margin: .75rem 0 0 }
-  .rpm-lines li,.rpm-work details { padding: .55rem 0; border-top: 1px solid var(--line) }
+  .rpm-lines li { padding: .55rem 0; border-top: 1px solid var(--line) }
   .rpm-lines .scope { margin-right: .5em }
-  .rpm-work details { padding-inline: 16px }
-  .rpm-work details:focus-within,.rpm-work details:hover { background: var(--soft) }
-  .rpm-work summary { padding: 3px 0; font-weight: 560 }
-  .rpm-work summary small { font-weight: 400; color: var(--dim) }
-  .rpm-work ul { list-style: none; padding: 0; margin: 8px 0 0 }
-  .rpm-work li { padding-block: 4px }
+  .rpm-work .toolbar { justify-content: space-between; padding: 8px 16px; gap: 6px 12px }
+  .dep-tabs,.rpm-work form { display: flex; gap: 4px 8px; align-items: center }
+  .dep-tabs { flex-wrap: wrap }
+  .dep-tabs a { color: var(--ink); font-size: 13px; padding: 8px; border-bottom: 2px solid transparent }
+  .dep-tabs span { color: var(--dim); margin-left: 3px }
+  .dep-tabs [aria-current] { color: var(--accent); font-weight: 650; border-color: currentColor }
+  .rpm-work form { flex: 1 1 19rem; max-width: 29rem; min-width: 0 }
+  .rpm-work input { flex: 1; width: 0 }
+  .rpm-work button { padding-inline: 12px }
+  .rpm-work .chips a:not([aria-current]) { color: var(--accent); background: none; text-decoration: underline }
+  .dep-table { table-layout: fixed }
+  .dep-table thead th { position: sticky; top: 0; box-shadow: 0 1px var(--line) }
+  .dep-table :is(th,td) { padding: 10px 16px; vertical-align: top }
+  .dep-table thead th:nth-child(2) { width: 29% }
+  .dep-table thead th:last-child { width: 21% }
+  .dep-table tbody:is(:target,:hover,:focus-within) { background: var(--soft) }
+  .dep-table tbody:target { scroll-margin-top: 52px; box-shadow: inset 3px 0 var(--accent) }
+  .dep-table small,.dep-table .more { display: block; font-weight: 450; font-size: 12px }
+  .dep-table td:last-child { color: var(--dim) }
+  .dep-table .more { margin-top: 4px }
+  .rpm-work details { margin-top: 4px }
+  .rpm-work summary { color: var(--accent); font-weight: 560 }
+  .rpm-work details p { margin: 6px 0 }
+  .rpm-work .notes { padding-block: 10px }
   .report .api { margin-left: auto }
   .report p.warn { margin: 0 16px }
   .report table { min-width: 720px; table-layout: fixed }
@@ -197,7 +222,11 @@ SPDX-License-Identifier: MulanPSL-2.0
   .report tr:is(:hover,:focus-within) { background: var(--soft) }
   .health .meta { padding: 15px 16px }
   .health .api { margin-left: auto }
-  .health table { min-width: 960px; text-align: right }
+  .health + .health { margin-top: 16px }
+  .health summary { padding: 12px 16px; border-top: 1px solid var(--line) }
+  .health table { min-width: 680px; text-align: right }
+  .health td a { padding: 4px 8px; min-width: 28px; text-align: center }
+  .health tbody tr:focus-within { background: var(--soft) }
   .health th:first-child { position: sticky; left: 0; width: 16%; text-align: left; padding-left: 16px; background: var(--soft) }
   .health tr > :last-child { padding-right: 16px }
   .health td { padding-block: 12px }
@@ -216,9 +245,13 @@ SPDX-License-Identifier: MulanPSL-2.0
   .evidence td,.evidence th { padding: 10px 12px }
   @media (max-width: 1100px) {
     .explorer { display: flex; flex-direction: column; gap: 12px; align-items: stretch }
-    .presets { display: flex; white-space: nowrap; align-items: center; overflow-x: auto; padding: 3px; font-size: 12px }
+    .index,.presets { display: flex; flex-wrap: wrap; align-items: baseline }
+    .index { gap: 4px 12px }
+    .queue-picker[open] { flex-basis: 100% }
+    .queue-picker,.references { padding: 0; margin: 0; border: 0 }
+    .queue-picker summary { font-size: 13px; padding: 6px 8px }
+    .presets { font-size: 12px }
     .presets h2 { padding: 9px 10px 9px 0; background: var(--paper); border-right: 1px solid var(--line) }
-    .presets + .presets { margin: 0; padding: 3px; border-color: var(--line) }
     .presets a { padding: 7px 9px; font-size: 12.5px }
     .presets a[aria-current] { box-shadow: inset 0 -2px }
   }
@@ -230,13 +263,29 @@ SPDX-License-Identifier: MulanPSL-2.0
     .build-group + .build-group { margin: 2px 0 0 }
   }
   @media (max-width: 720px) {
-    .matrix,.matrix tbody { display: block }
-    .matrix thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+    .rpm-work .toolbar { padding: 8px 12px 12px }
+    .dep-tabs { gap: 0 8px }
+    .dep-tabs a { padding: 6px 2px }
+    .rpm-work form { max-width: none }
+    .rpm-work input { font-size: 16px }
+    :is(.dep-table,.review-table,.matrix,.health table),
+    :is(.dep-table,.review-table,.matrix,.health) tbody { display: block; min-width: 0 }
+    :is(.dep-table,.review-table,.matrix,.health) thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
+    :is(.dep-table,.review-table,.health) tbody tr { display: grid; gap: 6px; padding: 12px 14px; border-top: 1px solid var(--line) }
+    :is(.dep-table,.review-table,.health) tbody tr > :is(th,td) { position: static; padding: 0; border: 0; width: auto; min-width: 0; text-align: left; background: none }
+    :is(.dep-table,.review-table) td::before { content: attr(data-key) ": " / ""; font-size: 12px; color: var(--dim); font-weight: 600 }
+    :is(.dep-table,.review-table,.health) tbody th { font-size: 15px }
+    .health tbody tr { grid-template-columns: repeat(6,minmax(0,1fr)); align-items: start }
+    .health tbody th { grid-column: 1 / -1 }
+    .health tbody td { grid-column: span 2 }
+    .health tr > td:nth-child(n+5) { grid-column: span 3 }
+    .health td::before { display: block; content: attr(data-key) / ""; font-size: 12px; color: var(--dim) }
+    .health time { white-space: normal }
     .matrix tbody tr { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 5px 12px; padding: 12px 14px; border-top: 1px solid var(--line) }
     .matrix tbody tr > :is(td,th) { display: block; border: 0; padding: 0; min-width: 0 }
     .matrix .package,.matrix .builds,.matrix .checks { grid-column: 1/-1 }
     .matrix tbody tr > td.checks:not(:has(a)) { display: none }
-    .matrix td::before { display: block; content: attr(data-key); font-size: 11px; color: var(--dim) }
+    .matrix td::before { display: block; content: attr(data-key) / ""; font-size: 11px; color: var(--dim) }
     .matrix .build-group { display: inline-block; margin-right: 8px }
     .targets { order: 1; flex-basis: 100% }
     .offing { display: none }
@@ -257,6 +306,7 @@ SPDX-License-Identifier: MulanPSL-2.0
     .reset { padding: 0 }
     .filters { padding: 4px 14px }
     .filters summary { position: static; min-height: 36px }
+    .filter-help { padding: 10px 0 0; background: none }
     .filter-grid { margin: 8px -14px -8px; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 12px; gap: 12px }
     .meta { padding: 12px 14px; gap: 8px; font-size: 12px }
     .evidence { padding: 12px }

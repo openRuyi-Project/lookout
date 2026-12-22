@@ -5,6 +5,15 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 
 SPDX-License-Identifier: MulanPSL-2.0
 #}
+{% macro pagination(page, pages, previous, following) -%}
+  {% if pages > 1 %}
+    <nav class="pager" aria-label="Results pages">
+      {% if page > 1 %}<a rel="prev" href="{{ previous }}">Previous</a>{% endif %}
+      <span>Page {{ page }} of {{ pages }}</span>
+      {% if page < pages %}<a rel="next" href="{{ following }}">Next</a>{% endif %}
+    </nav>
+  {% endif %}
+{%- endmacro %}
 <!DOCTYPE html>
 <html lang="en" data-theme="{{ theme }}">
   <head>
@@ -59,11 +68,12 @@ SPDX-License-Identifier: MulanPSL-2.0
             <span>openRuyi</span> Lookout
           </a>
           {% if detail is defined or view is defined %}
-            {% set stream = detail.stream_id if detail is defined else view.stream_id %}
+            {% set snapshot = detail if detail is defined else view %}
+            {% set stream = snapshot.stream_id %}
             <nav class="primary" aria-label="Lookout">
               <a href="{{ listing_href | default('/?stream=' ~ stream) }}"
                  {% if not collection | default(false) and not security_page | default(false) and not dependencies_page | default(false) %}aria-current="page"{% endif %}>Packages</a>
-              {% if not summary_only %}
+              {% if not summary_only and snapshot.inventory_published %}
                 <a href="/dependencies?stream={{ stream }}"
                    {% if dependencies_page | default(false) %}aria-current="page"{% endif %}>Dependencies</a>
                 <a href="{{ '/security?stream=' ~ stream }}"

@@ -156,7 +156,56 @@ def test_domain_overlap_inactive_attempts_and_deadline(tmp_path: Path) -> None:
         assert deps["errors"] == deps["unknown"] == deps["not_applicable"] == 1
         assert deps["active"] == 0 and deps["last_ok_at"] is None
         assert client.get("/api/v1/status?stream=2027").json()["domains"] == []
-        assert build["label"] in client.get("/status").raise_for_status().text
+        html = client.get("/status").raise_for_status().text
+        assert build["label"] in html and "Package counts overlap" in html
+        assert "/status?stream=creek&amp;domain=obs_build&amp;check=stale" in html
+        assert "domain=requires&amp;check=stale" not in html
+        assert "No records in this stream: " in html
+
+        path = "/status?stream=creek&domain=obs_build&check="
+        stale = client.get(path + "stale").raise_for_status().text
+        errors = client.get(path + "error").raise_for_status().text
+        assert "/packages/a?" in stale and "/packages/b?" not in stale
+        assert "/packages/b?" in errors and "/packages/a?" not in errors
+        assert "degraded" in errors and "#checks-heading" in errors
+        now = 170
+        assert "2 packages" in client.get(path + "stale").text
+        assert "No matching checks" in client.get(path.replace("creek", "2027") + "stale").text
+        assert client.get(path + "ok").status_code == 422
+        assert client.get("/status?check=error").status_code == 422
+        assert client.get("/status?domain=other&check=error").status_code == 422
+
+
+def test_domain_drilldown_does_not_borrow_other_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    catalog = load_catalog_dir(_CATALOG)
+    db = tmp_path / "drill.db"
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", name) for name in ("a", "b", "c")],
+            observations=[
+                ObservationWrite.failed(
+                    stream_id="creek", name=name, domain=domain, input_fingerprint=name,
+                    stale_after_sec=60, next_due_at=160, error="failed",
+                )
+                for name, domain in (("a", "rpm_spec"), ("b", "requires"), ("c", "rpm_spec"))
+            ],
+            now=100,
+        )
+    monkeypatch.setattr("lookout.web.status._PAGE", 1)
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        path = "/status?stream=creek&domain=rpm_spec&check=error"
+        first = client.get(path).raise_for_status().text
+        second = client.get(path + "&page=2").raise_for_status().text
+        assert "Page 1 of 2" in first and "Page 2 of 2" in second
+        assert "/packages/a?" in first and "/packages/c?" not in first
+        assert "/packages/c?" in second and "/packages/a?" not in second
+        assert "/packages/b?" not in first + second
+        assert "via=status" in second and "page%3D2" in second
+        assert "2 packages" in first and "3 with errors" in client.get("/status").text
 
 
 def test_pinned_worklist_and_unpublished_catalog(

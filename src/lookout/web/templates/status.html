@@ -7,6 +7,7 @@ SPDX-License-Identifier: MulanPSL-2.0
 #}
 {% extends "base.html" %}
 {% set collection = true %}
+{% set stream = view.stream_id %}
 {% macro stamp(ts) -%}
   {%- if ts is not none -%}
     {% set value = ts | utc_clock %}
@@ -15,89 +16,172 @@ SPDX-License-Identifier: MulanPSL-2.0
     <span class="meta-text">None</span>
   {%- endif -%}
 {%- endmacro %}
-{% block title %}Collection · {{ view.stream_display_name }} · openRuyi Lookout{% endblock %}
+{% macro count_link(n, check, domain=none) %}
+  {% set label = "errors" if check == "error" else "stale" %}
+  {% if domain %}
+    {% if n %}
+      <a class="state {{ 'error' if check == 'error' else 'warn' }}"
+         href="/status?stream={{ stream }}&amp;domain={{ domain.domain | urlencode }}&amp;check={{ check }}"
+         aria-label="{{ domain.label }}: {{ label }} ({{ n }})">{{ n }}</a>
+    {% else %}0{% endif %}
+  {% elif n %}
+    <a href="/?stream={{ stream }}&amp;select=check%3D{{ check }}&amp;sort=impact">{{ n }} {{ "with errors" if check == "error" else "with stale evidence" }}</a>
+  {% else %}
+    <span>0 {{ label }}</span>
+  {% endif %}
+{% endmacro %}
+{% block title %}{% if drill %}{{ drill.label }} · {{ drill.check }} · {% endif %}Collection · {{ view.stream_display_name }} · openRuyi Lookout{% endblock %}
 {% block heading %}
   <div class="heading">
     <h1>Collection</h1>
-    <span class="sr">{{ view.stream_display_name }}</span>
+    <span class="scope">As of {{ stamp(view.now) }} UTC · rev {{ view.revision }}</span>
   </div>
 {% endblock %}
 {% block header_nav %}
   <nav class="streams" aria-label="Streams">
     {% for tab in view.streams %}
-      <a href="/status?stream={{ tab.stream_id }}"
-         {% if tab.stream_id == view.stream_id %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+      <a href="/status?stream={{ tab.stream_id }}{% if drill %}&amp;domain={{ filters.domain | urlencode }}&amp;check={{ drill.check }}{% endif %}"
+         {% if tab.stream_id == stream %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
     {% endfor %}
   </nav>
 {% endblock %}
 {% block content %}
-  <section class="panel health" aria-label="Collection status">
-    <div class="meta">
-      <span><strong>{{ view.total }} packages</strong> {{ view.active_packages }} with active checks</span>
-      <a href="/?stream={{ view.stream_id }}&amp;select=check%3Derror&amp;sort=impact">{{ view.error_packages }} with errors</a>
-      <a href="/?stream={{ view.stream_id }}&amp;select=check%3Dstale&amp;sort=impact">{{ view.stale_packages }} with stale evidence</a>
-      <a class="api" href="/api/v1/status?stream={{ view.stream_id }}">JSON <span aria-hidden="true">↗</span></a>
-    </div>
-    {% if not view.inventory_published %}
-      <p class="state warn">SPEC inventory pending for this configuration. Counts may reflect earlier data.</p>
-    {% endif %}
-    {% if view.domains %}
-      <div class="table-box" tabindex="0" role="region" aria-label="Checks by domain">
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Check</th>
-              <th scope="col">Errors</th>
-              <th scope="col">Stale</th>
-              <th scope="col">Active</th>
-              <th scope="col">Unknown fact</th>
-              <th scope="col">Untracked</th>
-              <th scope="col">Not applicable</th>
-              <th scope="col">No record</th>
-              <th scope="col">Last attempt (UTC)</th>
-              <th scope="col">Latest OK (UTC)</th>
-            </tr>
-          </thead>
-          <tbody>
-            {% for d in view.domains %}
-              <tr>
-                <th scope="row">{{ d.label }}</th>
-                <td>{% if d.errors %}<strong class="state error">{{ d.errors }}</strong>{% else %}0{% endif %}</td>
-                <td>{% if d.stale %}<strong class="state warn">{{ d.stale }}</strong>{% else %}0{% endif %}</td>
-                <td>{{ d.active }}</td>
-                <td>{{ d.unknown }}</td>
-                <td>{{ d.untracked }}</td>
-                <td>{{ d.not_applicable }}</td>
-                <td>{{ view.total - d.checks }}</td>
-                <td>{{ stamp(d.last_attempt_at) }}</td>
-                <td>{{ stamp(d.last_ok_at) }}</td>
-              </tr>
-            {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <div class="notes">
-        <p>A successful check can report a failed build. Latest OK is the most recent verification among checks currently OK.</p>
-        <p>Counts overlap. A degraded check is both active and in error. Untracked includes disabled checks. Only recorded domains are shown.</p>
-      </div>
-    {% else %}
-      <div class="empty">
-        <h2>{{ "No checks recorded yet." if view.total else "No inventory in this stream yet." }}</h2>
-        <p>{{ "Packages exist, but no checks have been recorded." if view.total else "Inventory is required before package checks can run." }}</p>
-      </div>
-    {% endif %}
-  </section>
-  {% if view.shared_probe_failures %}
-    <section class="panel health">
-      <h2>Upstream probe failures</h2>
-      <p class="meta">Keys whose latest attempt failed in the past 24 hours across all streams.
-        Not a live outage signal or a count of affected packages.</p>
-      <ul>
-        {% for group in view.shared_probe_failures %}
-          <li>{{ group.source }} · {{ group.reason }} · {{ group.keys }} {{ "key" if group.keys == 1 else "keys" }}</li>
-        {% endfor %}
-      </ul>
-    </section>
+  {% if not view.inventory_published %}
+    <p class="state warn">SPEC inventory pending for this configuration. Counts may reflect earlier data.</p>
   {% endif %}
-  <p class="footnote">Revision {{ view.revision }} · As of {{ stamp(view.now) }} UTC</p>
+  {% if drill %}
+    {% set origin = review_query(stream, "/status", drill.query, drill.page) %}
+    <section class="panel health" aria-label="Affected packages">
+      <div class="meta">
+        <a href="/status?stream={{ stream }}">← All checks</a>
+        <h2>{{ drill.label }} · {{ "Check errors" if drill.check == "error" else "Stale evidence" }}</h2>
+        <strong>{{ drill.count }} package{{ "s" if drill.count != 1 }}</strong>
+        {% set base = "/status" ~ drill.query ~ "&page=" %}
+        {{ pagination(drill.page, drill.pages, base ~ (drill.page-1), base ~ (drill.page+1)) }}
+      </div>
+      {% if drill.records %}
+        <div class="table-box" tabindex="0" role="region" aria-label="Checks by package">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Package</th>
+                <th scope="col">Dependents</th>
+                <th scope="col">Last check</th>
+                <th scope="col">Last attempt (UTC)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for row in drill.records %}
+                <tr>
+                  <th scope="row">
+                    <a href="{{ detail_href(row.name, origin) }}#checks-heading">{{ row.name }}</a>
+                  </th>
+                  <td data-key="Dependents">{{ row.reverse_dep_count }}</td>
+                  <td data-key="Last check">{{ row.check_state }}</td>
+                  <td data-key="Last attempt (UTC)">{{ stamp(row.last_attempt_at) }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="notes">Open a package to inspect its checks. A successful check can still have expired evidence.</p>
+      {% else %}
+        <p class="empty">No matching checks in this snapshot.</p>
+      {% endif %}
+    </section>
+  {% else %}
+    <section class="panel health" aria-label="Collection status">
+      <div class="meta">
+        <strong>{{ view.total }} package{{ "s" if view.total != 1 }}</strong>
+        {% if domains %}
+          {{ count_link(view.error_packages, "error") }}
+          {{ count_link(view.stale_packages, "stale") }}
+          <span>Package counts overlap.</span>
+        {% endif %}
+        <a class="api" href="/api/v1/status?stream={{ stream }}">Status JSON</a>
+      </div>
+      {% if domains %}
+        <div class="table-box" tabindex="0" role="region" aria-label="Checks by domain">
+          <table>
+            <thead>
+              <tr>
+                <th scope="col">Check</th>
+                <th scope="col">Errors</th>
+                <th scope="col">Stale</th>
+                <th scope="col">Recorded</th>
+                <th scope="col">Last attempt (UTC)</th>
+                <th scope="col">Latest OK (UTC)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for d in domains %}
+                <tr>
+                  <th scope="row">{{ d.label }}</th>
+                  <td data-key="Errors">{{ count_link(d.errors, "error", d) }}</td>
+                  <td data-key="Stale">{{ count_link(d.stale, "stale", d) }}</td>
+                  <td data-key="Recorded">{{ d.checks }}</td>
+                  <td data-key="Last attempt (UTC)">{{ stamp(d.last_attempt_at) }}</td>
+                  <td data-key="Latest OK (UTC)">{{ stamp(d.last_ok_at) }}</td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="notes">Latest OK is the newest verification among currently successful checks, not a verdict on every package. A failed build can be collected successfully.</p>
+        {% if missing %}<p class="notes">No records in this stream: {{ missing | join(", ") }}. Some checks are optional.</p>{% endif %}
+        <details>
+          <summary>Coverage · {{ view.active_packages }} of {{ view.total }} packages with active checks</summary>
+          <div class="table-box" tabindex="0" role="region" aria-label="Coverage by domain">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Check</th>
+                  <th scope="col">Active</th>
+                  <th scope="col">Unknown fact</th>
+                  <th scope="col">Untracked</th>
+                  <th scope="col">Not applicable</th>
+                  <th scope="col">No record</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for d in domains %}
+                  <tr>
+                    <th scope="row">{{ d.label }}</th>
+                    <td data-key="Active">{{ d.active }}</td>
+                    <td data-key="Unknown fact">{{ d.unknown }}</td>
+                    <td data-key="Untracked">{{ d.untracked }}</td>
+                    <td data-key="Not applicable">{{ d.not_applicable }}</td>
+                    <td data-key="No record">{{ view.total - d.checks }}</td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <p class="notes">
+            Active includes degraded and even expired checks. A degraded check also counts as an error.
+            Unknown describes the finding, not collection health. Untracked includes disabled checks.
+          </p>
+        </details>
+      {% else %}
+        <div class="empty">
+          <h2>{{ "No checks recorded yet." if view.total else "No inventory in this stream yet." }}</h2>
+          <p>{{ "Packages exist, but no checks have been recorded." if view.total else "Inventory is required before package checks can run." }}</p>
+        </div>
+      {% endif %}
+    </section>
+    {% if view.shared_probe_failures %}
+      <section class="panel health" aria-label="Shared sources">
+        <div class="meta">
+          <h2>Upstream probe failures</h2>
+          <span>All streams · past 24 hours</span>
+        </div>
+        <div class="notes">
+          {% for group in view.shared_probe_failures %}
+            <p><strong>{{ group.source }}</strong> · {{ group.reason }} · {{ group.keys }} {{ "key" if group.keys == 1 else "keys" }}</p>
+          {% endfor %}
+          <p>Keys whose latest attempt failed, not affected packages or a live outage signal.</p>
+        </div>
+      </section>
+    {% endif %}
+  {% endif %}
 {% endblock %}

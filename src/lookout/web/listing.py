@@ -18,6 +18,7 @@ from pydantic import BaseModel, ValidationError
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
 from lookout.domains.monitoring.models import REVIEW_STATES
 from lookout.domains.obs_build.models import ObsStatusMeta, describe_obs_status
+from lookout.domains.requires.models import describe_requires_state
 from lookout.kernel import (
     MAX_QUERY_NODES,
     MAX_TARGET_FACETS,
@@ -189,6 +190,16 @@ def stream_tabs(catalog: ResolvedCatalog) -> tuple[StreamTab, ...]:
     return tuple(StreamTab(s.stream_id, s.display_name) for s in catalog.streams.values())
 
 
+def published_tabs(
+    conn: sqlite3.Connection, catalog: ResolvedCatalog, current: str
+) -> tuple[StreamTab, ...]:
+    """Inventory-only views can switch only to another published stream."""
+    return tuple(
+        tab for tab in stream_tabs(catalog)
+        if tab.stream_id == current or read_published_head(conn, catalog, tab.stream_id)
+    )
+
+
 def public_item(
     row: ProjectedPackageRow, stream: StreamConfig, bound: set[str], ts: int
 ) -> PackageListItem:
@@ -335,7 +346,7 @@ def listing_snapshot(
         collection_issues=issues,
         stream_id=stream.stream_id,
         stream_display_name=stream.display_name,
-        streams=stream_tabs(catalog),
+        streams=published_tabs(conn, catalog, query.stream_id) if action else stream_tabs(catalog),
         targets=tuple(stream.targets.values()),
         q=result.query_text,
         selections=dict(selections),
@@ -388,8 +399,7 @@ _REPORTED_VIEWS = (
     *_SUMMARY_REPORTS,
     ("New upgrade gaps", "upstream_requirements", ("blocked",)),
     ("SPEC conflicts", "requires", ("conflict",)),
-    *((title, key, (value,)) for key, (value, title) in _MONITOR_QUEUES.items()),
-    ("Untracked", "version", ("untracked",)),
+    ("Untracked versions", "version", ("untracked",)),
 )
 
 
@@ -401,13 +411,24 @@ def _work_queues(
         "work_queues": [
             (title, href((), sort=priority, action=key), view.action == key)
             for key, (title, _) in ACTIONS.items()
-        ],
+        ] if view.inventory_published else [],
         "active_queue": active_title,
         "action_target": (
             ACTIONS[view.action] if view.action and view.action not in _MONITOR_QUEUES else None
         ),
-        "last_reported": not view.action and bool(view.selections.keys() & _MONITOR_QUEUES),
+        "last_reported": bool(view.selections.keys() & _MONITOR_QUEUES),
     }
+
+
+def facet_title(key: str) -> str:
+    if key.startswith("build:"):
+        return "Target: " + key.removeprefix("build:")
+    return {
+        "build": "OBS build", "buildsystem": "Build system", "check": "Collection",
+        "eol": "End of life", "requires": "SPEC dependencies", "source": "SPEC",
+        "upstream_requirements": "Upgrade impact", "version": "Upstream",
+        "yanked": "Withdrawal",
+    }.get(key, key.capitalize())
 
 
 def listing_controls(view: PackageListView, *, summary_only: bool = False) -> dict[str, object]:
@@ -441,6 +462,9 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
     removal = {p: href(tuple(other for other in params if other != p)) for p in params}
     target_count = sum(key.startswith("build:") for key in view.selections)
 
+    def facet_label(key: str, value: str) -> str:
+        return describe_requires_state(value).text if key == "requires" else value
+
     def facet_options(facet: str, buckets: dict[str, int]) -> list[FacetOptionView]:
         new_target = facet.startswith("build:") and facet not in view.selections
         can_add = len(params) < MAX_QUERY_NODES and (
@@ -452,22 +476,22 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
             link = removal.get(token)
             if link is None and can_add:
                 link = href((*params, token))
-            options.append(FacetOptionView(value, count, token in removal, link))
+            label = facet_label(facet, value)
+            options.append(FacetOptionView(label, count, token in removal, link))
         return options
 
-    clear = href((), action=None)
+    all_results = href((), action=None)
 
     def issue_views() -> list[tuple[str, str, bool, int | None]]:
         filtered = bool(params or view.action)
         presets: list[tuple[str, str, bool, int | None]] = [
-            ("All", clear, not filtered, None if filtered else view.total)
+            ("All results" if view.q else "All", all_results, not filtered,
+             None if filtered else view.total)
         ]
         for title, facet, values in _SUMMARY_REPORTS if summary_only else _REPORTED_VIEWS:
             tokens = tuple(f"{facet}={value}" for value in values)
             # One aggregate state per package. Target counts would double-count mixed failures.
             buckets = view.facet_counts.get(facet, {})
-            if not view.action and facet in _MONITOR_QUEUES and not buckets.get(values[0]):
-                continue
             count = None if filtered else sum(buckets.get(value, 0) for value in values)
             if count != 0:
                 link = href(tokens, sort=priority, action=None)
@@ -491,7 +515,8 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
         "target_failures": target_failures(),
         "presets": issue_views(),
         **_work_queues(view, priority, href),
-        "clear_href": clear,
+        "clear_href": href(()),
+        "exit_queue": href(action=None),
         "api_href": "/api/v1/packages" + href(page=view.page)[1:],
         "facet_groups": [
             (facet, facet_options(facet, buckets))
@@ -499,7 +524,7 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
             if buckets and (facet in view.selections or buckets.keys() != {"untracked"})
         ],
         "active_chips": [
-            ActiveFilterChip(key, value, removal[f"{key}={value}"])
+            ActiveFilterChip(key, facet_label(key, value), removal[f"{key}={value}"])
             for key, values in view.selections.items()
             for value in values
         ],

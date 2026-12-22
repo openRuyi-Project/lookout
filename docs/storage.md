@@ -449,6 +449,15 @@ Because a package can be both `error` (`degraded`) and `stale`, and unprobed pac
   JSON include `inventory_published`. Status withholds the public stream
   fingerprint and HEAD until publication. Its shared probe failures count
   cache keys, not packages; diagnostics are classified rather than echoed.
+* On package detail, `streams[].present` reports a stored package row.
+  Only `inventory_published: true` for that stream makes a missing row proof
+  of absence. Otherwise, a retained version is historical. The upgrade panel
+  follows the assessment or a failed check, not the impact label: no candidate
+  does not mean there is no current-release evidence.
+* Action lists, dependency work and security coverage require a published
+  inventory. Their `streams` tabs list only published streams. A direct request
+  for an unpublished one still returns 503. Package history, collection status
+  and the KEV bulletin remain available independently.
 * `GET /api/v1/worklist` applies matrix filters and sorting without pagination
   in one read transaction. The JSON includes stream, targets, HEAD, catalog
   digest, revision, sampling time and public rows. A stale requested `revision`

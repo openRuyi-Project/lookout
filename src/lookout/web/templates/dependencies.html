@@ -6,109 +6,208 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 SPDX-License-Identifier: MulanPSL-2.0
 #}
 {% extends "base.html" %}
-{% from "_rpm.html" import provider %}
+{% from "_rpm.html" import binaries, provider %}
 {% set dependencies_page = true %}
 {% set stream = view.stream_id %}
-{% set labels = {"incompatible": "Version conflict", "not_seen": "Not seen", "name_only": "Name only", "unknown": "Unclear"} %}
-{% block title %}Dependencies · {{ stream }} · openRuyi Lookout{% endblock %}
+{% set origin = review_query(stream, "/dependencies", params.link(), page) %}
+{% set tabs = {"review": "Review first", "conflicts": "Version conflicts", "missing": "No provider seen", "unverified": "Unverified", "all": "All groups"} %}
+{% set labels = {"incompatible": "Version conflict", "not_seen": "No provider seen", "name_only": "No capability version", "unknown": "Inconclusive"} %}
+{% macro next_check(group, hit, differs, href) %}
+  {% if differs %}
+    <a href="{{ href }}#delivery-heading">Compare delivery by target</a> before changing the SPEC.
+  {% elif group.status == "name_only" %}
+    Check versioned Provides in the RPM header.
+  {% elif group.status == "unknown" %}
+    Check the full RPM metadata.
+  {% elif hit.owner_state != "confirmed" %}
+    Verify the <a href="{{ href }}#spec-heading">SPEC declaration</a> and target macros.
+  {% elif group.status == "incompatible" %}
+    {% if group.rust %}Check whether a newer crate in this series satisfies the requesting RPM.
+    {% else %}Check for a compatible provider version on these targets.{% endif %}
+  {% elif group.rust %}
+    Check the crate series and feature package.
+  {% else %}
+    Check the provider name and target repository.
+  {% endif %}
+{% endmacro %}
+{% block title %}{{ tabs[params.lane] }} · Dependencies · {{ stream }} · openRuyi Lookout{% endblock %}
 {% block heading %}
   <div class="heading">
-    <h1>Dependency worklist</h1>
+    <h1>Dependencies</h1>
     <span class="scope">{{ stream }} · rev {{ view.revision }}</span>
   </div>
 {% endblock %}
 {% block header_nav %}
   <nav class="streams" aria-label="Streams">
     {% for tab in view.streams %}
-      <a href="/dependencies?stream={{ tab.stream_id }}" {% if tab.stream_id == stream %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
+      <a href="{{ params.link(stream=tab.stream_id, group=none) }}" {% if tab.stream_id == stream %}aria-current="page"{% endif %}>{{ tab.display_name }}</a>
     {% endfor %}
   </nav>
 {% endblock %}
 {% block content %}
-  <section class="panel report rpm-work" aria-label="Published capability checks">
-    <div class="meta">
-      {% if view.partial %}
-        <strong class="state warn">Partial coverage</strong>
-      {% endif %}
-      <strong>{{ view.groups | length }} questions</strong>
-      {{ view.assessed }} current assessments · {{ view.matched }} listed gaps matched
-      <a class="api" href="/api/v1/dependencies?stream={{ stream }}">JSON ↗</a>
-    </div>
-    <div class="breakdown">
-      {% for tid, state in view.repositories.items() %}
-        <span>{{ tid }} ·
-          {% if tid in view.published_at %}
-            published {{ view.published_at[tid] | utc_clock }}
-            {% if view.checked_at[tid] is not none %}· checked {{ view.checked_at[tid] | utc_clock }}{% endif %}
-          {% else %}{{ state }}{% endif %}
-        </span>
-      {% endfor %}
-    </div>
-    <p class="notes">
-      {% if view.skipped %}
-        {{ view.skipped }} assessments skipped (pending, expired or disabled).
-        <a href="/status?stream={{ stream }}">Check SPEC and dependency freshness</a> ·
-      {% endif %} {{ view.unchecked }} gaps without current metadata ·
-      {{ view.unknown }} unknown SPEC requirements outside this queue.
-      A direct declaration does not establish installation or build failure.
-    </p>
-    {% if view.buildroot %}
-      <details>
-        <summary>Unknown buildroot minimums · {{ view.buildroot | length }} target records</summary>
-        <p class="notes">Published headers describe a past build, not the current buildroot. These are not confirmed gaps.</p>
-        <ul>
-          {% for site in view.buildroot %}
-            <li>
-              <a href="{{ detail_href(site.package, '?stream=' ~ stream) }}#requires-heading">{{ site.package }}</a>
-              <span class="scope">{{ site.target }}</span> → <code>{{ site.evidence.capability_name }}</code>
-              {{ provider(site.evidence, stream, [site.target], site.spec_version) }}
-            </li>
-          {% endfor %}
-        </ul>
-      </details>
-    {% endif %}
-    {% if view.omitted %}
-      <details>
-        <summary>{{ view.omitted.values() | sum }} additional gaps omitted by the per-target limit</summary>
-        {% for name, count in view.omitted.items() %}
-          <a href="{{ detail_href(name, '?stream=' ~ stream) }}#requires-heading">{{ name }} ({{ count }})</a>
-        {% endfor %}
-      </details>
-    {% endif %}
-    {% if view.groups %}
-      <nav class="breakdown" aria-label="Jump to dependency groups">
-        {% for (status, relation), count in view.lanes().items() %}
-          <a href="#{{ status }}-{{ relation }}">{{ "Build" if relation == "requires_build" else "Run" }} · {{ labels[status] }} ({{ count }})</a>
+  <section class="panel rpm-work" aria-label="Review SPEC requirements against published RPMs">
+    <div class="toolbar">
+      <nav class="dep-tabs" aria-label="Dependency groups">
+        {% for key, label in tabs.items() %}
+          <a href="{{ params.link(view=key) }}" {% if key == params.lane %}aria-current="page"{% endif %}>{{ label }} <span>{{ counts[key] }}</span></a>
         {% endfor %}
       </nav>
-      {% set providers = view.versionless_providers() %}
-      {% if providers %}
-        <p class="notes">
-          Most frequent sole providers without a capability version (target records):
-          {% for name, count in providers %}<code>{{ name }}</code> {{ count }}{% if not loop.last %} · {% endif %}{% endfor %}
-        </p>
-      {% endif %}
+      <form role="search" action="/dependencies" method="get">
+        <input type="hidden" name="stream" value="{{ stream }}">
+        <label for="find-group" class="sr">Search all groups by package, RPM or capability</label>
+        <input type="search" name="q" id="find-group" value="{{ params.q }}" maxlength="256" placeholder="Package, RPM or capability">
+        <button type="submit">Search all</button>
+      </form>
+    </div>
+    {% if params.source %}
+      <p class="chips">Requested by {{ params.source }} <a href="{{ params.link(view=params.lane, source=none) }}">Clear requester</a></p>
     {% endif %}
-    {% for group in view.groups %}
-      <details{% if loop.changed(group.status, group.relation) %} id="{{ group.status }}-{{ group.relation }}"{% endif %}{% if group.status == "incompatible" or (group.status == "not_seen" and group.relation == "requires_build") %} open{% endif %}>
-        <summary>
-          <span class="badge">{{ labels[group.status] }}</span>
-          {{ "Build" if group.relation == "requires_build" else "Run" }} ·
-          <code>{{ group.capability }} {{ group.constraint or "" }}</code>
-          <small>· {{ group.packages }} package{% if group.packages != 1 %}s{% endif %} · {{ group.sites | length }} target records</small>
-        </summary>
-        <ul>
-          {% for (name, version, hit), tids in group.by_package().items() %}
-            <li>
-              <a href="{{ detail_href(name, '?stream=' ~ stream) }}#requires-heading">{{ name }}</a>
-              <span class="scope">{{ tids | join(" · ") }}</span>
-              {{ provider(hit, stream, tids, version) }}
-            </li>
-          {% endfor %}
-        </ul>
-      </details>
+    {% if params.q %}
+      <p class="chips">Results for “{{ params.q }}” <a href="{{ params.link(view=params.lane, q=none) }}">Clear search</a></p>
+    {% endif %}
+    {% if params.lane == "missing" %}
+      <nav class="chips" aria-label="Missing provider families">
+        {% for key, label, count in [(none, "All", counts.missing), ("other", "Other capabilities", counts.missing - counts.rust), ("rust", "Rust crates", counts.rust)] %}
+          <a href="{{ params.link(view='missing', family=key) }}" {% if params.family == key %}aria-current="page"{% endif %}>{{ label }} {{ count }}</a>
+        {% endfor %}
+      </nav>
+    {% elif params.provider %}
+      <p class="chips">Sole provider: <code>{{ params.provider }}</code> <a href="{{ params.link(view='unverified') }}">Clear provider</a></p>
+    {% elif params.lane == "unverified" and providers %}
+      <nav class="chips" aria-label="Frequent sole providers">
+        Sole providers without versioned Provides (target records):
+        {% for name, n in providers %}<a href="{{ params.link(provider=name, group=none) }}">{{ name }} · {{ n }}</a>{% endfor %}
+      </nav>
+    {% endif %}
+    <div class="meta">
+      {% if back %}
+        <a href="{{ back }}">← Back to groups</a>
+        <strong>{{ items[0][2] }} requester records</strong>
+      {% else %}
+        <strong>{{ total }} group{{ "s" if total != 1 }} · {{ sources }} source package{{ "s" if sources != 1 }}</strong>
+        {% if params.lane == "review" %}Version conflicts and build requirements with no published provider seen.{% endif %}
+      {% endif %}
+      <a href="#coverage">{{ view.published_at | length }}/{{ view.repositories | length }} targets checked{% if view.partial %} · Partial coverage{% endif %}</a>
+      {{ pagination(page, pages, params.link(page=page-1), params.link(page=page+1)) }}
+    </div>
+    {% if items %}
+      <table class="dep-table">
+        <caption class="sr">{{ tabs[params.lane] }}: SPEC requirements and published RPM evidence by target</caption>
+        <thead>
+          <tr>
+            <th scope="col">Required capability</th>
+            <th scope="col">Requester · targets</th>
+            <th scope="col">Published providers</th>
+            <th scope="col">Next check</th>
+          </tr>
+        </thead>
+        {% for group, rows, size in items %}
+          <tbody data-group="{{ group.key }}" id="g-{{ group.key }}">
+            {% for (name, version, hit), tids in rows %}
+              {% set href = detail_href(name, origin) %}
+              {% set differs = version and hit.owner_version and version != hit.owner_version %}
+              <tr>
+                {% if loop.first %}
+                  <th scope="rowgroup" rowspan="{{ rows | length }}">
+                    <small>{{ "Build" if group.relation == "requires_build" else "Runtime" }} · {{ labels[group.status] }}</small>
+                    <code>{{ group.capability }}{% if group.constraint %} {{ group.constraint }}{% endif %}</code>
+                    {% if not back and size > rows | length %}
+                      <a class="more" href="{{ params.link(group=group.key) }}">See all {{ size }} records · {{ group.packages }} source{{ "s" if group.packages != 1 }}</a>
+                    {% endif %}
+                  </th>
+                {% endif %}
+                <td data-key="Requester">
+                  <a href="{{ href }}#requires-heading">{{ name }}</a>
+                  {% if hit.owners %}
+                    <div>Declared by <code>{{ hit.owners | join(", ") }}</code></div>
+                  {% elif hit.owner_state == "not_seen" %}
+                    <small>Exact requirement not seen in published headers</small>
+                  {% else %}
+                    <small>Published requester unverified</small>
+                  {% endif %}
+                  {% if differs %}<div>SPEC {{ version }} · published {{ hit.owner_version }}</div>{% endif %}
+                  <small>{{ tids | join(" · ") }}</small>
+                </td>
+                <td data-key="Published providers">
+                  {% if hit.providers %}
+                    {{ binaries(hit, stream, tids) }}
+                  {% elif group.status == "not_seen" %}
+                    Not seen in primary metadata
+                  {% else %}
+                    Inconclusive
+                  {% endif %}
+                </td>
+                <td data-key="Next check">{{ next_check(group, hit, differs, href) }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        {% endfor %}
+      </table>
+      {% if pages > 1 %}<div class="meta bottom">{{ pagination(page, pages, params.link(page=page-1), params.link(page=page+1)) }}</div>{% endif %}
     {% else %}
-      <p class="notes">No grouped issues with current evidence. Check repository coverage and skipped assessments before drawing conclusions.</p>
-    {% endfor %}
+      <p class="notes">
+        {% if params.q or params.source or params.provider or params.family %}
+          No matching records. <a href="/dependencies?stream={{ stream }}&amp;view=all">Clear filters</a>
+        {% elif counts.all %}
+          No groups in this view. <a href="{{ params.link(view='all') }}">Browse all {{ counts.all }} groups</a>
+        {% else %}
+          No unresolved groups in the available evidence. Check coverage below.
+        {% endif %}
+      </p>
+    {% endif %}
+    <footer class="notes">
+      Published RPMs are not the current buildroot. A subpackage requirement does not imply its parent cannot install.
+      <details {% if not view.groups and view.partial %}open{% endif %}>
+        <summary id="coverage">
+          {{ "Partial coverage" if view.partial else "Repository coverage" }} · {{ view.published_at | length }}/{{ view.repositories | length }} targets checked
+          {% if view.unchecked %} · {{ view.unchecked }} unchecked{% endif %}
+          {% if view.skipped %} · {{ view.skipped }} skipped{% endif %}
+          {% if view.unknown %} · {{ view.unknown }} unknown{% endif %}
+          {% if view.omitted %} · {{ view.omitted.values() | sum }} omitted{% endif %}
+        </summary>
+        <p>
+          Stream totals: {{ view.assessed }} current assessments.
+          Published RPMs satisfy {{ view.matched }} visible SPEC gaps counted per target.
+          <a href="/api/v1/dependencies?stream={{ stream }}">Full JSON</a>
+        </p>
+        {% for tid, state in view.repositories.items() %}
+          <div>
+            {{ tid }} ·
+            {% if tid in view.published_at %}
+              published {{ view.published_at[tid] | utc_clock }}
+              {% if view.checked_at[tid] is not none %}· checked {{ view.checked_at[tid] | utc_clock }}{% endif %}
+            {% else %}{{ state }}{% endif %}
+          </div>
+        {% endfor %}
+        {% if view.skipped or view.unchecked %}
+          <p>
+            {% if view.skipped %}{{ view.skipped }} assessments skipped (pending, expired or disabled).{% endif %}
+            {% if view.unchecked %}{{ view.unchecked }} gaps lack current repository metadata.{% endif %}
+            <a href="/status?stream={{ stream }}">Check collection</a>
+          </p>
+        {% endif %}
+        {% if view.unknown %}<p>{{ view.unknown }} unknown SPEC requirements are outside these groups.</p>{% endif %}
+        {% if view.buildroot %}
+          <details>
+            <summary>Unknown buildroot minimums · {{ view.buildroot | length }} target records</summary>
+            {% for site in view.buildroot %}
+              <p>
+                <a href="{{ detail_href(site.package, origin) }}#requires-heading">{{ site.package }}</a>
+                {{ site.target }} · <code>{{ site.evidence.capability_name }}</code>
+                {{ provider(site.evidence, stream, [site.target], site.spec_version) }}
+              </p>
+            {% endfor %}
+          </details>
+        {% endif %}
+        {% if view.omitted %}
+          <details>
+            <summary>Gaps omitted by the per-target limit · {{ view.omitted | length }} packages</summary>
+            {% for name, count in view.omitted.items() %}
+              <a href="{{ detail_href(name, origin) }}#requires-heading">{{ name }} ({{ count }})</a>
+            {% endfor %}
+          </details>
+        {% endif %}
+      </details>
+    </footer>
   </section>
 {% endblock %}

@@ -5,6 +5,17 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 
 SPDX-License-Identifier: MulanPSL-2.0
 #}
+{% macro binaries(match, stream, targets) -%}
+  {% for binary in match.providers %}
+    {% set source = match.provider_sources[loop.index0] %}
+    <code>{{ binary }}</code>
+    {% if source %}
+      → <a title="Look up source RPM in this stream" href="/rpm-source?stream={{ stream }}&amp;name={{ source | urlencode }}{% for tid in targets %}&amp;target={{ tid }}{% endfor %}">{{ source }}</a>
+    {% endif %}
+    {% if not loop.last %} · {% endif %}
+  {% endfor %}
+  {% if match.truncated %} (more candidates omitted){% endif %}
+{%- endmacro %}
 {% macro provider(match, stream, targets, spec_version=none) -%}
   {% set differs = spec_version and match.owner_version and spec_version != match.owner_version %}
   <span class="meta-text">
@@ -16,15 +27,7 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% elif match.status == "not_seen" %}Not seen in primary metadata
     {% elif match.status == "not_checked" %}Capability not indexed; refresh repository metadata
     {% else %}Repository inconclusive{% endif %}
-    {% for binary in match.providers %}
-      {% set source = match.provider_sources[loop.index0] %}
-      <code>{{ binary }}</code>
-      {% if source %}
-        → <a title="Look up source RPM in this stream" href="/rpm-source?stream={{ stream }}&amp;name={{ source | urlencode }}{% for tid in targets %}&amp;target={{ tid }}{% endfor %}">{{ source }}</a>
-      {% endif %}
-      {% if not loop.last %} · {% endif %}
-    {% endfor %}
-    {% if match.truncated %} (more candidates omitted){% endif %}
+    {{ binaries(match, stream, targets) }}
     {% if differs %}
       · Requester: SPEC {{ spec_version }} · published {{ match.owner_version }}
     {% endif %}
@@ -33,7 +36,7 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% elif match is buildroot_bound and match.status != "not_checked" %}
       · Published minimum not uniquely established
     {% elif match.owners %}
-      · Published requirement: <code>{{ match.owners | join(", ") }}</code>
+      · Requested by published RPM: <code>{{ match.owners | join(", ") }}</code>
     {% elif match.owner_state == "not_seen" %}
       · Exact requirement not seen in published headers
       {% if match.owner_version and not differs %}(source Version {{ match.owner_version }}){% endif %}

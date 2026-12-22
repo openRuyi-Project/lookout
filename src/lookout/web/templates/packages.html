@@ -6,7 +6,9 @@ SPDX-FileContributor: Jingwiw <wangjingwei@iscas.ac.cn>
 SPDX-License-Identifier: MulanPSL-2.0
 #}
 {% extends "base.html" %}
-{% block title %}{{ view.stream_display_name }} Packages - openRuyi Lookout{% endblock %}
+{% block title %}
+  {% if view.q %}{{ view.q }} · {% endif %}{{ active_queue or "Packages" }} · {{ view.stream_display_name }} · Lookout
+{% endblock %}
 {% block header_nav %}
   {% if view.collection_issues %}
     <details class="stream-health">
@@ -15,9 +17,9 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% for issue in view.collection_issues %}
           <span>
             {{ issue.label }}:
-            {% if issue.stale %}{{ issue.stale }} stale{% endif -%}
+            {% if issue.stale %}<a href="/status?stream={{ view.stream_id }}&amp;domain={{ issue.domain | urlencode }}&amp;check=stale">{{ issue.stale }} stale</a>{% endif -%}
             {%- if issue.stale and issue.errors %}, {% endif -%}
-            {%- if issue.errors %}{{ issue.errors }} {{ "error" if issue.errors == 1 else "errors" }}{% endif %}
+            {%- if issue.errors %}<a href="/status?stream={{ view.stream_id }}&amp;domain={{ issue.domain | urlencode }}&amp;check=error">{{ issue.errors }} {{ "error" if issue.errors == 1 else "errors" }}</a>{% endif %}
           </span>
         {% endfor %}
         <a href="/status?stream={{ view.stream_id }}">Inspect Collection</a>
@@ -44,7 +46,7 @@ SPDX-License-Identifier: MulanPSL-2.0
     <aside class="index" aria-label="Package navigation">
       <a class="skip-link" href="#package-search">Skip to search</a>
       <nav class="presets" aria-label="Package views">
-        <h2>Last reported</h2>
+        <h2>Last reported{% if view.q %} · search results{% endif %}</h2>
         {% for title, href, active, count in presets %}
           <a href="{{ href }}" {% if active %}aria-current="page"{% endif %}>
             {{ title }}{% if count is not none %} <span>{{ count }}</span>{% endif %}
@@ -52,16 +54,22 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% endfor %}
       </nav>
       {% if not summary_only %}
-        <nav class="presets" aria-label="Maintenance queues">
-          <h2>Current work</h2>
-          {% for label, href, active in work_queues %}
-            <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
-          {% endfor %}
-        </nav>
-        <nav class="presets" aria-label="Security references">
-          <h2>Security</h2>
+        {% if work_queues %}
+          <details class="queue-picker">
+            <summary>Current work{{ " · search results" if view.q else "" }}</summary>
+            <nav class="presets" aria-label="Maintenance queues">
+              {% for label, href, active in work_queues %}
+                <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
+              {% endfor %}
+            </nav>
+          </details>
+        {% endif %}
+        <nav class="presets references" aria-label="Security references">
+          <h2>Stream security</h2>
           <a href="/kev?stream={{ view.stream_id }}">KEV bulletin</a>
-          <a href="/security?stream={{ view.stream_id }}&amp;state=missing">Security coverage gaps</a>
+          {% if view.inventory_published %}
+            <a href="/security?stream={{ view.stream_id }}&amp;state=missing">No security record</a>
+          {% endif %}
         </nav>
       {% endif %}
     </aside>
@@ -92,7 +100,9 @@ SPDX-License-Identifier: MulanPSL-2.0
         </label>
         {% endif %}
         <button type="submit">Search</button>
-        <a class="reset" href="{{ reset_href }}">Reset</a>
+        {% if view.q or view.select_params or view.action or view.sort != "name" %}
+          <a class="reset" href="{{ reset_href }}">Reset</a>
+        {% endif %}
       </form>
       <div id="package-results">{% include "_package_results.html" %}</div>
     </section>

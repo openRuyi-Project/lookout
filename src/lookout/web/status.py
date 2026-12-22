@@ -10,15 +10,17 @@ import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
+from typing import Annotated, Literal
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from lookout.config import ResolvedCatalog
 from lookout.domains.requires.repository import lookup_key
-from lookout.kernel import read_meta_state, read_published_head, read_tx
-from lookout.web.detail import DOMAIN_LABELS
-from lookout.web.listing import StreamTab, stream_tabs
+from lookout.kernel import QueryError, read_meta_state, read_published_head, read_tx
+from lookout.web.listing import DOMAIN_LABELS, StreamTab, stream_tabs
 from lookout.web.packages import resolve_stream, resolve_theme
 
 
@@ -115,10 +117,68 @@ class StatusView:
     domains: tuple[DomainStatus, ...]
 
 
-def _snapshot(request: Request, stream: str | None) -> StatusView:
+_PAGE = 50
+_ERROR = "check_state IN ('error', 'degraded')"
+_STALE = "stale_at <= :now"
+
+
+class _Filter(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    stream: str | None = None
+    domain: str | None = None
+    check: Literal["error", "stale"] | None = None
+    page: int = Field(default=1, ge=1)
+
+
+@dataclass(frozen=True, slots=True)
+class _Drill:
+    label: str
+    check: str
+    count: int
+    query: str
+    page: int
+    pages: int
+    records: list[sqlite3.Row]
+
+
+def _affected(
+    conn: sqlite3.Connection, stream: str, now: int, domains: tuple[DomainStatus, ...],
+    filters: _Filter,
+) -> _Drill | None:
+    if filters.domain is None and filters.check is None and filters.page == 1:
+        return None
+    if not filters.domain or not filters.check:
+        raise QueryError("Select both a collection domain and an error or stale check")
+    row = next((d for d in domains if d.domain == filters.domain), None)
+    if row is None and filters.domain not in DOMAIN_LABELS:
+        raise QueryError("Unknown collection domain")
+    count = 0 if row is None else row.errors if filters.check == "error" else row.stale
+    pages = max(1, (count + _PAGE - 1) // _PAGE)
+    page = min(filters.page, pages)
+    query = dict(stream=stream, domain=filters.domain, check=filters.check)
+    # Package-wide flags may come from a different check. Use the exact same
+    # domain predicate, clock and read transaction as the selected cell.
+    records = conn.execute(
+        f"""
+        SELECT p.name, p.reverse_dep_count, check_state, last_attempt_at
+        FROM package_projection p JOIN observation_checks USING (pkg_id)
+        WHERE p.stream_id = :stream AND domain = :domain
+          AND {_ERROR if filters.check == "error" else _STALE}
+        ORDER BY p.reverse_dep_count DESC, p.name_sort, p.name
+        LIMIT :limit OFFSET :offset
+        """,
+        {**query, "now": now, "limit": _PAGE, "offset": (page - 1) * _PAGE},
+    ).fetchall()
+    return _Drill(
+        DOMAIN_LABELS.get(filters.domain, filters.domain), filters.check, count,
+        "?" + urlencode(query), page, pages, records,
+    )
+
+
+def _snapshot(request: Request, filters: _Filter) -> tuple[StatusView, _Drill | None]:
     state = request.app.state.lookout
-    catalog, _ = state.current_snapshot()
-    selected = resolve_stream(catalog, stream)
+    catalog = state.current_catalog()
+    selected = resolve_stream(catalog, filters.stream)
     now = state.clock()
     params = {"stream": selected.stream_id, "now": now}
     with state.reader() as conn, read_tx(conn):
@@ -137,11 +197,11 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
         ).fetchone()
         # Inactive writes also stamp last_attempt_at, but are not collection attempts.
         rows = conn.execute(
-            """
+            f"""
             SELECT domain, count(*) AS checks,
                    count(*) FILTER (WHERE check_state IN ('ok', 'degraded')) AS active,
-                   count(*) FILTER (WHERE check_state IN ('error', 'degraded')) AS errors,
-                   count(*) FILTER (WHERE stale_at <= :now) AS stale,
+                   count(*) FILTER (WHERE {_ERROR}) AS errors,
+                   count(*) FILTER (WHERE {_STALE}) AS stale,
                    count(*) FILTER (WHERE check_state = 'untracked') AS untracked,
                    count(*) FILTER (WHERE check_state = 'not_applicable') AS not_applicable,
                    count(*) FILTER (WHERE fact_state = 'unknown') AS unknown,
@@ -154,6 +214,11 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
             """,
             params,
         ).fetchall()
+        domains = tuple(
+            DomainStatus(label=DOMAIN_LABELS.get(row["domain"], str(row["domain"])), **row)
+            for row in rows
+        )
+        drill = _affected(conn, selected.stream_id, now, domains, filters)
     return StatusView(
         revision=meta.revision,
         now=now,
@@ -165,21 +230,22 @@ def _snapshot(request: Request, stream: str | None) -> StatusView:
         catalog_digest=meta.catalog_digest,
         shared_probe_failures=failures,
         streams=stream_tabs(catalog),
-        domains=tuple(
-            DomainStatus(label=DOMAIN_LABELS.get(row["domain"], str(row["domain"])), **row)
-            for row in rows
-        ),
+        domains=domains,
         **counts,
-    )
+    ), drill
 
 
 router = APIRouter()
 
 
 @router.get("/status", response_class=HTMLResponse, include_in_schema=False)
-def status_html(request: Request, stream: str | None = None) -> HTMLResponse:
+def status_html(request: Request, filters: Annotated[_Filter, Query()]) -> HTMLResponse:
+    view, drill = _snapshot(request, filters)
+    domains = sorted(view.domains, key=lambda d: (-d.errors, -d.stale, d.label))
+    missing = DOMAIN_LABELS.keys() - {d.domain for d in domains}
     html = request.app.state.lookout.jinja.get_template("status.html").render(
-        view=_snapshot(request, stream), theme=resolve_theme(request)
+        view=view, drill=drill, domains=domains, filters=filters, theme=resolve_theme(request),
+        missing=sorted(DOMAIN_LABELS[key] for key in missing),
     )
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
@@ -194,4 +260,5 @@ def status_api(request: Request, response: Response, stream: str | None = None) 
     across streams, not current provider outages or affected packages.
     """
     response.headers["Cache-Control"] = "no-store"
-    return _snapshot(request, stream)
+    view, _ = _snapshot(request, _Filter(stream=stream))
+    return view

@@ -99,6 +99,8 @@ def test_issue_views_keep_search_but_replace_filters(tmp_path: Path) -> None:
         assert dossier.startswith("/packages/gcc-c%2B%2B?stream=creek")
         detail = client.get(dossier).raise_for_status()
         back = next(u for u in _hrefs(detail.text) if u.startswith("/?"))
+        assert 'id="pkg-gcc-c++"' in page and "#pkg-gcc-c%2B%2B" in detail.text
+        assert "via=" not in back
         filters = parse_qs(urlsplit(back).query)
         assert filters["select"] == ["build:rva23=failed", "buildsystem=cmake"]
         assert filters["q"] == ["gcc-c++"]
@@ -174,7 +176,40 @@ def test_build_queues_count_packages_and_keep_mixed_outcomes(tmp_path: Path) -> 
         assert clean.count("Succeeded") == 1
 
 
-def test_summary_navigation_is_local_and_does_not_hide_native_rules(tmp_path: Path) -> None:
+def test_inventory_navigation_only_offers_available_views(tmp_path: Path) -> None:
+    catalog = load_catalog_dir(Path(__file__).parents[1] / "fixtures/catalog")
+    db = tmp_path / "inventory.db"
+    app = create_app(db_path=db, catalog=catalog)
+    with closing(open_writer(db)) as writer, TestClient(app) as client:
+        sync_catalog_streams(writer, catalog)
+        # An earlier package record is not a published inventory for the current rules.
+        commit_package_batch(writer, sources=[PackageSourceWrite("creek", "demo")])
+        gated = ("/dependencies", "/security", "/?action=kev")
+        for url in gated:
+            assert client.get(url).status_code == 503
+
+        def check_links(*pages: str) -> None:
+            links = {
+                url for path in pages for url in _hrefs(client.get(path).raise_for_status().text)
+                if url.startswith("/")
+            }
+            for href in links:
+                assert client.get(href).status_code == 200, href
+
+        check_links("/", "/kev", "/status", "/packages/demo?action=kev")
+        pending = client.get("/")
+        assert "/kev?stream=creek" in pending.text and "/status?stream=creek" in pending.text
+        commit_package_batch(
+            writer,
+            publication=SpecInventory("creek", catalog, None, "a" * 40, frozenset({"demo"})),
+        )
+        ready = client.get("/", headers={"If-None-Match": pending.headers["etag"]})
+        assert "No security record" in ready.text and "action=kev" in ready.text
+        # Cross-stream tabs on gated pages must not lead to the unpublished 2027 inventory.
+        check_links("/", *gated)
+
+
+def test_both_navigation_modes_link_to_available_evidence(tmp_path: Path) -> None:
     catalog = load_catalog_dir(Path(__file__).parents[1] / "fixtures/catalog")
     db = tmp_path / "local.db"
     with closing(open_writer(db)) as writer:
@@ -186,15 +221,16 @@ def test_summary_navigation_is_local_and_does_not_hide_native_rules(tmp_path: Pa
         )
 
     for summary_only in (True, False):
-        app = create_app(db_path=db, catalog=catalog, rule_repo_url=None)
+        app = create_app(db_path=db, catalog=catalog)
         app.state.lookout.jinja.globals["summary_only"] = summary_only
         with TestClient(app) as client:
             listing = client.get("/").raise_for_status().text
             detail = client.get("/packages/demo?stream=creek").raise_for_status().text
             assert ("Most dependents" in listing) is not summary_only
             assert ("/api/v1/worklist?" in listing) is not summary_only
-            assert ('href="#rule-heading"' in detail) is not summary_only
-            assert ('id="rule-heading"' in detail) is not summary_only
+            for href in _hrefs(detail):
+                if href.startswith("#"):
+                    assert f'id="{href[1:]}"' in detail
             assert 'href="#obs-heading"' in detail
             assert all(not urlsplit(link).netloc for link in _hrefs(detail))
 
@@ -224,7 +260,8 @@ def test_spec_conflicts_are_separate_from_unverified_provider_gaps(tmp_path: Pat
         conflicts = next(u for u in _hrefs(page) if "requires%3Dconflict" in u)
         assert "matching packages: 1" in client.get(conflicts).text
         gaps = next(u for u in _hrefs(page) if "requires%3Dunmet" in u)
-        assert "matching packages: 1" in client.get(gaps).text
+        selected = client.get(gaps).text
+        assert "matching packages: 1" in selected and "requires: SPEC gap" in selected
         detail = client.get("/packages/app").raise_for_status().text
         assert "No SPEC provider seen" in detail and "lib (= 1)" in detail
 
@@ -251,3 +288,25 @@ def test_exact_name_shortcut_obeys_selection_without_reordering(tmp_path: Path) 
         assert parse_qs(urlsplit(jump).query)["q"] == ["python"]
         filtered = client.get("/" + route + "&select=buildsystem=cmake").raise_for_status()
         assert "Exact package:" not in filtered.text
+
+
+def test_report_backlinks_are_scoped_not_arbitrary_urls(published_client: TestClient) -> None:
+    path = "/packages/alpha"
+    direct = published_client.get(path)
+    assert "#pkg-alpha" not in direct.text
+    assert published_client.get(path, params={"via": "//example.org"}).status_code == 422
+    assert published_client.get(path, params={"context": "page=2"}).status_code == 422
+    for report, context in (
+        ("dependencies", "view=missing&family=rust&page=3&q=c%2B%2B"),
+        ("security", "state=missing&page=2"),
+        ("status", "domain=security&check=stale&page=4"),
+    ):
+        selected = published_client.get(
+            path, params={"via": report, "context": context + "&stream=other"},
+            headers={"If-None-Match": direct.headers["etag"]},
+        )
+        assert selected.status_code == 200
+        urls = [urlsplit(href) for href in _hrefs(selected.text)]
+        results = [parse_qs(u.query) for u in urls if u.path == "/" + report]
+        assert {**parse_qs(context), "stream": ["creek"]} in results
+        assert all("context=" not in u.query for u in urls if u.path == "/")

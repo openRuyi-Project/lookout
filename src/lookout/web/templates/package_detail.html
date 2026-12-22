@@ -17,7 +17,11 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% endblock %}
 {% block header_nav %}
   <nav class="return" aria-label="Breadcrumb">
-    <a href="{{ listing_href }}">Back to {{ detail.stream_display_name }} results</a>
+    {% if report_back | default(none) %}
+      <a href="{{ report_back[1] }}">Back to {{ report_back[0] }}</a>
+    {% else %}
+      <a href="{{ listing_href }}{% if focus_row | default(false) %}#pkg-{{ detail.item.name | urlencode }}{% endif %}">Back to {{ detail.stream_display_name }} results</a>
+    {% endif %}
     <a class="api" href="/api/v1{{ detail_href(detail.item.name, '?stream=' ~ detail.stream_id) }}">JSON <span aria-hidden="true">↗</span></a>
   </nav>
 {% endblock %}
@@ -34,14 +38,23 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% set signal = detail.monitoring.get("security") %}
   {% set others = detail.monitoring.values() | rejectattr("domain", "equalto", "security") | list %}
   {% set pkg = detail.item %}
+  {% set tracking = detail.upstream_tracking %}
   {% set req_check = detail.requires_check %}
   {% set cross_stream = detail.streams | length > 1 %}
   {% set has_rpm = detail.requires or req_check or pkg.requires_state != "untracked" %}
-  {% set has_upgrade = detail.upstream_requirements or pkg.upstream_requirements_state != "untracked" %}
+  {% set ureq = detail.upstream_requirements %}
+  {% set has_upgrade = ureq or "upstream_requirements" in pkg.error_domains %}
+  {% set check = detail.version_check %}
+  {% set fact = detail.upstream_version %}
+  {% set pending = tracking.pending_collection or detail.comparison_changed %}
+  {% set previous = pending or (check and (check.is_stale or check.check_state == "error")) %}
   {% set ver = pkg.version_state | version_status %}
+  {% set stale_builds = "obs_build" in pkg.stale_domains %}
+  {% set coordinates = detail.obs_coordinates %}
   {% set impact = pkg.upstream_requirements_state | upstream_requirements_status %}
   {% set historical = detail.requires_disabled or detail.requires_pending or (req_check and req_check.is_stale) %}
   {% set req_badge = detail.item.requires_state | requires_status %}
+  {% set gaps = detail | gap_review if not historical else none %}
   {% if not summary_only and not detail.inventory_published %}
     <p class="state warn">Inventory pending. Evidence may reflect earlier rules.</p>
   {% endif %}
@@ -52,14 +65,23 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% endif %}
       {% if cross_stream %}<a href="#streams-heading">Versions by stream</a>{% endif %}
       {% if detail.rpm_names %}<a href="#delivery-heading">Delivery</a>{% endif %}
-      <a href="#obs-heading">OBS builds {{ verdict(pkg.build_state | obs_status) }}</a>
-      <a href="#version-heading">Upstream
-        {% if detail.rule_proposal.pending_collection %}
-          <span class="state warn">Pending</span>
-        {% elif detail.version_check and detail.version_check.is_stale %}
+      <a href="#obs-heading">OBS builds
+        {% if stale_builds %}
           <span class="state warn">Stale</span>
         {% else %}
+          {% for status, tids in pkg.target_builds | build_groups %}
+            {% if loop.first or status.is_issue %}
+              <span class="state {{ status.kind }}">{{ status.text }}{% if tids | length < detail.targets | length %} · {{ tids | join(", ") }}{% endif %}</span>
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+      </a>
+      <a href="#version-heading">Upstream
+        {% if previous %}
+          <span class="state warn">{{ "Pending" if pending else "Stale" if check.is_stale else "Check failed" }}</span>
+        {% else %}
           {{ verdict(ver) }}
+          {% if pkg.upstream_version and pkg.upstream_version != pkg.packaged_version %}<code>{{ pkg.upstream_version }}</code>{% endif %}
         {% endif %}
       </a>
       {% if has_rpm %}
@@ -68,6 +90,8 @@ SPDX-License-Identifier: MulanPSL-2.0
           <span class="state">Disabled</span>
         {% elif historical %}
           <span class="state warn">{{ "Pending" if detail.requires_pending else "Stale" }}</span>
+        {% elif gaps %}
+          <span class="state neutral">{{ gaps.label }}</span>
         {% else %}
           {{ verdict(req_badge) }}
         {% endif %}
@@ -77,18 +101,23 @@ SPDX-License-Identifier: MulanPSL-2.0
       <a href="#upstream-reqs-heading">Upgrade deps
         {% if detail.upstream_requirements_historical %}
           <span class="state warn">History</span>
-        {% else %}
+        {% elif ureq %}
           {{ verdict(impact) }}
+        {% else %}
+          <span class="state warn">Check failed</span>
         {% endif %}
       </a>
       {% endif %}
       {% if others %}
+        {% for domain, label, current in pkg | review_signals if current and domain != "security" and domain in detail.monitoring %}
+          <a href="#monitor-{{ domain }}">{{ detail.monitoring[domain].label }} <span class="state warn">{{ label }}</span></a>
+        {% endfor %}
         <a href="#monitoring-heading">Release checks</a>
       {% endif %}
-      <a href="#spec-heading">SPEC <code>{{ pkg.packaged_version or pkg.source_state }}</code></a>
-      {% if not summary_only %}
-        <a href="#rule-heading">Rules</a>
-      {% endif %}
+      <a href="#spec-heading">SPEC
+        {% if "rpm_spec" in pkg.stale_domains %}<span class="state warn">Stale</span>{% endif %}
+        <code>{{ pkg.packaged_version or pkg.source_state }}</code>
+      </a>
       <a href="#checks-heading">Collection
         {% if pkg.has_check_error %}<span class="quality">Check error</span>{% endif %}
         {% if pkg.is_stale %}<span class="state warn">Stale</span>{% endif %}
@@ -117,9 +146,8 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% endif %}
         <p>{{ security.message.hint }}
           {% if security.state == "failed" %}<a href="#checks-heading">Diagnostics</a>{% endif %}
-          {% if security.state == "not_configured" %}<a href="#rule-heading">Rules</a>{% endif %}
           {% if security.state == "needs_spec" %}<a href="#spec-heading">SPEC</a>{% endif %}
-          <a href="{{ '/security?stream=' ~ detail.stream_id }}">Coverage</a> ·
+          {% if detail.inventory_published %}<a href="/security?stream={{ detail.stream_id }}">Coverage</a> ·{% endif %}
           <a href="{{ '/kev?stream=' ~ detail.stream_id }}">CISA additions</a>
         </p>
         {% if signal and signal.observed_at is not none %}
@@ -201,11 +229,14 @@ SPDX-License-Identifier: MulanPSL-2.0
                 </th>
                 <td>
                   {% if not peer.present %}
-                    <span class="meta-text">Not in inventory</span>
+                    <span class="meta-text">{{ "Not in inventory" if peer.inventory_published else "Inventory pending" }}</span>
                   {% elif peer.packaged_version %}
                     <code>{{ peer.packaged_version }}{% if peer.packaged_release %}-{{ peer.packaged_release }}{% endif %}</code>
                   {% else %}
                     <span class="meta-text">Unresolved</span>
+                  {% endif %}
+                  {% if peer.present and not peer.inventory_published %}
+                    <small>Last recorded · Inventory pending</small>
                   {% endif %}
                 </td>
                 <td>
@@ -277,26 +308,26 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% endif %}
   <section class="panel evidence" aria-labelledby="obs-heading">
     <h2 id="obs-heading">OBS Build Evidence</h2>
+    {% if stale_builds %}
+      <p class="state warn">Previous build results · stale. <a href="#checks-heading">Check collection</a></p>
+    {% endif %}
     {% if detail.obs_build %}
       {% if detail.obs_build.source_index_confirmed and not detail.obs_build.in_obs_inventory %}
         <p class="state warn">Not in the recorded OBS source inventory. Check project inclusion and synchronization first.</p>
       {% endif %}
       <p>
-        Observed at <code>{{ detail.obs_build.obs_api_url }}</code> · Project: <code>{{ detail.obs_build.obs_project }}</code> ·
         Current source match:
         {% if detail.obs_build.current_source_match is sameas true %}
           <span class="badge badge-ok">Confirmed</span>
         {% elif detail.obs_build.current_source_match is sameas false %}
-          <span class="badge badge-error">Mismatch / Failing</span>
+          <span class="badge badge-warn">Not all active builds match</span>
         {% else %}
           <span class="badge">Unknown (insufficient or expired evidence)</span>
         {% endif %}
-        · Last confirmed successful version:
-        {% if detail.obs_build.last_successful_version %}
-          <code>{{ detail.obs_build.last_successful_version }}</code>
-        {% else %}
-          <span class="meta-text">Unknown</span>
+        {% if not detail.rpm_names and detail.obs_build.last_successful_version %}
+          · Last confirmed successful version: <code>{{ detail.obs_build.last_successful_version }}</code>
         {% endif %}
+        · Project: <code>{{ detail.obs_build.obs_project }}</code>
       </p>
       <div class="table-box" role="region" aria-label="Per-target OBS build outcomes" tabindex="0">
       <table aria-label="Per-target OBS build outcomes">
@@ -311,20 +342,23 @@ SPDX-License-Identifier: MulanPSL-2.0
         <tbody>
           {% for t_obs in detail.obs_build.targets.values() %}
             {% set status = t_obs.raw_status | obs_status %}
+            {% set bound = (t_obs.target_id, t_obs.repository, t_obs.architecture) in coordinates %}
             <tr>
               <th scope="row">{{ t_obs.label }}</th>
               <td><code>{{ t_obs.repository }}/{{ t_obs.architecture }}</code></td>
               <td>
-                <span class="badge badge-{{ status.kind }}">{{ status.text }}</span>
+                {% if not bound %}<small>Previous target</small>{% endif %}
+                <span class="badge{% if bound and not stale_builds %} badge-{{ status.kind }}{% endif %}">{{ status.text }}</span>
                 {% if t_obs.status_error %}<div>{{ t_obs.status_error }}</div>{% endif %}
               </td>
               <td>
                 {% for fl in t_obs.flavors %}
                   <div>
-                    <code>{{ fl.package }}</code>: {{ fl.status_label }}
+                    {% if t_obs.flavors | length > 1 or fl.package != pkg.name %}
+                      <code>{{ fl.package }}</code>: {{ fl.status_label }}
+                    {% endif %}
                     {% if fl.reason %}· {{ fl.reason }}{% endif %}
-                    {% if fl.srcmd5 %}(srcmd5 <code>{{ fl.srcmd5 }}</code>){% endif %}
-                    {% if fl.last_success %}
+                    {% if fl.last_success and (fl.raw_status != "succeeded" or not detail.rpm_names or not bound) %}
                       · last success{% if fl.last_success.version %} <code>{{ fl.last_success.version }}</code>{% endif %}
                       {% if fl.raw_status != "succeeded" %}
                         {{ utc(fl.last_success.completed_at) }} · recorded OBS source:
@@ -335,7 +369,7 @@ SPDX-License-Identifier: MulanPSL-2.0
                     {% endif %}
                     {% if fl.history_unresolved %}· history incomplete{% endif %}
                     {% if fl.log_url %}
-                      · <a href="{{ fl.log_url }}">Build log</a>
+                      <a href="{{ fl.log_url }}">Build log</a>
                     {% endif %}
                   </div>
                 {% endfor %}
@@ -346,22 +380,29 @@ SPDX-License-Identifier: MulanPSL-2.0
         </tbody>
       </table>
       </div>
+      <details>
+        <summary>OBS source identifiers</summary>
+        <code>{{ detail.obs_build.obs_api_url }}</code>
+        {% for build in detail.obs_build.targets.values() %}
+          {% for fl in build.flavors if fl.srcmd5 %}
+            <div>{{ build.label }} · {{ fl.package }} · srcmd5 <code>{{ fl.srcmd5 }}</code></div>
+          {% endfor %}
+        {% endfor %}
+      </details>
     {% else %}
       <p class="meta-text">Last recorded target states. No source verification is available.</p>
-      {% for target, code in pkg.target_builds.items() %}
-        <p><code>{{ target }}</code> {{ verdict(code | obs_status) }}</p>
+      {% for status, tids in pkg.target_builds | build_groups %}
+        <p><code>{{ tids | join(", ") }}</code> {{ status.text }}</p>
       {% endfor %}
     {% endif %}
   </section>
   <section class="panel evidence" aria-labelledby="version-heading">
     <h2 id="version-heading">Upstream Version Evidence</h2>
-    {% set fact = detail.upstream_version %}
-    {% set check = detail.version_check %}
     <p>
-      {% if detail.rule_proposal.pending_collection %}
-        Previous comparison: <span class="badge">{{ ver.text }}</span>
-        <span class="badge badge-warn">Catalog rule updated. Awaiting collection.</span>
-      {% else %}
+      {% if previous and fact %}
+        Previous comparison: <span class="badge">Historical evidence</span>
+        {% if tracking.pending_collection %}<span class="badge badge-warn">Tracking changed. Awaiting collection.</span>{% endif %}
+      {% elif not previous %}
         Comparison: <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
       {% endif %}
       {% if check and check.is_stale %}<span class="badge badge-warn">Stale evidence</span>{% endif %}
@@ -370,21 +411,29 @@ SPDX-License-Identifier: MulanPSL-2.0
         {{ check.last_error or "" }}
       {% endif %}
     </p>
+    {% if tracking.comparison_track is none %}
+      <p>Version comparison disabled.</p>
+    {% elif not tracking.track_defined %}
+      <p class="meta-text">No upstream track for <code>{{ tracking.comparison_track }}</code>.</p>
+    {% elif tracking.pending_collection or (not fact and tracking.comparison_track != pkg.name) %}
+      <p>Current track: <code>{{ tracking.comparison_track }}</code></p>
+    {% endif %}
+    {% if tracking.pending_collection or not fact %}
+      {% if tracking.track_label %}<p>Series: <code>{{ tracking.track_label }}</code></p>{% endif %}
+      {% if tracking.watches %}<p>Watching: <code>{{ tracking.watches | join(", ") }}</code></p>{% endif %}
+    {% endif %}
+    {% if tracking.notes and not summary_only %}<p class="meta-text">{{ tracking.notes }}</p>{% endif %}
     {% if fact %}
-      {% if fact.fact_state != detail.item.version_state %}
-        <p class="badge badge-warn">
-          Historical evidence for SPEC <code>{{ fact.spec_commit }}</code>. Comparison pending.
-        </p>
+      {% if detail.comparison_changed %}
+        <p>Comparison pending.{% if fact.spec_commit %} Previous SPEC <code>{{ fact.spec_commit }}</code>{% endif %}</p>
       {% endif %}
       {% if check and check.checked_at is not none %}
         <p class="meta-text">Local comparison checked {{ utc(check.checked_at) }}</p>
       {% endif %}
-      {% if fact.comparison_track %}
+      {% if fact.comparison_track and fact.comparison_source %}
         <p>
-          Track: <code>{{ fact.comparison_track }}</code>
-          {% if fact.comparison_source %}
-            (<code>{{ fact.comparison_source }}</code>)
-          {% endif %}
+          {{ "Previous track" if tracking.pending_collection else "Track" }}: <code>{{ fact.comparison_track }}</code>
+          (<code>{{ fact.comparison_source }}</code>)
           {% if fact.upstream_id %}· <code>{{ fact.upstream_id }}</code>{% endif %}
           {% if fact.track_label %}· Series: <code>{{ fact.track_label }}</code>{% endif %}
           {% if fact.latest_version %}· Observed release: <code>{{ fact.latest_version }}</code>{% endif %}
@@ -418,6 +467,7 @@ SPDX-License-Identifier: MulanPSL-2.0
         <p class="meta-text">Note: {{ fact.reason }}</p>
       {% endif %}
       {% if fact.watches %}
+        {% if tracking.pending_collection %}<p class="meta-text">Previously observed watches</p>{% endif %}
         <div class="table-box" role="region" aria-label="Watched auxiliary upstream tracks" tabindex="0">
         <table aria-label="Watched auxiliary upstream tracks">
           <thead>
@@ -465,14 +515,22 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% endif %}
         {% if detail.requires_pending %}<span class="badge badge-warn">Dependency evaluation pending.</span>{% endif %}
         {% if req_check and req_check.is_stale %}<span class="badge badge-warn">Stale evidence</span>{% endif %}
+      {% elif gaps %}
+        <strong>{{ gaps.label }}</strong>
+        {% if gaps.matched %} · Published RPMs explain {{ gaps.matched }}/{{ gaps.visible }} visible SPEC gaps across targets{% endif %}
+        {% if gaps.review %}
+          · <a href="/dependencies?stream={{ detail.stream_id }}&amp;source={{ pkg.name | urlencode }}">Review {{ gaps.review }} target {{ "record" if gaps.review == 1 else "records" }}</a>
+        {% endif %}
+        {% if gaps.unchecked %} · {{ gaps.unchecked }} without current repository evidence{% endif %}
+        {% if gaps.omitted %} · {{ gaps.omitted }} additional gaps omitted by the per-target limit{% endif %}
+        {% if gaps.unknown %} · Other unknown requirements: {{ gaps.unknown }}{% endif %}
       {% else %}
-        Assessment: <span class="badge badge-{{ req_badge.kind }}">{{ req_badge.text }}</span>
+        SPEC assessment: <span class="badge badge-{{ req_badge.kind }}">{{ req_badge.text }}</span>
       {% endif %}
     </p>
     <p class="meta-text">
-      <a href="/dependencies?stream={{ detail.stream_id }}">Dependency worklist</a> ·
       SPEC checks miss some capabilities generated at build time.
-      Published RPMs can explain a gap, not prove dependency resolution or what OBS installed.
+      Published RPMs do not prove dependency resolution or what OBS installed.
     </p>
     {% if req_fact %}
       {% if req_fact.reason %}<p class="meta-text">Note: {{ req_fact.reason }}</p>{% endif %}
@@ -482,9 +540,9 @@ SPDX-License-Identifier: MulanPSL-2.0
           <tr>
             <th scope="col">Target</th>
             <th scope="col">Architecture</th>
-            <th scope="col">Status</th>
-            <th scope="col">Declared &amp; Satisfied</th>
-            <th scope="col">Dependency evidence</th>
+            <th scope="col">SPEC status</th>
+            <th scope="col">SPEC declarations</th>
+            <th scope="col">Repository evidence</th>
           </tr>
         </thead>
         <tbody>
@@ -525,8 +583,8 @@ SPDX-License-Identifier: MulanPSL-2.0
                 {% if t_req.unknown_count > t_req.unknown | length %}
                   <p>Showing {{ t_req.unknown | length }} of {{ t_req.unknown_count }} unknown requirements.</p>
                 {% endif %}
-                {% if not t_req.reason and not t_req.unmet and not t_req.unknown %}
-                  <span class="meta-text">None</span>
+                {% if not repo and not t_req.reason and not t_req.unmet and not t_req.unknown %}
+                  <span class="meta-text">—</span>
                 {% endif %}
               </td>
             </tr>
@@ -539,9 +597,13 @@ SPDX-License-Identifier: MulanPSL-2.0
       </table>
       </div>
       {% set lines = detail | dependency_lines %}
-      {% if lines %}
+      {% for explained, entries in lines.items() | groupby("0.explained") %}
+        {% if explained %}
+          <details>
+            <summary>Explained by published RPMs · {{ entries | length }} requirement{{ "s" if entries | length != 1 }} across targets</summary>
+        {% endif %}
         <ul class="rpm-lines">
-          {% for line, tids in lines.items() %}
+          {% for line, tids in entries %}
             {% set gap = line.issue %}
             {% set hit = line.match %}
             <li>
@@ -551,9 +613,9 @@ SPDX-License-Identifier: MulanPSL-2.0
               {% elif gap.reason is defined %}
                 <span class="badge">Unknown</span> {{ gap.reason }}
               {% elif gap.candidate_providers %}
-                <span class="badge{% if not historical %} badge-warn{% endif %}">SPEC version conflict</span>
+                <span class="badge{% if not explained %} badge-warn{% endif %}">SPEC version conflict</span>
                 <code>{{ gap.candidate_providers | join(", ") }}</code>
-              {% elif not hit or hit.status != "matched" %}
+              {% elif not explained %}
                 <span class="badge">No SPEC provider seen</span>
               {% endif %}
               <div>
@@ -561,13 +623,14 @@ SPDX-License-Identifier: MulanPSL-2.0
                 {% if line.declared_by %}· <code>{{ line.declared_by | join(", ") }}</code>{% endif %}
                 → <code>{{ gap.capability_name }}{% if gap is buildroot_bound %} ≥ buildroot version{% elif gap.version_constraint %} {{ gap.version_constraint }}{% endif %}</code>
                 {% if hit and (gap.reason is not defined or gap is indexable_unknown) %}
-                  {{ provider(hit, detail.stream_id, tids) }}
+                  {{ provider(hit, detail.stream_id, tids, line.spec_version) }}
                 {% endif %}
               </div>
             </li>
           {% endfor %}
         </ul>
-      {% endif %}
+        {% if explained %}</details>{% endif %}
+      {% endfor %}
     {% else %}
       <p class="meta-text">No direct RPM dependency fact recorded.</p>
     {% endif %}
@@ -576,10 +639,9 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% if has_upgrade %}
   <section class="panel evidence" aria-labelledby="upstream-reqs-heading">
     <h2 id="upstream-reqs-heading">Upstream Release Requirements</h2>
-    {% set ureq = detail.upstream_requirements %}
     {% if detail.upstream_requirements_historical %}
       <p><span class="badge badge-warn">Previous assessment</span> These inputs are no longer current. Do not use this result for the next upgrade.</p>
-    {% else %}
+    {% elif ureq %}
       <p>Upgrade impact: <span class="badge badge-{{ impact.kind }}">{{ impact.text }}</span></p>
     {% endif %}
     {% if ureq %}
@@ -590,8 +652,6 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% for label, scope in (("Current", ureq.current), ("Candidate", ureq.upgrade)) %}
         {% if scope.status in ("error", "unsupported") %}
           <p><span class="badge badge-warn">{{ label }} {{ scope.version }}</span> {{ scope.note or "Evidence unavailable" }}</p>
-        {% elif scope.status == "not_applicable" %}
-          <p class="meta-text">{{ label }}: not applicable.</p>
         {% endif %}
       {% endfor %}
       {% set comparisons = ureq | release_comparison %}
@@ -618,7 +678,7 @@ SPDX-License-Identifier: MulanPSL-2.0
                   <td>{{ row.target_ids | join(", ") }}</td>
                   <td>
                     {% if row.mapping_status == "mapped" %}
-                      <a href="{{ detail_href(row.mapped_package, listing_href[1:]) }}">{{ row.mapped_package }}</a>
+                      <a href="{{ detail_href(row.mapped_package, '?stream=' ~ detail.stream_id) }}">{{ row.mapped_package }}</a>
                       <code>{{ row.observed_version or "Unknown" }}</code>
                     {% else %}
                       {{ row.mapped_package or "Not verified" }}
@@ -642,12 +702,12 @@ SPDX-License-Identifier: MulanPSL-2.0
             </tbody>
           </table>
         </div>
-      {% else %}
+      {% elif ureq.current.status == "ok" or ureq.upgrade.status == "ok" %}
         <p class="meta-text">No applicable declarations to compare.</p>
       {% endif %}
       <p class="meta-text">PyPI requirements for the configured targets, without optional extras. This is not an RPM dependency or build check.</p>
     {% else %}
-      <p class="meta-text">No upstream release requirement evidence recorded.</p>
+      <p>Release check failed. <a href="#checks-heading">Diagnostics</a></p>
     {% endif %}
   </section>
   {% endif %}
@@ -660,7 +720,7 @@ SPDX-License-Identifier: MulanPSL-2.0
           <h3>{{ signal.label }}
             {% if signal.disabled %}<span class="state">Disabled</span>{% endif %}
             {% if signal.historical %}<span class="state warn">Historical{% if signal.is_stale %} · stale{% endif %}</span>{% endif %}
-            {% if signal.state != "disabled" %}<span class="state">{{ signal.state | replace("_", " ") }}</span>{% endif %}
+            {% if signal.state != "disabled" %}<span class="state">{% if signal.historical %}Previously: {% endif %}{{ signal.state | replace("_", " ") }}</span>{% endif %}
           </h3>
           <p>{{ signal.summary }}</p>
           {% set many_links = domain == "github" and signal.details | length > 16 %}
@@ -678,7 +738,7 @@ SPDX-License-Identifier: MulanPSL-2.0
               {% if signal.project %}{{ signal.ecosystem or "" }} {{ signal.project }} {{ signal.version or "" }} · {% endif %}
               {% if signal.packaged_version %}Packaged {{ signal.packaged_version }} · {% endif %}
               {% if signal.candidate %}Candidate {{ signal.candidate }} · {% endif %}
-              Observed {{ signal.observed_at | utc_clock }}
+              Observed {{ utc(signal.observed_at) }}
             </small>
           {% endif %}
         </div>
@@ -701,6 +761,9 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% endif %}
   <section class="panel evidence" aria-labelledby="spec-heading">
     <h2 id="spec-heading">Git RPM SPEC Declaration</h2>
+    {% if "rpm_spec" in pkg.stale_domains %}
+      <p class="state warn">Previous SPEC evaluation · stale. <a href="#checks-heading">Check collection</a></p>
+    {% endif %}
     {% if pkg.buildsystem != "unknown" %}<p>Build system: <code>{{ pkg.buildsystem }}</code></p>{% endif %}
     {% if pkg.has_bundled_vendor %}<p class="badge badge-warn">Bundled dependencies</p>{% endif %}
     {% if detail.spec %}
@@ -798,36 +861,6 @@ SPDX-License-Identifier: MulanPSL-2.0
       <p class="meta-text">No confirmed RPM SPEC fact recorded.</p>
     {% endif %}
   </section>
-  {% if not summary_only %}
-  {% set rule = detail.rule_proposal %}
-  <section class="panel evidence" aria-labelledby="rule-heading">
-    <h2 id="rule-heading">Catalog Rule &amp; Contribution</h2>
-    <p>
-      Comparison binding:
-      {% if rule.comparison_track is none %}
-        <code>compare = false</code>
-      {% elif rule.track_defined %}
-        <code>{{ rule.comparison_track }}</code>
-      {% else %}
-        <code>{{ rule.comparison_track }}</code> <span class="badge badge-warn">Missing track</span>
-      {% endif %}
-      {% if rule.track_label %}· Series: <code>{{ rule.track_label }}</code>{% endif %}
-      {% if rule.watches %}· Watch: <code>{{ rule.watches | join(", ") }}</code>{% endif %}
-    </p>
-    {% if rule.notes %}<p class="meta-text">Rule notes: {{ rule.notes }}</p>{% endif %}
-    <p class="meta-text">
-      Target catalog file: <code>catalog/openruyi/{{ rule.target_file }}</code>
-      {% if rule.edit_url %}
-        · <a href="{{ rule.edit_url }}" rel="noopener noreferrer">Edit {{ rule.target_file }}</a>
-      {% endif %}
-      {% if rule.prefilled_url %}
-        · <a href="{{ rule.prefilled_url }}" rel="noopener noreferrer">Open pre-filled issue</a>
-      {% endif %}
-    </p>
-    <p class="meta-text">Public catalog draft only. Replace any existing entry, including its branches.</p>
-    <pre><code>{{ rule.toml_snippet }}</code></pre>
-  </section>
-  {% endif %}
   <section class="panel evidence" aria-labelledby="checks-heading">
     <h2 id="checks-heading">Observation Health</h2>
     {% if detail.observations %}

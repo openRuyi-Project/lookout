@@ -9,7 +9,6 @@
 import json
 import shutil
 import sqlite3
-import tomllib
 from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
@@ -25,7 +24,7 @@ from httpx2 import Response
 from lookout.config import CatalogManager, ResolvedCatalog, StreamConfig, atomic_write_bytes
 from lookout.config.catalog import assemble_resolved_catalog
 from lookout.config.streams import BuildTarget
-from lookout.domains.contract import json_adapter
+from lookout.domains.contract import decode_record, json_adapter
 from lookout.domains.obs_build._evidence import (
     ObsSourceEntry,
     ProjectMetadataSnapshot,
@@ -54,6 +53,7 @@ from lookout.domains.requires.models import (
 )
 from lookout.domains.requires.repository import (
     BinaryProvider,
+    ProviderMatch,
     PublishedSource,
     RepositoryIndex,
     lookup_key,
@@ -65,6 +65,11 @@ from lookout.domains.rpm_spec.models import (
     SpecFileRef,
     TargetSpecSummary,
     encode_spec_fact,
+)
+from lookout.domains.upstream_requirements.models import (
+    ReleaseScopeAssessment,
+    UpstreamRequirementsFact,
+    encode_upstream_requirements_fact,
 )
 from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
@@ -91,6 +96,7 @@ from lookout.kernel import (
 )
 from lookout.web.app import PROBLEM_MEDIA_TYPE, create_app
 from lookout.web.context import source_permalink
+from lookout.web.dependencies import Question, Site, Work
 
 
 def _make_catalog() -> ResolvedCatalog:
@@ -496,7 +502,8 @@ def test_detail_dossier_exposes_four_distinct_facts_and_divergent_targets(tmp_pa
         html_res = client.get("/packages/gcc-c%2B%2B")
         assert html_res.status_code == 200
         assert "Divergent across targets" in html_res.text
-        assert "Mismatch / Failing" in html_res.text
+        assert "Not all active builds match" in html_res.text
+        assert "Failed · rva23" in html_res.text
         assert "different digest" in html_res.text and "1970-01-01 00:01 UTC" in html_res.text
         assert "14.1.0" in html_res.text
         _assert_valid_html(html_res.text)
@@ -742,6 +749,11 @@ def test_detail_etag_tracks_obs_source_expiry_and_catalog_hot_reload(tmp_path: P
         assert matrix["facet_counts"].get("build:rva23", {}).get("succeeded", 0) == 0
         html = client.get("/packages/openssl").text
         assert "rva23_repo/riscv64" in html and "new_repo/riscv64" not in html
+        assert "Previous target" in html
+        now = 7250
+        stale = client.get("/packages/openssl").raise_for_status().text
+        assert "Previous build results · stale" in stale
+        assert "badge-ok" not in stale.split('id="obs-heading"')[1].split("</section>")[0]
 
 
 def test_reenter_app_and_redact_reader_failure(tmp_path: Path) -> None:
@@ -918,12 +930,13 @@ def _seed_upstream_comparison(db: Path, catalog: ResolvedCatalog) -> None:
         )
 
 
-def test_web_renders_upstream_version_commit_and_watch_evidence(tmp_path: Path) -> None:
+def test_web_renders_upstream_version_commit_and_watch_evidence(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog
+) -> None:
     db = tmp_path / "lookout.db"
-    catalog = _make_catalog()
-    _seed_upstream_comparison(db, catalog)
+    _seed_upstream_comparison(db, fixture_catalog)
     now = 120
-    with TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: now)) as client:
+    with TestClient(create_app(db_path=db, catalog=fixture_catalog, clock=lambda: now)) as client:
         api_detail = client.get("/api/v1/packages/glibc").raise_for_status().json()
         assert api_detail["item"]["version_state"] == "changed"
         assert api_detail["upstream_version"]["comparison_track"] == "glibc@commits"
@@ -939,6 +952,7 @@ def test_web_renders_upstream_version_commit_and_watch_evidence(tmp_path: Path) 
         stale = client.get("/packages/glibc", headers={"If-None-Match": page.headers["etag"]})
         assert stale.status_code == 200
         assert "Stale evidence" in stale.text and "2.40" in stale.text
+        assert "Previous comparison:" in stale.text and "Commit changed" not in stale.text
 
 
 def test_track_probe_time_is_not_a_local_recheck_or_another_probe(
@@ -1035,43 +1049,39 @@ def test_web_hot_reloads_rules_invalidates_etag_and_recovers_from_faults(
         assert client.get("/packages/glibc", headers={"If-None-Match": etag1}).status_code == 304
 
         api1 = client.get("/api/v1/packages/glibc").raise_for_status().json()
-        prop1 = api1["rule_proposal"]
-        assert prop1["target_file"] == "packages.toml"
-        assert prop1["pending_collection"] is False
-        assert prop1["edit_url"].endswith("/edit/main/catalog/openruyi/packages.toml")
-        assert "/issues/new?" in prop1["prefilled_url"]
-        assert "glibc" in tomllib.loads(prop1["toml_snippet"])
+        assert api1["upstream_tracking"]["pending_collection"] is False
+        assert first.text.count("glibc@commits") == 1
 
-        # Commentary and rule_repo_url keep catalog_digest unchanged yet invalidate detail ETag.
+        # Notes change the detail representation, not the collection schedule.
         overlay.write_text(
             f'[runtime]\ndb_path = "{db.as_posix()}"\n'
-            'rule_repo_url = "https://forge.example.org/openruyi/rules"\n\n'
             '[packages.glibc]\nnotes = "Pinned upstream master branch."\n',
             encoding="utf-8",
         )
         second = client.get("/packages/glibc", headers={"If-None-Match": etag1})
         assert second.status_code == 200
         assert "Pinned upstream master branch." in second.text
-        assert "https://forge.example.org/openruyi/rules/edit/main/" in second.text
+        assert "Previous comparison:" not in second.text
 
         # Policy edit before next collect pass flags pending_collection without server restart.
         overlay.write_text(
-            f'[runtime]\ndb_path = "{db.as_posix()}"\nrule_repo_url = false\n\n'
+            f'[runtime]\ndb_path = "{db.as_posix()}"\n\n'
             "[packages.glibc]\ncompare = false\n",
             encoding="utf-8",
         )
         api3 = client.get("/api/v1/packages/glibc").raise_for_status().json()
-        assert api3["rule_proposal"]["comparison_track"] is None
-        assert api3["rule_proposal"]["pending_collection"] is True
-        assert api3["rule_proposal"]["edit_url"] is None
-        assert api3["rule_proposal"]["prefilled_url"] is None
+        assert api3["upstream_tracking"]["comparison_track"] is None
+        assert api3["upstream_tracking"]["pending_collection"] is True
+        assert api3["upstream_version"] == api1["upstream_version"]
         page3 = client.get("/packages/glibc").raise_for_status().text
         _assert_valid_html(page3)
-        assert "Catalog rule updated." in page3 and "Previous comparison:" in page3
+        assert "Tracking changed." in page3 and "Previous comparison:" in page3
+        assert "Commit changed" not in page3
+        assert "Version comparison disabled." in page3 and "glibc@commits" in page3
 
         # Corrupt overlay retains last known-good snapshot instead of returning 500.
         overlay.write_text("[runtime\nbroken =", encoding="utf-8")
-        assert client.get("/packages/glibc").status_code == 200
+        assert client.get("/packages/glibc").raise_for_status().text == page3
 
         # Corrupt hot_catalog_dir falls back to built-in catalog while keeping valid overlay rules.
         hot_dir = tmp_path / "hot"
@@ -1086,11 +1096,11 @@ def test_web_hot_reloads_rules_invalidates_etag_and_recovers_from_faults(
             encoding="utf-8",
         )
         recovered = client.get("/api/v1/packages/glibc").raise_for_status().json()
-        assert recovered["rule_proposal"]["comparison_track"] == "glibc@commits"
-        assert recovered["rule_proposal"]["pending_collection"] is False
+        assert recovered["upstream_tracking"]["comparison_track"] == "glibc@commits"
+        assert recovered["upstream_tracking"]["pending_collection"] is False
 
 
-def test_untracked_package_rule_proposal_uses_corroborated_source0(
+def test_untracked_package_links_to_the_exact_spec_and_disabled_check(
     fixture_catalog: ResolvedCatalog,
     tmp_path: Path,
 ) -> None:
@@ -1151,15 +1161,12 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
 
     with TestClient(create_app(db_path=db, catalog=fixture_catalog, clock=lambda: 60)) as client:
         detail = client.get("/api/v1/packages/python-demo").raise_for_status().json()
-        prop = detail["rule_proposal"]
-        assert prop["target_file"] == "versions.toml"
-        assert prop["track_defined"] is False
-        assert prop["edit_url"].endswith("/edit/main/catalog/openruyi/versions.toml")
-        parsed_snippet = tomllib.loads(prop["toml_snippet"])
-        assert parsed_snippet == {"python-demo": {"source": "pypi", "pypi": "demo-pkg"}}
+        tracking = detail["upstream_tracking"]
+        assert not tracking["track_defined"] and not tracking["pending_collection"]
         expected = f"https://github.com/openRuyi-Project/openRuyi/blob/{spec.spec_commit}"
         assert detail["spec_url"] == expected + "/SPECS/python-demo/demo%2Bpkg.spec"
         html = client.get("/packages/python-demo").raise_for_status().text
+        assert "No upstream track" in html
         assert f'href="{detail["spec_url"]}#L76"' in html
         _assert_valid_html(html)
     stream = fixture_catalog.streams["creek"]
@@ -1173,7 +1180,7 @@ def test_untracked_package_rule_proposal_uses_corroborated_source0(
         ) is None
 
 
-def test_public_rule_change_beneath_overlay_invalidates_detail_only(
+def test_shadowed_note_does_not_invalidate_web_responses(
     fixture_catalog_dir: Path, tmp_path: Path
 ) -> None:
     directory = shutil.copytree(fixture_catalog_dir, tmp_path / "catalog")
@@ -1189,16 +1196,14 @@ def test_public_rule_change_beneath_overlay_invalidates_detail_only(
     with TestClient(create_app(manager=manager, clock=lambda: 120)) as client:
         url = "/api/v1/packages/glibc"
         old = client.get(url).raise_for_status()
+        assert old.json()["upstream_tracking"]["notes"] == "local"
         listing = client.get("/api/v1/packages").raise_for_status()
         path = directory / "packages.toml"
         atomic_write_bytes(
             path, path.read_bytes().replace(b"glibc = {", b'glibc = { notes = "LTS",')
         )
         updated = client.get(url, headers={"If-None-Match": old.headers["etag"]})
-        assert updated.status_code == 200
-        rule = updated.json()["rule_proposal"]
-        assert rule["notes"] == "local" and "LTS" in rule["toml_snippet"]
-        assert "local" not in rule["toml_snippet"]
+        assert updated.status_code == 304
         assert manager.current.catalog_digest == digest
         headers = {"If-None-Match": listing.headers["etag"]}
         assert client.get("/api/v1/packages", headers=headers).status_code == 304
@@ -1254,6 +1259,46 @@ def _seed_unmet_dependency(db_path: Path, catalog: ResolvedCatalog) -> None:
         )
 
 
+def test_upgrade_panel_follows_evidence_not_just_impact(tmp_path: Path) -> None:
+    db = tmp_path / "upgrade.sqlite3"
+    catalog = _make_catalog()
+    domain = "upstream_requirements"
+    fact = UpstreamRequirementsFact(
+        "snapshot", "not_applicable", None, "PyPI", "example",
+        ReleaseScopeAssessment("1+local", "unsupported", note="Not a public PyPI version"),
+        ReleaseScopeAssessment(None, "not_applicable"), catalog.dependencies.fingerprint,
+    )
+    with (
+        closing(open_writer(db)) as writer,
+        TestClient(create_app(db_path=db, catalog=catalog, clock=lambda: 100)) as client,
+    ):
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", n) for n in ("other", "snapshot", "failed")],
+            observations=[
+                ObservationWrite.inactive(
+                    stream_id="creek", name="other", domain=domain, state="not_applicable",
+                    input_fingerprint="inactive", next_due_at=0,
+                ),
+                _fresh(fact.name, domain, fact.fact_state, encode_upstream_requirements_fact(fact)),
+                ObservationWrite.failed(
+                    stream_id="creek", name="failed", domain=domain, error="release unavailable",
+                    input_fingerprint="retry", stale_after_sec=0, next_due_at=200,
+                ),
+            ],
+            now=100,
+        )
+        assert "upstream-reqs-heading" not in client.get("/packages/other").raise_for_status().text
+        for name, reason in [
+            ("snapshot", "Not a public PyPI version"), ("failed", "release unavailable")
+        ]:
+            page = client.get(f"/packages/{name}").raise_for_status().text
+            assert 'href="#upstream-reqs-heading"' in page
+            assert 'id="upstream-reqs-heading"' in page and reason in page
+            assert "No applicable declarations" not in page
+
+
 def test_requires_listing_facet_and_detail_evidence_panel(
     tmp_path: Path, fixture_catalog: ResolvedCatalog
 ) -> None:
@@ -1278,6 +1323,8 @@ def test_requires_listing_facet_and_detail_evidence_panel(
         _assert_valid_html(html_list)
         _assert_valid_html(html_detail)
         assert "Direct RPM Dependency Evidence" in html_detail
+        assert "Dependency worklist" not in html_detail and ">Coverage</a>" not in html_detail
+        assert "CISA additions" in html_detail
         assert "Last dependency check" in html_list
         assert "liba (= 1)" in html_detail
 
@@ -1352,12 +1399,13 @@ def test_published_providers_follow_target_and_both_clocks(
     perl = PackageSourceWrite(
         "creek", "perl", capabilities=(*edges, CapabilitySpec("/bin/sh", "requires_run", "rva20"))
     )
+    consumer = PackageSourceWrite("creek", "consumer", capabilities=edges[:1])
     with closing(open_writer(db)) as writer:
         sync_catalog_streams(writer, fixture_catalog)
         commit_package_batch(
-            writer, sources=[perl], now=100,
+            writer, sources=[perl, consumer], now=100,
             publication=SpecInventory(
-                "creek", fixture_catalog, None, "a" * 40, frozenset({"perl"})
+                "creek", fixture_catalog, None, "a" * 40, frozenset({"perl", "consumer"})
             ),
         )
         collect_stream_requires(writer, fixture_catalog, "creek", now=100)
@@ -1391,6 +1439,14 @@ def test_published_providers_follow_target_and_both_clocks(
         page = client.get("/packages/perl").raise_for_status().text
         _assert_valid_html(page)
         assert "bzip2-devel (= 1.0.6)" in page and "Not seen in primary metadata" in page
+        assert "Published RPMs explain 1/2 visible SPEC gaps" in page
+        folded = page.index("Explained by published RPMs")
+        assert page.index("Not seen in primary metadata") < folded < page.index("bzip2-devel")
+        assert "Other unknown requirements: 1" in page
+        assert 'href="/dependencies?stream=creek&amp;source=perl"' in page
+        covered = client.get("/packages/consumer").raise_for_status().text
+        assert "Providers found" in covered and "Published RPMs explain 1/1" in covered
+        assert "q=consumer" not in covered
 
         headers = {"If-None-Match": response.headers["etag"]}
         assert client.get(url, headers=headers).status_code == 304
@@ -1400,6 +1456,9 @@ def test_published_providers_follow_target_and_both_clocks(
         repo = expired.json()["published_providers"]["rva20"]
         assert repo["state"] == "stale" and not repo["gaps"]
         assert "bzip2-devel" not in client.get("/packages/perl").text
+        expired_page = client.get("/packages/consumer").raise_for_status().text
+        assert "Providers found" not in expired_page
+        assert "1 without current repository evidence" in expired_page
         now = 100 + 21600
         pending = client.get(url).raise_for_status().json()
         assert pending["requires_pending"] and not pending["published_providers"]
@@ -1444,6 +1503,58 @@ def _identity(
         targets=targets,
     )
     return _fresh(directory, "rpm_spec", "ok", encode_spec_fact(spec))
+
+
+def test_dependency_review_has_two_independent_paging_units(published_client: TestClient) -> None:
+    client = published_client
+    work = decode_record(Work, client.get("/api/v1/dependencies").text)
+    cap = "crate(example/feature)"
+    hit = ProviderMatch("requires_run", cap, None, "not_seen", owners=("binary+feature",))
+    sites = [Site(f"example-{i}", "rva23", "1", hit) for i in range(26)]
+    first = Question("not_seen", hit.relation, cap, None, len(sites), sites)
+    others = [
+        replace(first, capability=f"crate(item-{i})", sites=sites[:1], packages=1)
+        for i in range(25)
+    ]
+    path = "/dependencies?view=missing&family=rust"
+    with patch("lookout.web.dependencies.dependency_work", return_value=replace(
+        work, groups=[first, *others],
+    )):
+        page = client.get(path).raise_for_status().text
+        assert page.count("data-group=") == 25 and "See all 26 records" in page
+        assert "example-25" not in page and first.key in page
+        last = client.get(path + "&page=2").raise_for_status().text
+        assert last.count("data-group=") == 1 and "crate(item-24)" in last
+        detail = client.get(path + "&group=" + first.key + "&page=2").raise_for_status().text
+        assert "example-25" in detail and "example-24" not in detail
+        assert "Back to groups" in detail and "#g-" + first.key in detail
+        assert client.get(path + "&group=" + "0" * 64).status_code == 404
+        exact = client.get("/dependencies?source=example-2").raise_for_status().text
+        assert "1 group · 1 source package" in exact and "example-20" not in exact
+        hits = client.get("/dependencies?q=binary%2Bfeature").raise_for_status().text
+        assert "26 groups · 26 source packages" in hits
+        assert "data-group=" not in client.get("/dependencies?view=missing&family=other").text
+
+
+def test_dependency_sole_provider_must_be_unambiguous(published_client: TestClient) -> None:
+    work = decode_record(Work, published_client.get("/api/v1/dependencies").text)
+    hit = ProviderMatch("requires_build", "cmake(Qt)", ">= 6", "name_only",
+                        providers=("qt-devel",), provider_sources=(None,))
+    sites = [
+        Site("app", "rva23", "1", hit),
+        Site("other", "rva20", "1", replace(hit, truncated=True)),
+    ]
+    group = Question("name_only", hit.relation, hit.capability_name, ">= 6", 2, sites)
+    with patch("lookout.web.dependencies.dependency_work", return_value=replace(
+        work, groups=[group],
+    )):
+        path = "/dependencies?view=unverified"
+        page = published_client.get(path).raise_for_status().text
+        assert "qt-devel · 1" in page and "2 source packages" in page
+        result = published_client.get(path + "&provider=qt-devel").raise_for_status().text
+        assert "1 source package" in result and "/packages/other?" not in result
+        assert "No capability version" in result and "No provider seen in" not in result
+        assert published_client.get(path + "&family=rust").status_code == 422
 
 
 def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Path) -> None:
@@ -1520,9 +1631,12 @@ def test_worklist_preserves_target_proof_and_expires_independently(tmp_path: Pat
         assert work["checked_at"]["rva23"] == 100 and work["published_at"]["rva23"] == 88
         page = client.get("/dependencies").raise_for_status().text
         _assert_valid_html(page)
+        assert "No groups in this view" in page and "data-group=" not in page
+        page = client.get("/dependencies?view=missing").raise_for_status().text
+        _assert_valid_html(page)
         assert "git-gui" in page and "git-dir" in page
-        assert "Requester: SPEC 1 · published 0.9" in page
-        assert 'href="#not_seen-requires_run"' in page and 'id="not_seen-requires_run"' in page
+        assert "SPEC 1 · published 0.9" in page
+        assert "1 group · 1 source package" in page and "Runtime · No provider seen" in page
         dossier = client.get("/packages/git-dir").raise_for_status().text
         _assert_valid_html(dossier)
         assert "Delivery by target" in dossier and "0.9" in dossier and "git-gui" in dossier

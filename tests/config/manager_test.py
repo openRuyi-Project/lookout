@@ -416,12 +416,12 @@ def test_reader_reuses_unchanged_files_but_not_an_identical_timestamp(tmp_path: 
     manager = CatalogManager(root)
     snapshot = manager.current
     with patch.object(Path, "read_bytes", side_effect=AssertionError("reread catalog")):
-        assert manager.reload_snapshot()[0] is snapshot
+        assert manager.reload_catalog() is snapshot
 
     path = root / "versions.toml"
     before = path.stat()
     atomic_write_bytes(path, _VERSIONS_V1.replace("5401", "5402").encode())
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    updated, _ = manager.reload_snapshot()
+    updated = manager.reload_catalog()
     assert updated.tracks["glibc"].options["anitya_id"] == 5402
     assert snapshot.tracks["glibc"].options["anitya_id"] == 5401

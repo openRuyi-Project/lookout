@@ -10,13 +10,6 @@ SPDX-License-Identifier: MulanPSL-2.0
     <a class="history" href="{{ url }}#checks-heading" aria-label="{{ domain | domain_label }}: stale">Stale</a>
   {%- endif %}
 {%- endmacro %}
-{% macro pager() %}
-  <nav class="pager" aria-label="Pagination">
-    {% if prev_href %}<a href="{{ prev_href }}">Previous</a>{% endif %}
-    <span>Page {{ view.page }} of {{ view.pages }}</span>
-    {% if next_href %}<a href="{{ next_href }}">Next</a>{% endif %}
-  </nav>
-{% endmacro %}
 <details class="filters">
   <summary>
     <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
@@ -25,10 +18,12 @@ SPDX-License-Identifier: MulanPSL-2.0
     Filters
 {% if active_chips %} ({{ active_chips | length }}){% endif %}
     </summary>
+    <p class="filter-help">Choose any value within a group. Different groups must all match.
+      Counts ignore that group’s own selection. Monitor results can include history.</p>
     <div class="filter-grid">
       {% for facet, options in facet_groups %}
         <section>
-          <h2>{{ facet | replace("build:", "Target: ") | replace("_", " ") | capitalize }}</h2>
+          <h2>{{ facet | facet_title }}</h2>
           {% for opt in options %}
             {% if opt.toggle_href %}
               <a href="{{ opt.toggle_href }}"
@@ -46,13 +41,16 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% endfor %}
     </div>
   </details>
-{% if active_chips %}
+{% if active_chips or active_queue %}
   <div class="chips" role="group" aria-label="Active filters">
+    {% if active_queue %}
+      <a href="{{ exit_queue }}" aria-label="Leave {{ active_queue }} queue">Current work: {{ active_queue }} <span aria-hidden="true">×</span></a>
+    {% endif %}
     {% for chip in active_chips %}
       <a href="{{ chip.remove_href }}"
-         aria-label="{{ chip.facet }}={{ chip.value }} (remove)">{{ chip.facet }}: {{ chip.value }} <span aria-hidden="true">×</span></a>
+         aria-label="{{ chip.facet }}={{ chip.value }} (remove)">{{ chip.facet | facet_title }}: {{ chip.value }} <span aria-hidden="true">×</span></a>
     {% endfor %}
-    <a href="{{ clear_href }}">Clear filters</a>
+    {% if active_chips | length > 1 %}<a class="clear" href="{{ clear_href }}">Clear filters</a>{% endif %}
   </div>
 {% endif %}
 {% if last_reported and not summary_only %}
@@ -63,19 +61,18 @@ SPDX-License-Identifier: MulanPSL-2.0
     <a href="{{ detail_href(view.q, detail_query) }}">Exact package: <strong>{{ view.q }}</strong></a>
   {% endif %}
   <span role="status" aria-label="matching packages: {{ view.total }}">
-    {% if active_queue %}{{ active_queue }} · {% endif %}
     <strong>{{ view.total }} {{ "package" if view.total == 1 else "packages" }}</strong>
 
   </span>
   {% if target_failures %}
     <nav class="targets" aria-label="Build errors by target">
-      <span>Build errors:</span>
+      <span>Build errors by target (counts overlap):</span>
       {% for target, (count, href) in target_failures.items() %}
         <a class="failures" href="{{ href }}">{{ target }} {{ count }}</a>
       {% endfor %}
     </nav>
   {% endif %}
-  {% if view.pages > 1 %}{{ pager() }}{% endif %}
+  {{ pagination(view.page, view.pages, prev_href, next_href) }}
 </div>
 {% if view.items %}
   <table class="matrix" aria-label="Packages in {{ view.stream_display_name }}">
@@ -90,8 +87,8 @@ SPDX-License-Identifier: MulanPSL-2.0
     </thead>
     <tbody>
       {% for pkg in view.items %}
-        {% set url = detail_href(pkg.name, detail_query) %}
-        <tr>
+        {% set url = detail_href(pkg.name, detail_query ~ "&via=packages") %}
+        <tr id="pkg-{{ pkg.name }}">
           <th scope="row" class="package">
             <a href="{{ url }}">{{ pkg.name }}</a>
             {% if view.sort == "impact" and pkg.reverse_dep_count %}
@@ -176,6 +173,7 @@ SPDX-License-Identifier: MulanPSL-2.0
   <div class="empty">
     {% if view.action %}
       <h2>No matching current evidence.</h2>
+      {% if active_chips %}<p><a href="{{ clear_href }}">Remove filters and keep this queue</a></p>{% endif %}
       <p>Unrun and expired checks do not prove absence. <a href="/status?stream={{ view.stream_id }}">Check collection</a></p>
     {% elif not view.total and not view.q and not view.select_params %}
       <h2>No packages in this stream yet.</h2>
@@ -183,7 +181,8 @@ SPDX-License-Identifier: MulanPSL-2.0
       <a href="/status?stream={{ view.stream_id }}">Check collection</a>
     {% else %}
     <h2>No matching packages.</h2>
-    <p>Try a shorter name or remove a filter. One or two characters match only the start of a package name.</p>
+    <p>{% if view.q %}Try a shorter name. One or two characters match only the start of a package name.{% endif %}
+      {% if active_chips %}<a href="{{ clear_href }}">Remove filters{% if view.q %} and keep search{% endif %}</a>{% endif %}</p>
     <a href="{{ reset_href }}">Clear filters and search</a>
     {% endif %}
   </div>
@@ -198,5 +197,5 @@ SPDX-License-Identifier: MulanPSL-2.0
     {% endif %}
   {% endif %}
   <a class="api" href="{{ api_href }}">JSON <span aria-hidden="true">↗</span></a>
-  {% if view.pages > 1 %}{{ pager() }}{% endif %}
+  {{ pagination(view.page, view.pages, prev_href, next_href) }}
 </div>

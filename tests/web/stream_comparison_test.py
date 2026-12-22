@@ -16,6 +16,7 @@ from lookout.config import load_catalog_dir
 from lookout.config.catalog import assemble_resolved_catalog
 from lookout.kernel import (
     PackageSourceWrite,
+    SpecInventory,
     commit_package_batch,
     open_writer,
     sync_catalog_streams,
@@ -34,7 +35,7 @@ def test_peer_presence_order_and_cross_stream_revalidation(tmp_path: Path) -> No
         closing(open_writer(db)) as writer,
         TestClient(create_app(db_path=db, catalog=active)) as client,
     ):
-        sync_catalog_streams(writer, catalog)
+        sync_catalog_streams(writer, active)
         commit_package_batch(
             writer,
             sources=[
@@ -45,6 +46,7 @@ def test_peer_presence_order_and_cross_stream_revalidation(tmp_path: Path) -> No
         first = client.get(url).raise_for_status()
         missing, current, unknown = first.json()["streams"]
         assert not missing["present"] and missing["stream_id"] == "preview"
+        assert not missing["inventory_published"]
         assert current["stream_id"] == "creek"
         assert (current["packaged_version"], current["packaged_release"]) == ("2", "1")
         assert unknown["present"] and unknown["packaged_version"] is None
@@ -52,10 +54,20 @@ def test_peer_presence_order_and_cross_stream_revalidation(tmp_path: Path) -> No
         page = client.get("/packages/demo?stream=creek").raise_for_status().text
         assert 'href="/packages/demo?stream=2027"' in page
         assert 'href="/packages/demo?stream=preview"' not in page
-        assert "Not in inventory" in page and "Unresolved" in page
+        assert "Inventory pending" in page and "Not in inventory" not in page
+        assert "Unresolved" in page and "Last recorded" in page
 
         headers = {"If-None-Match": first.headers["etag"]}
         assert client.get(url, headers=headers).status_code == 304
+        commit_package_batch(
+            writer, publication=SpecInventory("preview", active, None, "b" * 40, frozenset())
+        )
+        published = client.get(url, headers=headers).raise_for_status()
+        peer = published.json()["streams"][0]
+        assert peer["inventory_published"] and not peer["present"]
+        assert "Not in inventory" in client.get("/packages/demo?stream=creek").text
+
+        headers = {"If-None-Match": published.headers["etag"]}
         commit_package_batch(
             writer,
             sources=[PackageSourceWrite("2027", "demo", packaged_version="1", spec_commit="abc")],

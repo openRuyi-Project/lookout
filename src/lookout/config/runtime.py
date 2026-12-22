@@ -13,12 +13,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from lookout.config._common import (
     ConfigError,
     optional_field,
-    parse_http_base_url,
     parse_tuple,
     reject_unknown_keys,
     require_table,
@@ -26,8 +24,6 @@ from lookout.config._common import (
     validate_identifier,
 )
 
-DEFAULT_RULE_REPO_URL = "https://github.com/openRuyi-Project/lookout"
-_FORBIDDEN_INLINE_SECRET_KEYS = frozenset({"github_token", "nvd_api_key"})
 _ALLOWED_SECRET_MODES = frozenset({stat.S_IRUSR, stat.S_IRUSR | stat.S_IWUSR})
 _EXPECTED_SECRET_MODES = " or ".join(f"{mode:#05o}" for mode in sorted(_ALLOWED_SECRET_MODES))
 _RUNTIME_KEYS = frozenset(
@@ -38,9 +34,7 @@ _RUNTIME_KEYS = frozenset(
         "listen_port",
         "hot_catalog_dir",
         "enabled_streams",
-        "rule_repo_url",
         "github_token_file",
-        "nvd_api_key_file",
     }
 )
 
@@ -96,9 +90,7 @@ class RuntimeSettings:
     listen_port: int = 8080
     hot_catalog_dir: Path | None = None
     enabled_streams: tuple[str, ...] | None = None
-    rule_repo_url: str | None = DEFAULT_RULE_REPO_URL
     github_token: SecretToken | None = None
-    nvd_api_key: SecretToken | None = None
 
 
 DEFAULT_RUNTIME = RuntimeSettings()
@@ -125,7 +117,7 @@ def _parse_path(value: object, context: str) -> Path:
     return Path(raw)
 
 
-def _load_secret_file(raw_value: object, context: str) -> SecretToken:
+def load_secret_file(raw_value: object, context: str) -> SecretToken:
     secret_path = _parse_path(raw_value, context)
     file_ctx = f"{context}: secret file {secret_path}"
     try:
@@ -164,18 +156,6 @@ def _parse_enabled_streams(value: object, context: str) -> tuple[str, ...]:
     return streams
 
 
-def parse_rule_repo_url(value: object, context: str) -> str | None:
-    if value is False:
-        return None
-    if isinstance(value, bool):
-        raise ConfigError(f"{context}: expected an HTTP(S) repository URL string or false")
-    repo = parse_http_base_url(value, context).rstrip("/").removesuffix(".git")
-    parts = urlsplit(repo).path.removeprefix("/").split("/")
-    if len(parts) < 2 or any(p in {"", ".", ".."} for p in parts):
-        raise ConfigError(f"{context}: expected repository path including owner and name")
-    return repo
-
-
 def parse_runtime_section(overlay_raw: Mapping[str, Any], source_ctx: str) -> RuntimeSettings:
     """Parse the optional [runtime] table from a decoded host overlay mapping."""
     if "runtime" not in overlay_raw:
@@ -183,11 +163,9 @@ def parse_runtime_section(overlay_raw: Mapping[str, Any], source_ctx: str) -> Ru
     context = f"{source_ctx}.runtime"
     raw = require_table(overlay_raw["runtime"], context)
 
-    inline_secrets = sorted(raw.keys() & _FORBIDDEN_INLINE_SECRET_KEYS)
-    if inline_secrets:
-        bad_key = inline_secrets[0]
+    if "github_token" in raw:
         raise ConfigError(
-            f"{context}.{bad_key}: inline secrets are forbidden; use '{bad_key}_file' "
+            f"{context}.github_token: inline secrets are forbidden; use 'github_token_file' "
             f"pointing to an owner-only file ({_EXPECTED_SECRET_MODES})"
         )
     reject_unknown_keys(raw, _RUNTIME_KEYS, context)
@@ -211,17 +189,7 @@ def parse_runtime_section(overlay_raw: Mapping[str, Any], source_ctx: str) -> Ru
             _parse_enabled_streams,
             DEFAULT_RUNTIME.enabled_streams,
         ),
-        rule_repo_url=optional_field(
-            raw,
-            "rule_repo_url",
-            context,
-            parse_rule_repo_url,
-            DEFAULT_RUNTIME.rule_repo_url,
-        ),
         github_token=optional_field(
-            raw, "github_token_file", context, _load_secret_file, DEFAULT_RUNTIME.github_token
-        ),
-        nvd_api_key=optional_field(
-            raw, "nvd_api_key_file", context, _load_secret_file, DEFAULT_RUNTIME.nvd_api_key
+            raw, "github_token_file", context, load_secret_file, DEFAULT_RUNTIME.github_token
         ),
     )

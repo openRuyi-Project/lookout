@@ -8,14 +8,16 @@
 
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from typing import Annotated
+from typing import Annotated, Literal, Self
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from lookout.config import ResolvedCatalog, StreamConfig
+from lookout.config import ResolvedCatalog, StreamConfig, canonical_digest
 from lookout.domains.requires.models import (
     RequiresFact,
     RequiresRelation,
@@ -33,7 +35,7 @@ from lookout.domains.rpm_spec.models import decode_spec_outcomes
 from lookout.kernel import QueryError, StorageError, read_meta_state, read_published_head, read_tx
 from lookout.kernel.query import MAX_WORKLIST
 from lookout.web.detail import SPEC_INPUT_SQL
-from lookout.web.listing import StreamTab, stream_tabs
+from lookout.web.listing import StreamTab, published_tabs
 from lookout.web.packages import detail_href, resolve_stream, resolve_theme
 
 router = APIRouter()
@@ -48,6 +50,9 @@ class Site:
     evidence: ProviderMatch
 
 
+type EvidenceKey = tuple[str, str | None, ProviderMatch]
+
+
 @dataclass(frozen=True, slots=True)
 class Question:
     status: MatchState
@@ -57,12 +62,31 @@ class Question:
     packages: int
     sites: list[Site]
 
-    def by_package(self) -> dict[tuple[str, str | None, ProviderMatch], list[str]]:
-        rows: dict[tuple[str, str | None, ProviderMatch], list[str]] = {}
+    @property
+    def key(self) -> str:
+        # A bookmark names the question, never its current position or target count.
+        return canonical_digest((self.status, self.relation, self.capability, self.constraint))
+
+    @property
+    def lane(self) -> str:
+        return _LANES[self.status]
+
+    @property
+    def rust(self) -> bool:
+        return self.capability.startswith("crate(")
+
+    @property
+    def priority(self) -> bool:
+        return self.status == "incompatible" or (
+            self.status == "not_seen" and self.relation == "requires_build"
+        )
+
+    def by_package(self) -> list[tuple[EvidenceKey, list[str]]]:
+        rows: dict[EvidenceKey, list[str]] = {}
         for site in self.sites:
             shown = replace(site.evidence, provider_checksums=())
             rows.setdefault((site.package, site.spec_version, shown), []).append(site.target)
-        return rows
+        return list(rows.items())
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,27 +110,23 @@ class Work:
     buildroot: list[Site]
 
     @property
+    def inventory_published(self) -> bool:
+        return bool(self.git_head_commit)
+
+    @property
     def partial(self) -> bool:
         return (
             bool(self.skipped or self.unchecked or self.omitted or self.unknown)
             or any(state != "ok" for state in self.repositories.values())
         )
 
-    def lanes(self) -> Counter[tuple[MatchState, RequiresRelation]]:
-        return Counter((g.status, g.relation) for g in self.groups)
-
-    def versionless_providers(self) -> list[tuple[str, int]]:
-        # Count a target record once, never pick a winner among alternatives.
-        return Counter(
-            hit.providers[0]
-            for g in self.groups if g.status == "name_only"
-            for site in g.sites
-            if len((hit := site.evidence).providers) == 1 and not hit.truncated
-        ).most_common(3)
-
 
 # A missing provider and a missing observation must never enter the same queue.
 type Key = tuple[MatchState, RequiresRelation, str, str | None]
+_LANES = {
+    "incompatible": "conflicts", "not_seen": "missing",
+    "name_only": "unverified", "unknown": "unverified",
+}
 _RANK = {"incompatible": 0, "not_seen": 1, "name_only": 2, "unknown": 3}
 
 
@@ -246,7 +266,7 @@ def _work(
         result.add(*pair)
     return Work(
         sid,
-        stream_tabs(catalog),
+        published_tabs(conn, catalog, sid),
         read_meta_state(conn).revision,
         now,
         head,
@@ -269,18 +289,151 @@ def _work(
 def dependency_work(request: Request, response: Response, stream: str | None = None) -> Work:
     """Cross-check visible SPEC gaps against each published target in one read snapshot."""
     runtime = request.app.state.lookout
-    catalog, _ = runtime.current_snapshot()
+    catalog = runtime.current_catalog()
     branch = resolve_stream(catalog, stream)
     response.headers.update(_NO_STORE)
     with runtime.reader() as conn, read_tx(conn):
         return _work(conn, catalog, branch, runtime.clock())
 
 
+_PAGE = 25
+
+
+class _Review(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    stream: str | None = None
+    view: Literal["review", "missing", "conflicts", "unverified", "all"] | None = None
+    q: str = Field(default="", max_length=256)
+    source: str = Field(default="", max_length=512)
+    family: Literal["rust", "other"] | None = None
+    provider: str = Field(default="", max_length=512)
+    group: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    page: int = Field(default=1, ge=1)
+
+    @property
+    def lane(self) -> str:
+        return self.view or ("all" if self.q or self.source else "review")
+
+    @model_validator(mode="after")
+    def check_selection(self) -> Self:
+        if self.family and self.lane != "missing":
+            raise ValueError("Family filters apply only to missing providers")
+        if self.provider and self.lane != "unverified":
+            raise ValueError("Provider filters apply only to unverified versions")
+        return self
+
+    def link(self, **changes: str | int | None) -> str:
+        values = self.model_dump(exclude_defaults=True, exclude={"page"})
+        if "view" in changes:
+            for key in ("family", "provider", "group"):
+                values.pop(key, None)
+        values.update(changes)
+        return "/dependencies?" + urlencode({k: v for k, v in values.items() if v is not None})
+
+
+def _sole_provider(site: Site) -> str | None:
+    hit = site.evidence
+    if hit.status == "name_only" and not hit.truncated and len(hit.providers) == 1:
+        return hit.providers[0]
+    return None
+
+
+def _contains(site: Site, term: str) -> bool:
+    hit = site.evidence
+    return any(
+        term in name.casefold()
+        for name in (site.package, *hit.owners, *hit.providers, *hit.provider_sources)
+        if name
+    )
+
+
+def _filter_sites(
+    groups: list[Question], matches: Callable[[Site], bool], capability: str = ""
+) -> list[Question]:
+    result: list[Question] = []
+    for group in groups:
+        if capability and capability in group.capability.casefold():
+            result.append(group)
+        elif sites := [s for s in group.sites if matches(s)]:
+            # A hit in one requester must not pull unrelated packages into the result.
+            result.append(replace(group, sites=sites, packages=len({s.package for s in sites})))
+    return result
+
+
+def _search(groups: list[Question], params: _Review) -> list[Question]:
+    if params.source:
+        groups = _filter_sites(groups, lambda s: s.package == params.source)
+    if term := params.q.casefold():
+        groups = _filter_sites(groups, lambda s: _contains(s, term), term)
+    return groups
+
+
+def _navigation(groups: list[Question]) -> Counter[str]:
+    counts = Counter(g.lane for g in groups)
+    counts["all"] = len(groups)
+    counts["review"] = sum(g.priority for g in groups)
+    counts["rust"] = sum(g.lane == "missing" and g.rust for g in groups)
+    return counts
+
+
+def _select(groups: list[Question], params: _Review) -> list[Question]:
+    if params.lane == "review":
+        return [g for g in groups if g.priority]
+    if params.lane == "all":
+        return groups
+    selected = [g for g in groups if g.lane == params.lane]
+    if params.lane == "missing":
+        if params.family:
+            return [g for g in selected if g.rust == (params.family == "rust")]
+        # Preserve build priority without burying non-crate runtime gaps under feature RPMs.
+        selected.sort(key=lambda g: (not g.priority, g.rust))
+    if params.provider:
+        return _filter_sites(selected, lambda s: _sole_provider(s) == params.provider)
+    return selected
+
+
+def _window(size: int, number: int) -> tuple[int, int, slice]:
+    pages = max(1, (size + _PAGE - 1) // _PAGE)
+    page = min(number, pages)
+    return page, pages, slice((page - 1) * _PAGE, page * _PAGE)
+
+
 @router.get("/dependencies", include_in_schema=False)
-def dependency_page(request: Request, response: Response, stream: str | None = None) -> Response:
-    view = dependency_work(request, response, stream)
+def dependency_page(
+    request: Request, response: Response, params: Annotated[_Review, Query()]
+) -> Response:
+    view = dependency_work(request, response, params.stream)
+    params = params.model_copy(update={"stream": view.stream_id})
+    groups = _search(view.groups, params)
+    selected = _select(groups, params)
+    providers: list[tuple[str, int]] = []
+    if params.lane == "unverified" and not params.provider:
+        providers = Counter(
+            name for g in selected for site in g.sites if (name := _sole_provider(site))
+        ).most_common(3)
+    # Page the requester list separately: one common capability can span hundreds of RPMs.
+    items: list[tuple[Question, list[tuple[EvidenceKey, list[str]]], int]]
+    back = None
+    if params.group:
+        index = next((i for i, g in enumerate(selected) if g.key == params.group), None)
+        if index is None:
+            raise HTTPException(404, "Dependency group no longer in this selection")
+        back = params.link(group=None, page=index // _PAGE + 1) + "#g-" + params.group
+        group = selected[index]
+        rows = group.by_package()
+        page, pages, window = _window(len(rows), params.page)
+        items = [(group, rows[window], len(rows))]
+    else:
+        page, pages, window = _window(len(selected), params.page)
+        items = []
+        for group in selected[window]:
+            rows = group.by_package()
+            items.append((group, rows[:2], len(rows)))
     html = request.app.state.lookout.jinja.get_template("dependencies.html").render(
-        view=view, theme=resolve_theme(request)
+        view=view, theme=resolve_theme(request), params=params, counts=_navigation(groups),
+        sources=len({s.package for g in selected for s in g.sites}),
+        providers=providers, total=len(selected), items=items,
+        page=page, pages=pages, back=back,
     )
     return HTMLResponse(html, headers=_NO_STORE)
 
@@ -291,7 +444,7 @@ def resolve_source(
 ) -> Response:
     """Resolve on click only. An RPM name is neither a directory key nor a global alias."""
     runtime = request.app.state.lookout
-    catalog, _ = runtime.current_snapshot()
+    catalog = runtime.current_catalog()
     branch = resolve_stream(catalog, stream)
     requested = set(target)
     if not requested or not requested <= branch.targets.keys():

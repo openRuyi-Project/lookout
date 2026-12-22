@@ -85,13 +85,12 @@ Use absolute paths in service deployments.
 | `listen_port` | `int` | `8080` | TCP port in `1..65535`. |
 | `hot_catalog_dir` | `str` | `None` | Optional directory path for hot-reloaded base catalogs. |
 | `enabled_streams` | `list[str]` | `None` (all) | Non-empty list of active stream IDs, deduplicated in order. |
-| `rule_repo_url` | `str \| false` | `"https://github.com/openRuyi-Project/lookout"` | GitHub-style HTTP(S) repository root including owner and repository, or `false` to omit external links. |
 | `github_token_file` | `str` | `None` | Path to a `0400` or `0600` regular file containing the GitHub token. |
-| `nvd_api_key_file` | `str` | `None` | Path to a `0400` or `0600` regular file containing the NVD API key. |
 
 Never write plaintext credentials in `lookout.toml`.
-Inline `github_token` and `nvd_api_key` keys fail validation.
-Store each secret in a separate regular UTF-8 file owned by the service user with POSIX mode `0400` or `0600`.
+Use `github_token_file`, not an inline token. NVD requests are anonymous;
+remove any `nvd_api_key_file` setting before upgrading. Unknown runtime keys
+are rejected before opening credential files.
 
 ### Independent Overlay Tasks and Merge Rules
 
@@ -127,7 +126,7 @@ Each overlay section follows specific merge granularity:
 | Change Category | Fields / Inputs | Effect on `catalog_digest` | Runtime Effect on Reload |
 | :--- | :--- | :--- | :--- |
 | **Catalog rules** | Stream fields, target order, `enabled_streams`, `hot_catalog_dir`, `__config__`, tracks, `compare`, `watch`, `track_label`, `monitors`, diverging `branches` | Changes | Refreshes active catalog rules immediately on reload and reports affected packages. |
-| **Secrets, UI links, and commentary** | Rotated `*_file` secret contents, `rule_repo_url`, `notes` (shared or per-branch), TOML comments, key order | Unchanged | Refreshes credentials, rule contribution URLs, and commentary on the configuration snapshot immediately. |
+| **Secrets and commentary** | Rotated `*_file` secret contents, `notes` (shared or per-branch), TOML comments, key order | Unchanged | Refreshes credentials and commentary on the configuration snapshot immediately. |
 | **Process bindings** | `listen_host`, `listen_port`, `db_path`, `data_dir` | Unchanged | Updates snapshot values only. Restart the service to rebind sockets or reopen storage paths. |
 
 The Web reader checks the three local catalog files on each request. If the
@@ -190,7 +189,7 @@ lookout serve --catalog-dir catalog/openruyi --overlay /etc/lookout/lookout.toml
 * `serve` uses one Uvicorn worker. `--host` and `--port` override the runtime
   settings for that process only. An unavailable database leaves `/healthz` live
   and `/readyz` unavailable. Each listing or detail request hot-reloads catalog
-  rules, `enabled_streams`, `hot_catalog_dir`, `notes`, and `rule_repo_url`
+  rules, `enabled_streams`, `hot_catalog_dir`, and `notes`
   without restarting; invalid overlay edits retain the last valid snapshot, and
   a corrupt `hot_catalog_dir` falls back to `--catalog-dir`. Restart `serve` to
   change `db_path`, `listen_host`, or `listen_port`.
@@ -290,25 +289,15 @@ independently with `monitors.upstream_requirements = false`.
   `catalog_digest`. Updating a mapping triggers local re-evaluation from cached
   release declarations without external HTTP requests.
 
-### Read and propose rules
+### Reading upstream evidence
 
-The detail page shows the effective host policy. The editable TOML instead
-uses the selected base declaration, including sibling branches but excluding
-host overrides. Replace the original entry and its branch sections. Do not
-append a duplicate key. If neither a rule nor a namesake track exists,
-only a matching SPEC with a corroborated PyPI or crates.io identity can
-produce an active suggestion. Other cases need manual provider confirmation.
-
-The editor targets `main` under `catalog/openruyi/`. The other link opens a
-prefilled issue, not a pull request. Lookout submits neither. The URL includes
-package and stream identifiers, revision, packaged version, SPEC commit,
-comparison state and the draft. Only enable links for a publishable base and a
-trusted destination. A draft URL over 4,096 bytes is omitted, not truncated.
-Set `rule_repo_url = false` to keep the snippet without external links.
-
-The stored comparison is historical when its bindings differ from the active
-rules. Run `collect` to refresh it. The detail validator also covers the
-public declaration, even when a host override hides a change from the collector.
+On a package detail page, the current tracking policy can differ from the
+last comparison. The JSON detail response separates `upstream_tracking`
+(effective settings for this stream) from `upstream_version` (recorded
+evidence). `upstream_tracking.pending_collection` marks a previous result
+when the comparison, series label, or active watches change. Run `collect`
+to refresh it. A label or watch change alone does not invalidate a candidate
+release. Notes are displayed but do not schedule a new collection.
 
 ## 4. Catalog Reference
 
@@ -358,6 +347,20 @@ Target lifecycle rules on an existing database:
 * **Auxiliary track (`"<package>@<channel>"`)**: Never binds automatically. A package must reference it via `compare` or `watch`.
 * **Track fields**: Requires `source` (`str`) plus scalar provider options. Base catalogs forbid `<track> = false`.
 
+For the Cargo sparse index, declare the project and the maintenance line:
+
+~~~toml
+rust-syn-3 = {source = "crates_index", cratesio = "syn", series = "3"}
+"rust-rkyv-0.8" = {source = "crates_index", cratesio = "rkyv", series = "0.8"}
+~~~
+
+A line is a positive major, a nonzero minor under 0, or an exact 0.0.patch.
+The loader compiles it to the same stable-release filter and build-suffix
+normalization as the long form, before hashing. Never mix this shorthand
+with a URL or custom selection options. A line is not a claim that another
+major is a suitable upgrade. The exact archive identity still includes build
+metadata for withdrawal checks. See [offline proposals](monitoring.md).
+
 The runner supports `anitya_stable`, `cpan`, `crates_index`, `cratesio`, `git`,
 `gitea`, `github`, `gitlab`, `go_proxy`, `jq`, `pypi` and `regex`. Explicit
 `url` and Git repository endpoints must use HTTPS without embedded credentials.
@@ -382,9 +385,26 @@ Omitted packages use default rules: compare against the same-named track, with n
 | `compare` | `str \| false` | `<package_name>` | Yes | Track ID for version comparison, or `false` to disable version comparison. `true` is rejected. |
 | `watch` | `list[str]` | `[]` | Yes | Independent upstream track IDs to observe. |
 | `track_label` | `str` | `None` | Yes | Trimmed label for the tracked release series. |
-| `monitors.<name>` | `table \| false` | `{}` | Yes | Non-empty table configures the monitor. `false` disables the monitor. Empty `{}` and `true` are rejected. |
+| `monitors.<name>` | `table \| false` | Omitted | Yes | Only the options and switches below are supported. |
 | `notes` | `str` | `None` | **No** | Maintainer commentary. Editing `notes` does not trigger re-collection. |
 | `branches.<stream_id>` | `table` | `{}` | Divergence only | One-level per-stream override accepting `compare`, `watch`, `track_label`, `monitors`, and `notes`. Nested `branches` is rejected. |
+
+A monitor table replaces one complete rule. It cannot borrow a missing field
+from a parent policy. Accepted forms:
+
+| Table | Fields |
+| :--- | :--- |
+| `rpm_spec` | `local_sources`: filenames to stage. An empty list clears inherited files; SPEC collection cannot be switched off. |
+| `security` | NVD: `vendor`, `product`, optional `part` (`a`, `h`, `o`). OSV: `ecosystem` (`PyPI`, `Go`, `crates.io`, `npm`, `GIT`) and `name`. Only GIT accepts `tag_prefix`. |
+| `eol` | `product` and integer `cycle_parts` (1–3). |
+| `upstream_requirements` | `current = true` opts Go or CPAN into checks even without a candidate. Alternatively, `go.include` lists 1–64 current components with `module`, `from_module` and `path`. |
+
+Use `false` on the **domain**: `requires`, `upstream_requirements`, `ecosystem_requires`,
+`security`, `eol`, `github`, `license`, `yanked` or `toolchain`. For example,
+`monitors.upstream_requirements = false` disables both PyPI and Go/CPAN requirements
+without disabling Go retractions. Omit the rule for normal scheduling.
+`current = false`, command names such as `registry`, and `monitors.upstream_version`
+are not switches.
 
 `compare` and `watch` operate independently:
 

@@ -7,10 +7,9 @@
 """Base catalog model, regular-file TOML reader, and unified catalog assembly."""
 
 import hashlib
-import json
 import stat
 import tomllib
-from collections.abc import KeysView, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -20,7 +19,6 @@ from lookout.config._common import (
     ConfigError,
     ScalarValue,
     canonical_digest,
-    canonical_json,
     is_table,
     require_table,
     validate_package_name,
@@ -50,19 +48,6 @@ CATALOG_FILENAMES = (*_REQUIRED_CATALOG_FILENAMES, _DEPENDENCIES_FILE)
 
 
 @dataclass(frozen=True, slots=True)
-class CatalogDeclarations:
-    """Public inputs before host overrides and branch inheritance."""
-
-    package_json: Mapping[str, str]
-    track_ids: KeysView[str]
-
-    def package(self, name: str) -> dict[str, Any] | None:
-        """Return a detached declaration, never a synthesized default."""
-        data = self.package_json.get(name)
-        return json.loads(data) if data is not None else None
-
-
-@dataclass(frozen=True, slots=True)
 class ResolvedCatalog:
     """Validated, deeply immutable snapshot of streams, package policies, and version tracks."""
 
@@ -71,7 +56,6 @@ class ResolvedCatalog:
     tracks: Mapping[str, VersionTrack]
     track_options: Mapping[str, ScalarValue]
     catalog_digest: str
-    declarations: CatalogDeclarations = field(repr=False, compare=False)
     dependencies: DependencyConfig = EMPTY_DEPENDENCIES
 
     def active_watches(self, policy: PackagePolicy) -> tuple[VersionTrack, ...]:
@@ -152,16 +136,6 @@ def parse_toml_bytes(raw_bytes: bytes, path: Path) -> dict[str, Any]:
         raise ConfigError(f"{path}: invalid TOML syntax: {err}") from err
 
 
-def render_catalog_entry(name: str, fields: Mapping[str, Any]) -> str:
-    """Keep the next top-level key outside this entry when pasting a draft."""
-    import tomlkit
-
-    table = tomlkit.inline_table()
-    for key, value in fields.items():
-        table[key] = value
-    return tomlkit.dumps({name: table}).strip()
-
-
 def _check_declared_tracks(
     pkg_name: str,
     policy: PackagePolicy,
@@ -226,7 +200,6 @@ def assemble_resolved_catalog(
     tracks: Mapping[str, VersionTrack],
     track_options: Mapping[str, ScalarValue],
     *,
-    declarations: CatalogDeclarations | None = None,
     dependencies: DependencyConfig = EMPTY_DEPENDENCIES,
 ) -> ResolvedCatalog:
     """Compute the top-level catalog digest and wrap entity mappings in read-only views.
@@ -248,7 +221,6 @@ def assemble_resolved_catalog(
         tracks=_read_only_view(tracks),
         track_options=_read_only_view(track_options),
         catalog_digest=catalog_digest,
-        declarations=declarations or CatalogDeclarations(MappingProxyType({}), tracks.keys()),
         dependencies=dependencies,
     )
 
@@ -272,17 +244,12 @@ def decode_base_catalog(
     packages = parse_packages(raw_packages, packages_source)
     dependencies = parse_dependencies(raw_dependencies, dependencies_source)
     validate_declared_policies(packages, raw_packages, streams, tracks, packages_source)
-    declarations = CatalogDeclarations(
-        MappingProxyType({k: canonical_json(v) for k, v in raw_packages.items()}),
-        tracks.keys(),
-    )
     return BaseCatalog(
         catalog=assemble_resolved_catalog(
             streams,
             packages,
             tracks,
             track_options,
-            declarations=declarations,
             dependencies=dependencies,
         ),
         raw_streams=_read_only_view(raw_streams),
@@ -354,7 +321,6 @@ def apply_overlay(
         packages,
         tracks,
         track_options,
-        declarations=cat.declarations,
         dependencies=dependencies,
     )
 

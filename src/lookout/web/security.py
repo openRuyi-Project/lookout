@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from lookout.domains.monitoring.kev import FeedState, KevEntry, read_kev
 from lookout.kernel import read_meta_state, read_published_head, read_tx
 from lookout.web.detail import SECURITY_MESSAGES, SecurityRow, SecurityState, security_rows
-from lookout.web.listing import StreamTab, stream_tabs
+from lookout.web.listing import StreamTab, published_tabs, stream_tabs
 from lookout.web.packages import resolve_stream, resolve_theme
 
 router = APIRouter()
@@ -60,6 +60,10 @@ class _Snapshot:
     sampled_at: int
     git_head_commit: str | None
     feed_state: FeedState
+
+    @property
+    def inventory_published(self) -> bool:
+        return self.git_head_commit is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,7 +125,7 @@ def _priority(row: SecurityRow) -> tuple[bool, int, int, str]:
 
 def _coverage(request: Request, params: SecurityFilter) -> Coverage:
     runtime = request.app.state.lookout
-    catalog, _ = runtime.current_snapshot()
+    catalog = runtime.current_catalog()
     stream = resolve_stream(catalog, params.stream)
     sid = stream.stream_id
     with runtime.reader() as conn, read_tx(conn):
@@ -131,11 +135,12 @@ def _coverage(request: Request, params: SecurityFilter) -> Coverage:
             raise HTTPException(503, "No SPEC inventory published for the active catalog")
         ts = runtime.clock()
         feed = read_kev(conn, ts)
+        tabs = published_tabs(conn, catalog, sid)
         rows = list(security_rows(conn, catalog, sid, ts, feed))
     counts = Counter(r.review.state for r in rows)
     items = sorted((r for r in rows if _include(r, params.state)), key=_priority)
     return Coverage(
-        sid, stream.display_name, stream_tabs(catalog), meta.revision, ts, head, feed.state,
+        sid, stream.display_name, tabs, meta.revision, ts, head, feed.state,
         len(rows), {s: counts[s] for s in SECURITY_MESSAGES}, sum(not r.recorded for r in rows),
         counts["advisory"] + counts["no_match"], sum(bool(r.kev_ids) for r in rows),
         sum(map(_unverified, rows)), len(items), items,
@@ -144,7 +149,7 @@ def _coverage(request: Request, params: SecurityFilter) -> Coverage:
 
 def _bulletin(request: Request, params: EventFilter) -> Bulletin:
     runtime = request.app.state.lookout
-    catalog, _ = runtime.current_snapshot()
+    catalog = runtime.current_catalog()
     stream = resolve_stream(catalog, params.stream)
     sid = stream.stream_id
     by_cve: dict[str, list[str]] = defaultdict(list)
@@ -213,12 +218,21 @@ def _html(
     pages = max(1, (view.selected + _PAGE - 1) // _PAGE)
     page = min(params.page, pages)
     start = (page - 1) * _PAGE
-    query = params.model_dump(exclude_none=True, exclude={"page"})
-    query["stream"] = view.stream_id
+    # Switching streams preserves the question, not the old inventory's page number.
+    filters = params.model_dump(exclude_none=True, exclude={"stream", "page"})
+    query = "?" + urlencode({"stream": view.stream_id, **filters})
+    items = view.items[start:start + _PAGE]
+    # Never remove unmatched CISA events. A local lead may be many pages back.
+    leads = [
+        (i // _PAGE + 1, event.entry.cve_id)
+        for i, event in enumerate(view.items) if event.packages
+    ] if isinstance(view, Bulletin) else []
     template = request.app.state.lookout.jinja.get_template("security.html")
     html = template.render(
-        view=view, page=page, pages=pages, path=path, query="?" + urlencode(query),
-        params=params, items=view.items[start:start + _PAGE], labels=SECURITY_MESSAGES,
+        view=view, page=page, pages=pages, path=path, query=query,
+        params=params, filters=urlencode(filters), items=items, first=start + 1,
+        last=start + len(items), leads=leads, show_leads=any(p == page for p, _ in leads),
+        labels=SECURITY_MESSAGES,
         order=_ORDER, theme=resolve_theme(request),
     )
     return HTMLResponse(html, headers=_NO_STORE)

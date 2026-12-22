@@ -7,10 +7,13 @@
 """Review queues contain actions, not collection failures or obsolete candidate evidence."""
 
 import json
+import re
 from contextlib import closing
 from dataclasses import replace
+from html import unescape
 from pathlib import Path
 from shutil import copytree
+from unittest.mock import patch
 
 import httpx2
 from fastapi.testclient import TestClient
@@ -415,6 +418,8 @@ def test_clean_query_revalidation_and_failed_attempt_are_distinct(tmp_path: Path
         )
         assert record(failure) == "failed"
         assert "No recorded query" in client.get(_PATH).text
+        missing = client.get("/api/v1/security?state=missing").raise_for_status().json()
+        assert missing["counts"]["failed"] == 1 and not missing["selected"]
         now = 120
         assert record(result("unknown", None)) == "unknown"  # check_state is ok.
         assert record(result("no_match", None)) == "unknown"
@@ -558,11 +563,15 @@ def test_feed_before_inventory_then_independent_expiry(tmp_path: Path) -> None:
     with closing(open_writer(db)) as writer, TestClient(app) as client:
         sync_catalog_streams(writer, catalog)
         assert client.get(feed).json()["feed_state"] == "missing"
+        assert "No usable catalog" in client.get("/kev").raise_for_status().text
         assert client.get(daily).status_code == 503
         commit_upstream_evidence(writer, [_feed()], now=110)
         events = client.get(feed + "?since=2026-12-16").raise_for_status().json()
         assert events["selected"] == 1 and events["items"][0]["packages"] is None
         assert events["items"][0]["entry"]["cve_id"] == "CVE-2026-5678"
+        pending = client.get("/kev?since=2026-12-16").raise_for_status().text
+        assert "/kev?stream=2027&amp;since=2026-12-16" in pending
+        assert "Not compared" in pending and "No matching CVE" not in pending
         for bad in ("2026-02-30", "1704067200"):
             assert client.get(feed + "?since=" + bad).status_code == 422
         signal = _signal("security", "advisory")
@@ -592,9 +601,25 @@ def test_feed_before_inventory_then_independent_expiry(tmp_path: Path) -> None:
         # A bookmarked page may disappear when coverage changes between requests.
         for path in ("/kev?since=2026-12-16", "/security?state=kev"):
             assert client.get(path + "&page=2").text == client.get(path).raise_for_status().text
-        assert "CVE-2026-5678" in client.get("/kev").raise_for_status().text
-        assert "&lt;source&gt;" in client.get("/kev").text
-        assert "#monitor-security" in client.get("/security").raise_for_status().text
+        additions = client.get("/kev").raise_for_status().text
+        assert "CVE-2026-5678" in additions and "&lt;source&gt;" in additions
+        assert "Linked additions: 1" in additions
+        page = client.get("/security?state=kev").raise_for_status().text
+        assert "CVE-2026-1234" in page and "#monitor-security" in page
+        assert "1 / 2 packages with current results" in page
+        assert "/api/v1/security?stream=creek&amp;state=kev" in page
+        # The newest addition has no local match. Reach the older lead without
+        # filtering away unmatched events or dropping the date on the return trip.
+        with patch("lookout.web.security._PAGE", 1):
+            start = client.get("/kev?since=2026-12-15").raise_for_status().text
+            jump = "/kev?stream=creek&amp;since=2026-12-15&amp;page=2#CVE-2026-1234"
+            assert jump in start and "CVE-2026-5678" in start
+            linked = client.get(unescape(jump)).raise_for_status().text
+            assert 'id="CVE-2026-1234"' in linked
+            href = re.search(r'href="(/packages/demo[^"]+#monitor-security)"', linked)
+            assert href
+            back = client.get(unescape(href[1])).raise_for_status().text
+            assert re.search(r'href="/kev\?[^"]*since=2026-12-15[^"]*page=2', back)
         assert client.get(daily + "?state=safe").status_code == 422
         detail = client.get(_API)
         assert detail.json()["monitoring"]["security"]["kev_ids"] == ["CVE-2026-1234"]
@@ -605,6 +630,10 @@ def test_feed_before_inventory_then_independent_expiry(tmp_path: Path) -> None:
         assert client.get("/api/v1/worklist?action=kev").json()["total"] == 0
         assert client.get(daily + "?state=unverified").json()["selected"] == 1
         assert client.get(feed).json()["feed_state"] == "stale"
+        historical = client.get("/kev").raise_for_status().text
+        assert "Not compared" in historical and "No matching CVE" not in historical
+        page = client.get("/security?state=kev").raise_for_status().text
+        assert "KEV comparison unavailable" in page and "No packages" not in page
         now = 170
         commit_upstream_evidence(writer, [_feed()], now=now)
         stale = client.get(feed).json()

@@ -11,8 +11,8 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, cast
-from urllib.parse import quote, urlencode
+from typing import Annotated, Any, Literal, cast
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
@@ -44,6 +44,7 @@ from lookout.web.detail import (
     PackageDetailView,
     dependency_lines,
     detail_snapshot,
+    gap_review,
     release_comparison,
     reviewed_item,
     worklist_monitoring,
@@ -54,6 +55,7 @@ from lookout.web.listing import (
     PackageListItem,
     PackageListView,
     build_groups,
+    facet_title,
     listing_controls,
     listing_snapshot,
     listing_targets,
@@ -75,6 +77,18 @@ def _spec_versions_diverge(fact: SpecFact) -> bool:
 
 def detail_href(package_name: str, query: str) -> str:
     return f"/packages/{quote(package_name, safe='')}{query}"
+
+
+def review_query(stream: str, path: str, query: str, page: int) -> str:
+    # Pass the report identity and selection, never a user-controlled return URL.
+    options = dict(parse_qsl(urlsplit(query).query))
+    options.pop("stream", None)
+    if page > 1:
+        options["page"] = str(page)
+    args = {"stream": stream, "via": path.removeprefix("/")}
+    if options:
+        args["context"] = urlencode(options)
+    return "?" + urlencode(args)
 
 
 def _domain_label(key: str) -> str:
@@ -99,10 +113,12 @@ def create_jinja_env() -> Environment:
         buildroot_bound=is_buildroot_bound, indexable_unknown=indexable_unknown
     )
     filters["dependency_lines"] = dependency_lines
+    filters["gap_review"] = gap_review
     filters["release_comparison"] = release_comparison
     filters["utc_clock"] = _utc_clock
     filters["github_link"] = github_link
     filters["advisory_link"] = is_advisory_url
+    filters["facet_title"] = facet_title
     filters["domain_label"] = _domain_label
     filters["review_signals"] = review_signals
     filters["build_groups"] = build_groups
@@ -111,7 +127,9 @@ def create_jinja_env() -> Environment:
     filters["upstream_requirements_status"] = describe_upstream_requirements_state
     filters["version_status"] = describe_version_state
     filters["spec_versions_diverge"] = _spec_versions_diverge
-    cast(dict[str, Any], env.globals).update(detail_href=detail_href, summary_only=False)
+    cast(dict[str, Any], env.globals).update(
+        detail_href=detail_href, review_query=review_query, summary_only=False
+    )
     return env
 
 
@@ -161,6 +179,22 @@ class ListingParams(BaseModel):
         return "?" + urlencode(self.model_dump(exclude_defaults=True), doseq=True)
 
 
+class _DetailParams(ListingParams):
+    via: Literal["packages", "security", "kev", "dependencies", "status"] | None = None
+    context: str = Field(default="", max_length=8192)
+
+    def back(self, detail: PackageDetailView) -> tuple[str, str] | None:
+        if self.via in (None, "packages"):
+            return None
+        if self.via in ("dependencies", "security") and not detail.inventory_published:
+            return None
+        labels = {"security": "Security", "kev": "KEV", "dependencies": "Dependencies",
+                  "status": "Collection"}
+        fields = dict(parse_qsl(self.context))
+        fields["stream"] = detail.stream_id
+        return labels[self.via], f"/{self.via}?" + urlencode(fields)
+
+
 def _reviewed_items(
     conn: sqlite3.Connection, catalog: ResolvedCatalog, stream_id: str, now: int,
     items: tuple[PackageListItem, ...],
@@ -190,7 +224,7 @@ def _listing(
     request: Request, params: ListingParams, representation: str, theme: str = ""
 ) -> tuple[str, PackageListView | None]:
     state = request.app.state.lookout
-    catalog, _ = state.current_snapshot()
+    catalog = state.current_catalog()
     stream = resolve_stream(catalog, params.stream)
     query = params.package_query(stream.stream_id)
     with state.reader() as conn, read_tx(conn):
@@ -218,7 +252,7 @@ def _detail(
     if not PACKAGE_NAME_RE.fullmatch(name):
         raise QueryError("invalid package name parameter")
     state = request.app.state.lookout
-    catalog, rule_repo_url = state.current_snapshot()
+    catalog = state.current_catalog()
     selected = resolve_stream(catalog, stream)
     with state.reader() as conn:
         return detail_snapshot(
@@ -230,7 +264,6 @@ def _detail(
             theme=theme,
             if_none_match=request.headers.get("If-None-Match"),
             ts=state.clock(),
-            rule_repo_url=rule_repo_url,
         )
 
 
@@ -245,7 +278,7 @@ _CACHE_RESPONSES: dict[int | str, dict[str, object]] = {304: {"description": "No
 @router.get("/", response_class=HTMLResponse, include_in_schema=False, responses=_CACHE_RESPONSES)
 def list_packages_html(request: Request, params: Annotated[ListingParams, Query()]) -> Response:
     theme = resolve_theme(request)
-    etag, view = _listing(request, params, "matrix-page-v11", theme)
+    etag, view = _listing(request, params, "matrix-page-v14", theme)
     headers = _headers(etag, _HTML_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -273,7 +306,7 @@ def list_packages_api(
     request: Request, response: Response, params: Annotated[ListingParams, Query()]
 ) -> PackageListView | Response:
     """Return the package listing and disjunctive facet counts."""
-    etag, view = _listing(request, params, "json-matrix-v4")
+    etag, view = _listing(request, params, "json-matrix-v5")
     headers = _headers(etag, _JSON_VARY)
     if view is None:
         return Response(status_code=304, headers=headers)
@@ -288,19 +321,24 @@ def list_packages_api(
     responses=_CACHE_RESPONSES,
 )
 def get_package_detail_html(
-    name: str, request: Request, params: Annotated[ListingParams, Query()]
+    name: str, request: Request, params: Annotated[_DetailParams, Query()]
 ) -> Response:
     theme = resolve_theme(request)
-    # Carry only listing parameters, never a caller-supplied return URL.
-    listing = params.query()
-    etag, detail = _detail(request, name, params.stream, f"dossier-v11:{listing}", theme)
+    if params.context and params.via in (None, "packages"):
+        raise QueryError("Missing report for this selection")
+    etag, detail = _detail(request, name, params.stream, f"dossier-v15:{params.query()}", theme)
     headers = _headers(etag, _HTML_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
+    listing = params.model_copy(update={"via": None, "context": ""})
+    if params.action and not detail.inventory_published:
+        listing = listing.model_copy(update={"action": None})
     html = request.app.state.lookout.jinja.get_template("package_detail.html").render(
         detail=detail,
         theme=theme,
-        listing_href="/" + listing,
+        listing_href="/" + listing.query(),
+        report_back=params.back(detail),
+        focus_row=params.via == "packages" and listing.action == params.action,
     )
     return HTMLResponse(html, headers=headers)
 
@@ -310,7 +348,7 @@ def get_package_detail_api(
     name: str, request: Request, response: Response, stream: str | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
-    etag, detail = _detail(request, name, stream, "json-detail-v9")
+    etag, detail = _detail(request, name, stream, "json-detail-v11")
     headers = _headers(etag, _JSON_VARY)
     if detail is None:
         return Response(status_code=304, headers=headers)
@@ -350,7 +388,7 @@ def export_worklist(
 ) -> Worklist:
     """Download every match, ignoring pagination. Refuse unpublished or oversized selections."""
     state = request.app.state.lookout
-    catalog, _ = state.current_snapshot()
+    catalog = state.current_catalog()
     stream = resolve_stream(catalog, params.stream)
     query = params.package_query(stream.stream_id)
     with state.reader() as conn, read_tx(conn):

@@ -41,6 +41,7 @@ class _ManagerSnapshot:
     overlay_bytes: bytes | None
     current: ResolvedCatalog
     settings: RuntimeSettings
+    removed_tracks: frozenset[str]
 
 
 def atomic_write_bytes(target: Path, data: bytes, *, mode: int = _PUBLIC_FILE_MODE) -> None:
@@ -169,6 +170,11 @@ class CatalogManager:
         """Return the active host runtime settings."""
         return self._snapshot.settings
 
+    @property
+    def removed_tracks(self) -> frozenset[str]:
+        """Explicit removals, even if a track was already absent from the base."""
+        return self._snapshot.removed_tracks
+
     def _build_snapshot(self, *, previous: _ManagerSnapshot | None) -> _ManagerSnapshot:
         overlay_bytes: bytes | None = None
         overlay_raw: Mapping[str, Any] = {}
@@ -205,22 +211,24 @@ class CatalogManager:
             overlay_bytes=overlay_bytes,
             current=current,
             settings=settings,
+            removed_tracks=frozenset(
+                k for k, v in overlay_raw.get("versions", {}).items() if v is False
+            ),
         )
 
-    def _refresh_locked(self) -> _ManagerSnapshot:
+    def _refresh_locked(self) -> ResolvedCatalog:
         try:
             self._snapshot = self._build_snapshot(previous=self._snapshot)
         except (ConfigError, OSError) as err:
             _LOGGER.warning(
                 "Catalog hot reload failed; retaining last known-good snapshot: %s", err
             )
-        return self._snapshot
+        return self._snapshot.current
 
-    def reload_snapshot(self) -> tuple[ResolvedCatalog, RuntimeSettings]:
+    def reload_catalog(self) -> ResolvedCatalog:
         """Reload for a reader without computing a collector's scheduling diff."""
         with self._lock:
-            snap = self._refresh_locked()
-            return snap.current, snap.settings
+            return self._refresh_locked()
 
     def reload_if_changed(self) -> tuple[bool, set[str]]:
         """Reload configuration and report catalog changes.
@@ -234,7 +242,7 @@ class CatalogManager:
         """
         with self._lock:
             prev = self._snapshot.current
-            current = self._refresh_locked().current
+            current = self._refresh_locked()
         if current.catalog_digest == prev.catalog_digest:
             return False, set()
         return True, _diff_affected_packages(prev, current)

@@ -694,5 +694,5 @@ def test_upgrade_history_tracks_comparison_not_auxiliary_rules(
     reloaded = replace(cat, packages={policy.package_name: PackageRules(policy)})
     with TestClient(create_app(db_path=db, catalog=reloaded, clock=lambda: 205)) as web:
         data = web.get("/api/v1/packages/python-demo").raise_for_status().json()
-        assert data["rule_proposal"]["pending_collection"]
+        assert data["upstream_tracking"]["pending_collection"]
         assert data["upstream_requirements_historical"] is historical
