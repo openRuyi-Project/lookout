@@ -134,7 +134,7 @@ def test_track_owns_the_options_it_fingerprints() -> None:
         VersionTrack("a", "pypi", {"pypi": "a"}, series="1")
 
 
-def test_crate_series_is_only_a_shorthand_for_the_same_probe() -> None:
+def test_crate_series_does_not_borrow_a_custom_selectors_verdict() -> None:
     tracks, _ = parse_versions({
         "short": {"source": "crates_index", "cratesio": "syn", "series": "2"},
         "long": {
@@ -143,8 +143,8 @@ def test_crate_series_is_only_a_shorthand_for_the_same_probe() -> None:
             "from_pattern": "[+].*$", "to_pattern": "",
         },
     }, "versions")
-    assert tracks["short"].options == tracks["long"].options
-    assert tracks["short"].fingerprint == tracks["long"].fingerprint
+    assert tracks["short"].series == "2" and tracks["long"].series is None
+    assert tracks["short"].fingerprint != tracks["long"].fingerprint
 
 
 @pytest.mark.parametrize("change", [

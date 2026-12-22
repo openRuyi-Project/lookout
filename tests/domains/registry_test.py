@@ -275,6 +275,24 @@ def test_release_review_is_not_an_upgrade(
         assert not fact.details
 
 
+@pytest.mark.parametrize("withdrawn", [True, False, None, 1])
+def test_only_confirmed_withdrawal_disambiguates_an_upgrade(withdrawn: object) -> None:
+    fetch = Responses()
+    fetch[_INDEX] = _index("2.0.1+a") + b"\n" + json.dumps(
+        {"name": "syn", "vers": "2.0.1+b", "yanked": withdrawn}
+    ).encode()
+    fetch[_API] = json.dumps({"versions": [
+        {"crate": "syn", "num": "2.0.0", "license": "MIT", "yanked": True},
+        {"crate": "syn", "num": "2.0.1+a", "license": "ISC", "yanked": False},
+        {"crate": "syn", "num": "2.0.1+b", "license": "MIT", "yanked": withdrawn},
+    ]}).encode()
+    assert _states(_RUST, fetch) == {
+        "yanked": "yanked",
+        "toolchain": "blocked" if withdrawn is True else "unknown",
+        "license": "changed" if withdrawn is True else "unknown",
+    }
+
+
 @pytest.mark.parametrize("other", ["2.0.1+b", "2.0.1"])
 def test_ambiguous_sibling_hides_only_review(other: str) -> None:
     fetch = Responses()

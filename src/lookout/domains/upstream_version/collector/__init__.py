@@ -20,7 +20,6 @@ from lookout.config import (
     VersionTrack,
     canonical_digest,
 )
-from lookout.config.versions import crate_series
 from lookout.domains.monitoring.models import resource_key
 from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SourceIdentity, current_source_identity
 from lookout.domains.upstream_version.collector._nvchecker import (
@@ -34,12 +33,12 @@ from lookout.domains.upstream_version.models import (
     TrackProbeEvidence,
     WatchedTrackFact,
     active_crate_releases,
+    crate_series_heads,
     decode_track_probe_evidence,
     encode_track_probe_evidence,
     encode_upstream_version_fact,
     evaluate_package_version,
     resolve_plugin_request_url,
-    semver_sort_key,
 )
 from lookout.kernel import (
     ObservationWrite,
@@ -272,17 +271,8 @@ def _series_heads(payload: str) -> tuple[str, dict[str, str]]:
     document = json.loads(payload)
     if not isinstance(document, str):
         raise ValueError("Expected a Cargo index")
-    heads: dict[str, str] = {}
     project, releases = active_crate_releases(document)
-    for release in releases:
-        # The index decoder already proved SemVer. A hyphen inside +build is not a preview.
-        base = release.partition("+")[0]
-        if "-" in base:
-            continue
-        line = crate_series(base)
-        if line not in heads or semver_sort_key(base) > semver_sort_key(heads[line]):
-            heads[line] = base
-    return project, heads
+    return project, crate_series_heads(releases)
 
 
 def _due_indexes(

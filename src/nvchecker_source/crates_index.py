@@ -4,7 +4,7 @@
 #
 # SPDX-License-Identifier: MulanPSL-2.0
 
-"""Non-yanked versions from the Cargo sparse index; selection stays in nvchecker."""
+"""Share the Cargo index, not the chosen maintenance line."""
 
 from collections.abc import Mapping
 from typing import Any
@@ -17,6 +17,8 @@ from lookout.domains.upstream_version._plugin_api import (
 )
 from lookout.domains.upstream_version.models import (
     active_crate_releases,
+    ambiguous_crate_bases,
+    crate_series_heads,
     resolve_plugin_request_url,
 )
 
@@ -50,4 +52,11 @@ async def get_version(
     project, cached = await cache.get(url, _fetch_versions)
     if conf.get("cratesio", project) != project:
         raise_version_error("Cargo project mismatch")
+    if line := conf.get("series"):
+        if head := crate_series_heads(cached).get(line):
+            return [head]
+        raise_version_error("missing or ambiguous Cargo series head")
+    # An arbitrary selector has no declared maintenance line.
+    if ambiguous_crate_bases(cached):
+        raise_version_error("ambiguous Cargo release")
     return list(cached)

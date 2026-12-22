@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from hypothesis import given, settings
@@ -99,6 +99,8 @@ def test_nvchecker_output_preserves_track_types_and_overrides_file_paths(
     assert parsed.keys() == shipped_catalog.tracks.keys()
     for tid, track in shipped_catalog.tracks.items():
         expected = {"source": track.source, **track.options}
+        if track.series:
+            expected["series"] = track.series
         # Python dict equality would accept 1 in place of true.
         assert parsed[tid] == expected, tid
         for key, value in expected.items():
@@ -334,6 +336,21 @@ def test_decode_rejects_type_coercion_without_exposing_payload() -> None:
         decode_track_probe_evidence(raw)
     assert "sample" not in str(caught.value)
     assert caught.value.__context__ is None
+
+
+def test_shared_cargo_index_checks_each_winner_without_falling_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "nvchecker.api", SimpleNamespace(GetVersionError=RuntimeError))
+    releases = ("2.0.0", "2.1.0+a", "2.1.0+b", "1.0.0", "1.1.0+--abc")
+    cache = Mock(get=AsyncMock(return_value=("syn", releases)))
+    tracks = {
+        n: VersionTrack(n, "crates_index", {"cratesio": "syn"}, series=n) for n in ("1", "2")
+    }
+    config = tomllib.loads(render_nvchecker_toml(tracks, {}))
+    with pytest.raises(RuntimeError, match="ambiguous"):
+        asyncio.run(crates_index.get_version("2", config["2"], cache=cache))
+    assert asyncio.run(crates_index.get_version("1", config["1"], cache=cache)) == ["1.1.0"]
 
 
 def test_custom_nvchecker_source_plugins_contracts(monkeypatch: pytest.MonkeyPatch) -> None:

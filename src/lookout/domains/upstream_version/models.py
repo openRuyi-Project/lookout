@@ -8,6 +8,7 @@
 
 import json
 import re
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ from typing import Any, Final, Literal, cast, get_args
 from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 from lookout.config import PackagePolicy, VersionTrack
-from lookout.config.versions import CRATE_NAME, RELEASE_TRIPLE
+from lookout.config.versions import CRATE_NAME, RELEASE_TRIPLE, crate_series
 from lookout.domains.contract import decode_record, json_adapter
 from lookout.domains.rpm_spec.models import SourceIdentity, SpecFact, is_usable_rpm_version
 
@@ -308,12 +309,16 @@ def cargo_index(document: bytes | str, project: str | None) -> dict[str, dict[st
 
 
 def active_crate_versions(versions: Mapping[str, Mapping[str, object]]) -> tuple[str, ...]:
-    """Cargo forbids duplicate versions even when only the build label differs."""
-    if len({v.partition("+")[0] for v in versions}) != len(versions):
-        raise ValueError("Ambiguous Cargo release")
+    """Keep exact non-withdrawn artifacts until the consumer has selected a release."""
     if any(type(row.get("yanked")) is not bool for row in versions.values()):
         raise ValueError("Unknown withdrawal status")
     return tuple(v for v, row in versions.items() if not row["yanked"])
+
+
+def ambiguous_crate_bases(active: Iterable[str]) -> set[str]:
+    """Historical indexes can contain multiple live builds at the same precedence."""
+    counts = Counter(v.partition("+")[0] for v in active)
+    return {base for base, count in counts.items() if count > 1}
 
 
 def active_crate_releases(
@@ -322,6 +327,23 @@ def active_crate_releases(
     versions = cargo_index(document, project)
     name = str(next(iter(versions.values()))["name"])
     return name, active_crate_versions(versions)
+
+
+def crate_series_heads(releases: tuple[str, ...]) -> dict[str, str]:
+    """Resolve stable Cargo lines identically for a borrowed index and a fresh probe."""
+    heads: dict[str, str] = {}
+    for release in releases:
+        # The index decoder already proved SemVer. A hyphen inside +build is not a preview.
+        base = release.partition("+")[0]
+        if "-" in base:
+            continue
+        line = crate_series(base)
+        if line not in heads or semver_sort_key(base) > semver_sort_key(heads[line]):
+            heads[line] = base
+    # Reject a tied winner, not the history. Dropping ties before max would
+    # silently promote an older release to "latest".
+    ambiguous = ambiguous_crate_bases(releases)
+    return {line: head for line, head in heads.items() if head not in ambiguous}
 
 
 def parse_semver(value: str | None) -> tuple[str, str | None] | None:

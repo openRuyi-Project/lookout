@@ -693,7 +693,7 @@ def test_cargo_lines_share_only_the_original_registry_lease(
 
 @pytest.mark.parametrize("index", [
     _cargo_index(fingerprint="different"),
-    _cargo_index(extra='\n{"name":"syn","vers":"2.0.0+other","yanked":false}'),
+    _cargo_index(extra='\n{"name":"syn","vers":"2.0.0+other","yanked":0}'),
     _cargo_index(extra='\n{"name":"syn","vers":"invalid","yanked":false}'),
     _cargo_index(extra='\n{"name":"other","vers":"1.99.0","yanked":false}'),
     _cargo_index(extra='\n{"name":"syn","vers":"2.0.0","yanked":true}'),
@@ -709,6 +709,27 @@ def test_untrusted_index_falls_back_to_track_probes(
         report = collect_upstream_versions(db, catalog, runner, now=150)["creek"]
         assert report.probed_tracks == report.updated_packages == 2
         assert runner.calls == [("rust-syn-1", "rust-syn-2")]
+
+
+@pytest.mark.parametrize(("sibling", "withdrawn", "retry"), [
+    ("2.0.1+other", True, False),
+    ("1.9.0+other", False, False),  # Older than 1.10.0 in the same line.
+    ("2.0.1+other", False, True),   # A tied head cannot fall back to an older release.
+])
+def test_only_an_ambiguous_cargo_winner_needs_an_independent_probe(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path, sibling: str, withdrawn: bool, retry: bool,
+) -> None:
+    runner = FakeTrackRunner()
+    extra = '\n{"name":"syn","vers":"2.0.1","yanked":false}'
+    extra += "\n" + json.dumps({"name": "syn", "vers": sibling, "yanked": withdrawn})
+    with closing(open_writer(tmp_path / "index.sqlite3")) as db:
+        catalog = _cargo_inventory(db, fixture_catalog)
+        commit_upstream_evidence(db, [_cargo_index(extra=extra)], now=110)
+        report = collect_upstream_versions(db, catalog, runner, now=150)["creek"]
+        assert runner.calls == ([("rust-syn-2",)] if retry else [])
+        assert report.failed_packages == int(retry)
+        one = _read_version_fact(db, "creek", "rust-syn-1")
+        assert one and one.latest_version == "1.10.0"
 
 
 def test_cross_series_cache_is_refetched_and_cross_series_response_is_rejected(

@@ -355,13 +355,17 @@ rust-syn-3 = {source = "crates_index", cratesio = "syn", series = "3"}
 ~~~
 
 A line is a positive major, a nonzero minor under 0, or an exact 0.0.patch.
-The loader compiles it to the same stable-release filter and build-suffix
-normalization as the long form, before hashing. Never mix this shorthand
-with a URL or custom selection options. A line is not a claim that another
+The plugin and the registry cache use the same numeric SemVer selector.
+Never mix a declared line with a URL or custom selection options. A custom
+regex has no declared line: it cannot borrow a line's verdict and rejects
+indexes with ambiguous active builds. A line is not a claim that another
 major is a suitable upgrade. The exact archive identity still includes build
 metadata for withdrawal checks. The lowercased index path is not the crate
-name: spell it exactly as in the records. Cargo forbids duplicate versions
-that differ only in build metadata. Such an index cannot select a release.
+name: spell it exactly as in the records. Historical indexes can predate
+Cargo's build-metadata uniqueness rule. Select the highest non-yanked release
+on the requested line first. If it has multiple active builds, reject that
+selection rather than reporting an older version as latest. Exact duplicate
+rows, mixed projects and missing withdrawal flags still invalidate selection.
 See [Cargo index rules](https://doc.rust-lang.org/cargo/reference/registry-index.html)
 and [offline proposals](monitoring.md).
 

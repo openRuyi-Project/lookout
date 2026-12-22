@@ -20,6 +20,7 @@ from lookout.config.versions import CRATE_NAME, crate_series
 from lookout.domains.upstream_requirements.models import public_pypi_version
 from lookout.domains.upstream_version.models import (
     active_crate_versions,
+    ambiguous_crate_bases,
     cargo_index,
     crate_versions,
     parse_semver,
@@ -187,7 +188,11 @@ def _candidate(rows: dict[str, _Row], target: str) -> _Row:
     # Only the comparison may have stripped +build. Never guess between artifacts.
     if "+" in target:
         return rows.get(target, {})
-    matches = [row for v, row in rows.items() if v.partition("+")[0] == target]
+    # Missing withdrawal evidence must not break a tie in another build's favour.
+    matches = [
+        row for v, row in rows.items()
+        if v.partition("+")[0] == target and row.get("yanked") is not True
+    ]
     return matches[0] if len(matches) == 1 else {}
 
 
@@ -230,20 +235,16 @@ def _release_review(
     try:
         active = active_crate_versions(versions)
     except ValueError:
-        # Ambiguity elsewhere in the index does not invalidate an exact withdrawal.
         return ()
     latest, release = base, None
     for version in active:
         number, final, _ = semver_sort_key(version)
-        if not final:
-            continue
-        if not stable:
-            if number == base:
-                return (f"Release review: {version} is the stable release for this preview.",)
-        elif number > latest:
+        if final and (number > latest if stable else number == base):
             latest, release = number, version
-    if release is None:
+    if release is None or release.partition("+")[0] in ambiguous_crate_bases(active):
         return ()
+    if not stable:
+        return (f"Release review: {release} is the stable release for this preview.",)
     if crate_series(current.partition("+")[0]) != crate_series(release.partition("+")[0]):
         return (f"Release review: {release} is on a new Cargo line; consider a separate package.",)
     return (f"Release review: {release} is a newer stable release; check packaging policy.",)

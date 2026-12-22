@@ -36,7 +36,7 @@ class VersionTrack:
     track_id: str
     source: str
     options: Mapping[str, ScalarValue] = field(default_factory=dict[str, ScalarValue])
-    series: str | None = field(default=None, kw_only=True, compare=False)
+    series: str | None = field(default=None, kw_only=True)
     context: InitVar[str | None] = field(default=None, kw_only=True)
     fingerprint: str = field(init=False)
 
@@ -55,16 +55,17 @@ class VersionTrack:
             if self.series is not None and "series" in options:
                 raise ConfigError(f"{ctx}: duplicate series")
             line = require_trimmed_str(options.pop("series", self.series), f"{ctx}.series")
-            compiled = _series_options(options.get("cratesio"), line, ctx)
-            # dataclasses.replace passes the already compiled options back to the constructor.
-            if self.source != "crates_index" or not (
-                options.keys() == {"cratesio"} or self.series == line and options == compiled
-            ):
+            if self.source != "crates_index" or options.keys() != {"cratesio"}:
                 raise ConfigError(f"{ctx}: series requires only source='crates_index' and cratesio")
             object.__setattr__(self, "series", line)
-            options = compiled
+            identity = _series_identity(options["cratesio"], line, ctx)
+        elif self.source == "crates_index":
+            # Custom selectors do not prove a Cargo line, even if the regex looks similar.
+            identity = {**options, "series": None}
+        else:
+            identity = options
         object.__setattr__(self, "options", MappingProxyType(options))
-        fp = entity_fingerprint({"source": self.source, **options})
+        fp = entity_fingerprint({"source": self.source, **identity})
         object.__setattr__(self, "fingerprint", fp)
 
 
@@ -88,13 +89,14 @@ def crate_series(base: str) -> str:
     return f"0.{minor}" if minor != "0" else base
 
 
-def _series_options(project: object, series: str, context: str) -> dict[str, ScalarValue]:
+def _series_identity(project: object, series: str, context: str) -> dict[str, ScalarValue]:
     crate = require_trimmed_str(project, f"{context}.cratesio")
     if not CRATE_NAME.fullmatch(crate):
         raise ConfigError(f"{context}: invalid cratesio name")
     if not re.fullmatch(r"[1-9][0-9]*|0\.[1-9][0-9]*|0\.0\.(?:0|[1-9][0-9]*)", series):
         raise ConfigError(f"{context}.series: expected a major, 0.minor or exact 0.0.patch")
-    # Compile before hashing: changing the spelling alone must not invalidate a probe.
+    # Preserve the stored identity of declared lines. Changing the worker wire
+    # format alone must not schedule thousands of unchanged network probes.
     suffix = r"\.[0-9]+" * (2 - series.count("."))
     return dict(
         cratesio=crate,

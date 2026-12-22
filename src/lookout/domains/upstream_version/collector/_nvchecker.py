@@ -150,6 +150,8 @@ def render_nvchecker_toml(
         tables["__config__"] = cfg
     for track_id, track in tracks.items():
         tables[track_id] = {"source": track.source, **track.options}
+        if track.series:
+            tables[track_id]["series"] = track.series
     import tomlkit
 
     return tomlkit.dumps(tables)
