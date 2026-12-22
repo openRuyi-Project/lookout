@@ -21,7 +21,7 @@ from lookout.config import ResolvedCatalog
 from lookout.domains.requires.repository import lookup_key
 from lookout.kernel import QueryError, read_meta_state, read_published_head, read_tx
 from lookout.web.listing import DOMAIN_LABELS, StreamTab, stream_tabs
-from lookout.web.packages import resolve_stream, resolve_theme
+from lookout.web.packages import StreamParam, resolve_stream, resolve_theme
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,7 +124,7 @@ _STALE = "stale_at <= :now"
 
 class _Filter(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stream: str | None = None
+    stream: StreamParam | None = None
     domain: str | None = None
     check: Literal["error", "stale"] | None = None
     page: int = Field(default=1, ge=1)
@@ -251,7 +251,9 @@ def status_html(request: Request, filters: Annotated[_Filter, Query()]) -> HTMLR
 
 
 @router.get("/api/v1/status")
-def status_api(request: Request, response: Response, stream: str | None = None) -> StatusView:
+def status_api(
+    request: Request, response: Response, stream: StreamParam | None = None
+) -> StatusView:
     """Show current checks, not a run history. Times are Unix seconds.
 
     last_ok_at is the latest verification among checks currently OK, not a business

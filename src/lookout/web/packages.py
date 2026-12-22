@@ -28,6 +28,8 @@ from lookout.domains.rpm_spec.models import PACKAGE_NAME_RE, SpecFact
 from lookout.domains.upstream_requirements.models import describe_upstream_requirements_state
 from lookout.domains.upstream_version.models import describe_version_state
 from lookout.kernel import (
+    PROJECTION_DOMAIN_COLUMNS,
+    PROJECTION_FACET_COLUMNS,
     FilterQuery,
     QueryError,
     SortOrder,
@@ -35,7 +37,7 @@ from lookout.kernel import (
     read_published_head,
     read_tx,
 )
-from lookout.kernel.query import MAX_PER_PAGE, PackageQuery
+from lookout.kernel.query import MAX_PER_PAGE, MAX_QUERY_NODES, MAX_SEARCH_LEN, PackageQuery
 from lookout.web import PROBLEM_RESPONSE
 from lookout.web.actions import action_scope
 from lookout.web.cache import CACHE_CONTROL_REVALIDATE
@@ -68,6 +70,24 @@ _TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 _ALLOWED_THEMES = frozenset({"light", "dark"})
 _HTML_VARY = "Cookie"
 _JSON_VARY = "Accept-Encoding"
+
+# OpenAPI whitespace classes omit characters that Python's str.strip removes.
+StreamParam = Annotated[str, Field(min_length=1, pattern=r"[^\s\x1c-\x1f\x85]")]
+_PackageName = Annotated[str, Field(pattern=PACKAGE_NAME_RE.pattern)]
+
+# Describe the wire syntax, not a second parser. The kernel trims before counting
+# characters and the published inventory decides which build targets exist.
+_FACETS = "|".join(sorted(PROJECTION_DOMAIN_COLUMNS.keys() | PROJECTION_FACET_COLUMNS.keys()))
+_Selection = Annotated[
+    str,
+    Field(json_schema_extra={
+        "format": "lookout-facet",
+        "pattern": (
+            r"^\s*(?:check(?::|\s*=\s*)(?:ok|stale|error)|"
+            rf"(?:{_FACETS}|build:[^\s=]+)\s*=\s*\S.*)\s*$"
+        ),
+    }),
+]
 
 
 def _spec_versions_diverge(fact: SpecFact) -> bool:
@@ -145,8 +165,6 @@ def resolve_stream(catalog: ResolvedCatalog, stream_id: str | None) -> StreamCon
     if stream_id is None:
         return next(iter(catalog.streams.values()))
     cleaned = stream_id.strip()
-    if not cleaned:
-        raise QueryError("stream cannot be blank")
     stream = catalog.streams.get(cleaned)
     if stream is None:
         raise HTTPException(status_code=404, detail=f"unknown stream {cleaned!r}")
@@ -157,9 +175,11 @@ class ListingParams(BaseModel):
     """Query strings accepted by both the matrix and its API."""
 
     model_config = ConfigDict(extra="forbid")
-    stream: str | None = None
-    q: str = ""
-    select: tuple[str, ...] = ()
+    stream: StreamParam | None = None
+    q: str = Field(default="", json_schema_extra={
+        "pattern": rf"^\s*[^\x00-\x1f\x7f]{{0,{MAX_SEARCH_LEN}}}\s*$",
+    })
+    select: tuple[_Selection, ...] = Field(default=(), max_length=MAX_QUERY_NODES)
     sort: SortOrder = "name"
     page: int = Field(default=1, ge=1)
     per_page: int = Field(default=100, ge=1, le=MAX_PER_PAGE)
@@ -249,8 +269,6 @@ def _listing(
 def _detail(
     request: Request, name: str, stream: str | None, representation: str, theme: str = ""
 ) -> tuple[str, PackageDetailView | None]:
-    if not PACKAGE_NAME_RE.fullmatch(name):
-        raise QueryError("invalid package name parameter")
     state = request.app.state.lookout
     catalog = state.current_catalog()
     selected = resolve_stream(catalog, stream)
@@ -321,7 +339,7 @@ def list_packages_api(
     responses=_CACHE_RESPONSES,
 )
 def get_package_detail_html(
-    name: str, request: Request, params: Annotated[_DetailParams, Query()]
+    name: _PackageName, request: Request, params: Annotated[_DetailParams, Query()]
 ) -> Response:
     theme = resolve_theme(request)
     if params.context and params.via in (None, "packages"):
@@ -345,7 +363,7 @@ def get_package_detail_html(
 
 @router.get("/api/v1/packages/{name}", response_model=PackageDetailView, responses=_CACHE_RESPONSES)
 def get_package_detail_api(
-    name: str, request: Request, response: Response, stream: str | None = None
+    name: _PackageName, request: Request, response: Response, stream: StreamParam | None = None
 ) -> PackageDetailView | Response:
     """Return observed evidence and current source agreement for one package."""
     etag, detail = _detail(request, name, stream, "json-detail-v11")

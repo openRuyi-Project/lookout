@@ -7,6 +7,7 @@
 """End-to-end HTTP, SSR, OpenAPI, RFC 9457, and staleness-aware ETag contract tests."""
 
 import json
+import re
 import shutil
 import sqlite3
 from collections.abc import Iterator
@@ -539,6 +540,29 @@ def test_published_paging_bounds(published_client: TestClient, path: str) -> Non
     q = "x" * 100
     assert client.get(path, params={"q": f" {q} "}).raise_for_status().json()["q"] == q
     _assert_problem(client.get(path, params={"q": q + "x"}, headers={"If-None-Match": "*"}), 422)
+
+
+def test_openapi_wire_constraints_match_rejected_requests(published_client: TestClient) -> None:
+    paths = published_client.get("/openapi.json").raise_for_status().json()["paths"]
+    for path, operation in paths.items():
+        if not path.startswith("/api/v1/"):
+            continue
+        params = {p["name"]: p["schema"] for p in operation["get"]["parameters"]}
+        stream = next(s for s in params["stream"]["anyOf"] if s["type"] == "string")
+        url = path.replace("{name}", "alpha")
+        assert re.search(stream["pattern"], " creek ")
+        for blank in ("", " ", "\x85"):
+            assert not re.search(stream["pattern"], blank)
+            _assert_problem(published_client.get(url, params={"stream": blank}), 422)
+        if "name" in params:
+            assert not re.search(params["name"]["pattern"], ":")
+            _assert_problem(published_client.get(path.replace("{name}", "%3A")), 422)
+        if "select" in params:
+            pattern = params["select"]["items"]["pattern"]
+            assert re.search(pattern, "build:rva23=failed")
+            for invalid in ("", "0=0", "check:typo"):
+                assert not re.search(pattern, invalid)
+                _assert_problem(published_client.get(url, params={"select": invalid}), 422)
 
 
 def test_validation_and_missing_resources_take_precedence_over_304(

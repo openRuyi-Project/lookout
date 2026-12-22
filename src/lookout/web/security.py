@@ -22,7 +22,7 @@ from lookout.domains.monitoring.kev import FeedState, KevEntry, read_kev
 from lookout.kernel import read_meta_state, read_published_head, read_tx
 from lookout.web.detail import SECURITY_MESSAGES, SecurityRow, SecurityState, security_rows
 from lookout.web.listing import StreamTab, published_tabs, stream_tabs
-from lookout.web.packages import resolve_stream, resolve_theme
+from lookout.web.packages import StreamParam, resolve_stream, resolve_theme
 
 router = APIRouter()
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -32,7 +32,7 @@ type Selection = SecurityState | Literal["missing", "kev", "unverified"]
 
 class _Filter(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stream: str | None = None
+    stream: StreamParam | None = None
 
 
 class SecurityFilter(_Filter):

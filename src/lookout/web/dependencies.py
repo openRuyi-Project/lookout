@@ -36,7 +36,7 @@ from lookout.kernel import QueryError, StorageError, read_meta_state, read_publi
 from lookout.kernel.query import MAX_WORKLIST
 from lookout.web.detail import SPEC_INPUT_SQL
 from lookout.web.listing import StreamTab, published_tabs
-from lookout.web.packages import detail_href, resolve_stream, resolve_theme
+from lookout.web.packages import StreamParam, detail_href, resolve_stream, resolve_theme
 
 router = APIRouter()
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -286,7 +286,9 @@ def _work(
 
 
 @router.get("/api/v1/dependencies")
-def dependency_work(request: Request, response: Response, stream: str | None = None) -> Work:
+def dependency_work(
+    request: Request, response: Response, stream: StreamParam | None = None
+) -> Work:
     """Cross-check visible SPEC gaps against each published target in one read snapshot."""
     runtime = request.app.state.lookout
     catalog = runtime.current_catalog()
@@ -301,7 +303,7 @@ _PAGE = 25
 
 class _Review(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    stream: str | None = None
+    stream: StreamParam | None = None
     view: Literal["review", "missing", "conflicts", "unverified", "all"] | None = None
     q: str = Field(default="", max_length=256)
     source: str = Field(default="", max_length=512)
@@ -440,7 +442,7 @@ def dependency_page(
 
 @router.get("/rpm-source", include_in_schema=False)
 def resolve_source(
-    request: Request, stream: str, name: str, target: Annotated[list[str], Query()]
+    request: Request, stream: StreamParam, name: str, target: Annotated[list[str], Query()]
 ) -> Response:
     """Resolve on click only. An RPM name is neither a directory key nor a global alias."""
     runtime = request.app.state.lookout
