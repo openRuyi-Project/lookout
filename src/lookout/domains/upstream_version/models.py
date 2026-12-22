@@ -6,11 +6,12 @@
 
 """Immutable upstream version models, Source0 provenance, RPM/ecosystem comparison, and codecs."""
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final, Literal, get_args
+from typing import Any, Final, Literal, cast, get_args
 from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 from lookout.config import PackagePolicy, VersionTrack
@@ -45,7 +46,7 @@ _GO_PATH_MODULE_RE: Final[re.Pattern[str]] = re.compile(
 _GO_BAD_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(r"!(?![a-z])")
 _GO_UPPER_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(r"!([a-z])")
 _GO_TAG_ARCHIVE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/archive/refs/tags/v([0-9A-Za-z.+-]+)\.(?:tar\.gz|zip)$"
+    r"^/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/archive/(?:refs/tags/)?v([0-9A-Za-z.+-]+)\.(?:tar\.gz|zip)$"
 )
 _GO_PREVIEW_PATCH_RE: Final[re.Pattern[str]] = re.compile(r"^([A-Za-z]+)-([0-9]+)$")
 _PYPI_POST_RE: Final[re.Pattern[str]] = re.compile(r"\.post(?=[0-9]+$)")
@@ -192,6 +193,17 @@ class UpstreamVersionFact:
             and self.comparison_track_fingerprint == (track.fingerprint if track else None)
         )
 
+    def matches_tracking(
+        self, policy: PackagePolicy, track: VersionTrack | None, watches: tuple[VersionTrack, ...]
+    ) -> bool:
+        """A changed watch or label requires a refresh, not a different upgrade candidate."""
+        return (
+            self.matches_comparison(policy, track)
+            and self.track_label == policy.track_label
+            and tuple((w.track_id, w.track_fingerprint) for w in self.watches)
+            == tuple((w.track_id, w.fingerprint) for w in watches)
+        )
+
     def release_candidate(
         self,
         policy: PackagePolicy,
@@ -265,6 +277,28 @@ def normalize_revision_time(value: object) -> str | None:
         return stamp.astimezone(UTC).isoformat() if stamp.tzinfo is not None else None
     except OverflowError, ValueError:
         return None
+
+
+def active_crate_releases(document: bytes | str, project: str | None) -> tuple[str, ...]:
+    """Validate the entire sparse document before sharing any release across lines."""
+    seen: set[str] = set()
+    releases: list[str] = []
+    for line in document.splitlines():
+        value = json.loads(line)
+        if not isinstance(value, dict):
+            raise ValueError("Invalid Cargo index row")
+        row = cast(dict[str, object], value)
+        name, version, yanked = row.get("name"), row.get("vers"), row.get("yanked")
+        if project is not None and (not isinstance(name, str) or name.lower() != project.lower()):
+            raise ValueError("Cargo index project mismatch")
+        if not isinstance(version, str) or not version or type(yanked) is not bool:
+            raise ValueError("Invalid Cargo release")
+        if version in seen:
+            raise ValueError("Duplicate Cargo release")
+        seen.add(version)
+        if not yanked:
+            releases.append(version)
+    return tuple(releases)
 
 
 def parse_semver(value: str | None) -> tuple[str, str | None] | None:
@@ -579,6 +613,12 @@ def release_matches_rpm_version(release: SourceReleaseEvidence, rpm_version: str
     )
 
 
+def go_root_module(repository: str, base: str) -> str:
+    """Only root-module releases: a submodule needs its own tag prefix."""
+    major = base.partition(".")[0]
+    return repository if major in {"0", "1"} else f"{repository}/v{major}"
+
+
 def _go_release_from_source(
     raw_url: str,
     rpm_version: str,
@@ -598,9 +638,8 @@ def _go_release_from_source(
         return None
     base, preview = sem
     repo_module = f"github.com/{match.group(1)}"
-    major = base.split(".", 1)[0]
     mod_name = expected_identity[1]
-    if mod_name != repo_module and not (int(major) >= 2 and mod_name == f"{repo_module}/v{major}"):
+    if mod_name not in (repo_module, go_root_module(repo_module, base)):
         return None
     patch_pre = _GO_PREVIEW_PATCH_RE.fullmatch(preview or "")
     valid_spellings = (version, version.replace("-", "~", 1))
@@ -622,6 +661,11 @@ def resolve_source_release(
         return None, None
     release = release_from_registry_url(raw_url)
     if release is None:
+        if (
+            expected_identity and expected_identity[0] == "Go"
+            and spec.go_module and spec.go_module != expected_identity[1]
+        ):
+            return None, "SPEC Go module differs from configured upstream track"
         return _go_release_from_source(raw_url, spec.version, expected_identity), None
     # A known conflict is not a missing archive. Never fall back to plain RPM comparison.
     if expected_identity and expected_identity != (release.ecosystem, release.name):

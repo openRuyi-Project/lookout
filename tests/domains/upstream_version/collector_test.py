@@ -26,6 +26,8 @@ from lookout.config import (
     VersionTrack,
     atomic_write_bytes,
 )
+from lookout.config.versions import parse_versions
+from lookout.domains.monitoring.models import resource_key
 from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SpecFact, SpecFileRef, encode_spec_fact
 from lookout.domains.upstream_version.collector import (
     NvcheckerRunner,
@@ -46,7 +48,9 @@ from lookout.kernel import (
     ObservationWrite,
     PackageSourceWrite,
     SpecInventory,
+    UpstreamEvidenceWrite,
     commit_package_batch,
+    commit_upstream_evidence,
     open_writer,
     query_packages,
     read_meta_state,
@@ -597,3 +601,77 @@ def test_spec_heartbeat_extends_only_the_joint_comparison_deadline(
         assert len(runner.calls) == 1
         assert report["creek"].revalidated_packages == 1
         assert db.execute(deadline, (VERSION_DOMAIN_ID,)).fetchone()[0] == 90095
+
+
+def _cargo_inventory(db: sqlite3.Connection, catalog: ResolvedCatalog) -> ResolvedCatalog:
+    tracks, _ = parse_versions(
+        {f"rust-syn-{n}": {"source": "crates_index", "cratesio": "syn", "series": n}
+         for n in ("1", "2")},
+        "versions.toml",
+    )
+    catalog = replace(catalog, tracks=tracks)
+    sync_catalog_streams(db, catalog, now=100)
+    _seed_stream_specs(
+        db, catalog, "creek", "a" * 40,
+        [(f"rust-syn-{n}", f"{n}.0.0", f"https://static.crates.io/crates/syn/{n}.0.0/download")
+         for n in (1, 2)],
+        now=105,
+    )
+    return catalog
+
+
+def _cargo_index(*, extra: str = "", fingerprint: str | None = None) -> UpstreamEvidenceWrite:
+    key = resource_key("index.crates.io", "https://index.crates.io/3/s/syn")
+    document = "\n".join(
+        json.dumps({"name": "syn", "vers": version, "yanked": version == "2.1.0"})
+        for version in ("1.10.0+meta", "1.9.0", "2.0.0", "2.1.0", "2.2.0-rc.1")
+    )
+    return UpstreamEvidenceWrite.fresh(
+        domain="monitor_http", subject_key=key, input_fingerprint=fingerprint or key,
+        evidence_json=json.dumps(document + extra), stale_after_sec=90, next_due_at=200,
+    )
+
+
+def test_cargo_lines_share_only_the_original_registry_lease(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path
+) -> None:
+    runner = FakeTrackRunner()
+    with closing(open_writer(tmp_path / "index.sqlite3")) as db:
+        catalog = _cargo_inventory(db, fixture_catalog)
+        commit_upstream_evidence(db, [_cargo_index()], now=110)
+        report = collect_upstream_versions(db, catalog, runner, now=150)["creek"]
+        assert report.probed_tracks == 0 and not runner.calls
+        one = _read_version_fact(db, "creek", "rust-syn-1")
+        two = _read_version_fact(db, "creek", "rust-syn-2")
+        assert one and (one.latest_version, one.fact_state) == ("1.10.0", "outdated")
+        assert two and (two.latest_version, two.fact_state) == ("2.0.0", "current")
+        assert [tuple(r) for r in db.execute(
+            "SELECT domain, checked_at FROM upstream_evidence"
+        )] == [("monitor_http", 110)]
+        assert {r[0] for r in db.execute(
+            "SELECT stale_at FROM observation_checks WHERE domain=?", (VERSION_DOMAIN_ID,)
+        )} == {200}
+
+        # Failure at expiry starts track backoff. A new registry document cannot cancel it.
+        assert collect_upstream_versions(db, catalog, runner, now=200)["creek"].failed_packages == 2
+        commit_upstream_evidence(db, [replace(_cargo_index(), next_due_at=300)], now=210)
+        retry = collect_upstream_versions(db, catalog, runner, now=220)["creek"]
+        assert retry.retry_pending_packages == 2 and len(runner.calls) == 1
+
+
+@pytest.mark.parametrize("index", [
+    _cargo_index(fingerprint="different"),
+    _cargo_index(extra='\n{"name":"other","vers":"1.99.0","yanked":false}'),
+    _cargo_index(extra='\n{"name":"syn","vers":"2.0.0","yanked":true}'),
+])
+def test_untrusted_index_falls_back_to_track_probes(
+    fixture_catalog: ResolvedCatalog, tmp_path: Path, index: UpstreamEvidenceWrite
+) -> None:
+    runner = FakeTrackRunner()
+    runner.responses.update({"rust-syn-1": "1.0.0", "rust-syn-2": "2.0.1"})
+    with closing(open_writer(tmp_path / "index.sqlite3")) as db:
+        catalog = _cargo_inventory(db, fixture_catalog)
+        commit_upstream_evidence(db, [index], now=110)
+        report = collect_upstream_versions(db, catalog, runner, now=150)["creek"]
+        assert report.probed_tracks == report.updated_packages == 2
+        assert runner.calls == [("rust-syn-1", "rust-syn-2")]

@@ -16,6 +16,7 @@ import pytest
 
 from lookout.config import ConfigError, ResolvedCatalog, load_catalog_dir
 from lookout.config.streams import parse_streams
+from lookout.config.versions import parse_versions
 
 _MINIMAL_STREAMS = """
 [creek]
@@ -76,6 +77,30 @@ def test_shipped_openruyi_catalog_loads_and_cross_validates(
         "python-msgspec"
     )
     assert len(shipped_catalog.catalog_digest) == 64
+
+
+def test_crate_series_is_only_a_shorthand_for_the_same_probe() -> None:
+    tracks, _ = parse_versions({
+        "short": {"source": "crates_index", "cratesio": "syn", "series": "2"},
+        "long": {
+            "source": "crates_index", "cratesio": "syn",
+            "include_regex": r"^2\.[0-9]+\.[0-9]+(?:\+[^ ]+)?$",
+            "from_pattern": "[+].*$", "to_pattern": "",
+        },
+    }, "versions")
+    assert tracks["short"].options == tracks["long"].options
+    assert tracks["short"].fingerprint == tracks["long"].fingerprint
+
+
+@pytest.mark.parametrize("change", [
+    {"source": "git"}, {"cratesio": "../x"}, {"include_regex": ".*"},
+    {"series": 1}, {"series": "0"}, {"series": "0.0"}, {"series": "01"},
+    {"series": "1.2"}, {"series": "0.7.*"}, {"series": "0.7.0-rc.1"},
+])
+def test_ambiguous_crate_series_is_a_config_error(change: dict[str, object]) -> None:
+    rule = {"source": "crates_index", "cratesio": "widget", "series": "0.7"}
+    with pytest.raises(ConfigError, match="tracks.widget"):
+        parse_versions({"widget": {**rule, **change}}, "versions")
 
 
 def test_parser_models_targets_bindings_and_golden_track_fingerprint(tmp_path: Path) -> None:
@@ -168,8 +193,9 @@ def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
             ),
             packages=(
                 'openssl = { monitors = { security = { vendor = "openssl", '
-                'product = "openssl" }, requires = { go = { include = [ '
-                '{ module = "example.com/a", path = "sub" } ] } } } }\n'
+                'product = "openssl" }, upstream_requirements = { go = { include = [ '
+                '{ module = "example.com/a", from_module = "example.com/b", path = "sub" } '
+                '] } } } }\n'
             ),
         )
     )
@@ -200,12 +226,30 @@ def test_resolved_catalog_enforces_deep_immutability(tmp_path: Path) -> None:
         openssl_policy.monitors["security"]["vendor"] = "tampered"  # type: ignore[index]
     assert openssl_policy.monitors["security"]["vendor"] == "openssl"
 
-    nested_go = openssl_policy.monitors["requires"]["go"]
+    nested_go = openssl_policy.monitors["upstream_requirements"]["go"]
     assert isinstance(nested_go, dict) is False
     include_items = nested_go["include"]  # type: ignore[index]
     assert isinstance(include_items, tuple)
     with pytest.raises(TypeError):
         include_items[0]["path"] = "tampered"  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "securtiy = false", "registry = false", "upstream_version = false", "rpm_spec = false",
+        "requires = { enabled = true }", "eol = { product = 'go', cycle_parts = true }",
+        "upstream_requirements = { current = false }",
+        "upstream_requirements = { current = 1 }",
+        "upstream_requirements = { curent = true }",
+        "upstream_requirements = { go.include = [{ module = 'a', path = 'b' }] }",
+        "security = { ecosystem = 'Go', name = 'example.com/a', tag_prefix = 'v' }",
+    ],
+)
+def test_unsupported_monitor_declarations_fail_at_load(tmp_path: Path, entry: str) -> None:
+    packages = f"[openssl.branches.creek.monitors]\n{entry}\n"
+    with pytest.raises(ConfigError, match=r"packages\.openssl\.branches\.creek\.monitors\."):
+        load_catalog_dir(_write_catalog(tmp_path / "invalid", packages=packages))
 
 
 def test_fingerprints_ignore_comments_key_order_and_notes(tmp_path: Path) -> None:
@@ -417,7 +461,7 @@ def test_non_utf8_bytes_and_non_regular_files_raise_config_error(tmp_path: Path)
         pytest.param(
             "packages.toml",
             'openssl = { monitors = { security = { "vendor name" = "openssl" } } }\n',
-            "invalid identifier",
+            "unknown configuration keys: vendor name",
             id="invalid-monitor-param-key",
         ),
         pytest.param(

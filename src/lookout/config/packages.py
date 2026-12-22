@@ -16,13 +16,13 @@ from lookout.config._common import (
     ConfigError,
     ConfigValue,
     entity_fingerprint,
-    freeze_config_table,
     is_table,
     optional_field,
     parse_tuple,
     reject_unknown_keys,
     require_table,
     require_trimmed_str,
+    required_field,
     validate_identifier,
     validate_package_name,
     validate_track_id,
@@ -38,6 +38,11 @@ _POLICY_KEYS = frozenset(
     }
 )
 _PACKAGE_KEYS = _POLICY_KEYS | {"branches"}
+# Switches name findings, not CLI batches. Version observation uses compare/watch.
+_SWITCHABLE = frozenset({
+    "requires", "upstream_requirements", "ecosystem_requires", "security", "eol",
+    "yanked", "toolchain", "license", "github",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +126,75 @@ def _parse_compare_target(value: object, context: str) -> str | Literal[False]:
     return validate_track_id(value, context)
 
 
+def _text_fields(
+    raw: Mapping[str, Any], context: str, *fields: str
+) -> Mapping[str, str]:
+    reject_unknown_keys(raw, frozenset(fields), context)
+    return MappingProxyType({
+        key: required_field(raw, key, context, require_trimmed_str) for key in fields
+    })
+
+
+def _go_component(value: object, context: str) -> Mapping[str, str]:
+    return _text_fields(require_table(value, context), context, "module", "from_module", "path")
+
+
+def _requirements_rule(
+    raw: Mapping[str, Any], context: str
+) -> Mapping[str, ConfigValue]:
+    if len(raw) == 1 and raw.get("current") is True:
+        return MappingProxyType({"current": True})
+    if set(raw) != {"go"}:
+        raise ConfigError(f"{context}: expected current = true or go.include")
+    go = require_table(raw["go"], f"{context}.go")
+    if set(go) != {"include"}:
+        raise ConfigError(f"{context}.go: expected include")
+    items = parse_tuple(go["include"], f"{context}.go.include", _go_component)
+    if not 1 <= len(items) <= 64:
+        raise ConfigError(f"{context}.go.include: expected 1–64 components")
+    return MappingProxyType({"go": MappingProxyType({"include": items})})
+
+
+def _security_rule(raw: Mapping[str, Any], context: str) -> Mapping[str, str]:
+    # An overlay replaces the entire identity. Never complete one with inherited fields.
+    if "ecosystem" in raw:
+        eco = raw["ecosystem"]
+        if eco not in ("GIT", "Go", "PyPI", "crates.io", "npm"):
+            raise ConfigError(f"{context}.ecosystem: unsupported ecosystem")
+        if eco == "GIT" and "tag_prefix" in raw:
+            return _text_fields(raw, context, "ecosystem", "name", "tag_prefix")
+        return _text_fields(raw, context, "ecosystem", "name")
+    if "part" in raw:
+        if raw["part"] not in ("a", "h", "o"):
+            raise ConfigError(f"{context}.part: expected a, h or o")
+        return _text_fields(raw, context, "vendor", "product", "part")
+    return _text_fields(raw, context, "vendor", "product")
+
+
+def _monitor_options(
+    name: str, raw: Mapping[str, Any], context: str
+) -> Mapping[str, ConfigValue]:
+    if name == "security":
+        return _security_rule(raw, context)
+    if name == "upstream_requirements":
+        return _requirements_rule(raw, context)
+    if name == "rpm_spec":
+        if set(raw) != {"local_sources"}:
+            raise ConfigError(f"{context}: expected local_sources")
+        files = parse_tuple(raw["local_sources"], f"{context}.local_sources", require_trimmed_str)
+        return MappingProxyType({"local_sources": files})
+    if name == "eol":
+        width = raw.get("cycle_parts")
+        if (
+            set(raw) != {"product", "cycle_parts"}
+            or type(width) is not int or not 1 <= width <= 3
+        ):
+            raise ConfigError(f"{context}: expected product and cycle_parts (1–3)")
+        product = require_trimmed_str(raw["product"], f"{context}.product")
+        return MappingProxyType({"product": product, "cycle_parts": width})
+    raise ConfigError(f"{context}: unsupported monitor options")
+
+
 def _parse_monitors(
     raw_monitors: Mapping[str, Any],
     context: str,
@@ -131,11 +205,12 @@ def _parse_monitors(
     disabled: set[str] = set()
     for monitor_name, raw_cfg in raw_monitors.items():
         monitor_ctx = f"{context}.{monitor_name}"
-        validate_identifier(monitor_name, monitor_ctx)
         if raw_cfg is False:
+            if monitor_name not in _SWITCHABLE:
+                raise ConfigError(f"{monitor_ctx}: unsupported monitor switch")
             disabled.add(monitor_name)
         elif is_table(raw_cfg) and raw_cfg:
-            active[monitor_name] = freeze_config_table(raw_cfg, monitor_ctx)
+            active[monitor_name] = _monitor_options(monitor_name, raw_cfg, monitor_ctx)
         else:
             raise ConfigError(f"{monitor_ctx}: expected a non-empty TOML table or false")
     return MappingProxyType(active), frozenset(disabled)

@@ -6,6 +6,7 @@
 
 """Upstream version track model, __config__ options, and versions.toml parsing."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 from lookout.config._common import (
+    ConfigError,
     ScalarValue,
     entity_fingerprint,
     require_scalar,
@@ -31,6 +33,7 @@ class VersionTrack:
     track_id: str
     source: str
     options: Mapping[str, ScalarValue] = field(default_factory=lambda: MappingProxyType({}))
+    series: str | None = field(default=None, kw_only=True, compare=False)
     fingerprint: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -53,11 +56,42 @@ def _parse_scalar_options(
     return options
 
 
+def crate_series(base: str) -> str:
+    """Compatibility line of an already validated numeric SemVer triple."""
+    major, minor, _ = base.split(".")
+    if major != "0":
+        return major
+    return f"0.{minor}" if minor != "0" else base
+
+
+def _expand_series(
+    source: str, options: dict[str, ScalarValue], context: str
+) -> str:
+    series = require_trimmed_str(options.pop("series"), f"{context}.series")
+    if source != "crates_index" or options.keys() != {"cratesio"}:
+        raise ConfigError(f"{context}: series requires only source='crates_index' and cratesio")
+    crate = require_trimmed_str(options["cratesio"], f"{context}.cratesio")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", crate):
+        raise ConfigError(f"{context}: invalid cratesio name")
+    if not re.fullmatch(r"[1-9][0-9]*|0\.[1-9][0-9]*|0\.0\.(?:0|[1-9][0-9]*)", series):
+        raise ConfigError(f"{context}.series: expected a major, 0.minor or exact 0.0.patch")
+    # Compile before hashing: changing the spelling alone must not invalidate a probe.
+    suffix = r"\.[0-9]+" * (2 - series.count("."))
+    options.update(
+        include_regex="^" + re.escape(series) + suffix + r"(?:\+[^ ]+)?$",
+        from_pattern="[+].*$",
+        to_pattern="",
+    )
+    return series
+
+
 def _parse_track(track_id: str, raw: Mapping[str, Any], context: str) -> VersionTrack:
     source = required_field(raw, "source", context, require_trimmed_str)
     options = _parse_scalar_options(raw, context, skip_key="source")
+    series = _expand_series(source, options, context) if "series" in options else None
     return VersionTrack(
         track_id=track_id,
+        series=series,
         source=source,
         options=MappingProxyType(options),
     )

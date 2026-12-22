@@ -30,6 +30,7 @@ from lookout.domains.upstream_version.collector._nvchecker import (
 from lookout.domains.upstream_version.models import (
     TrackProbeEvidence,
     UpstreamVersionFact,
+    WatchedTrackFact,
     decode_track_probe_evidence,
     decode_upstream_version_fact,
     encode_track_probe_evidence,
@@ -248,6 +249,21 @@ def test_contradictory_source0_must_not_fall_back_to_rpm(archive_name: str) -> N
     assert fact.latest_version == "1.1.0"
 
 
+def test_watch_only_tracking_invalidates_on_same_name_source_change(
+    fixture_catalog: ResolvedCatalog,
+) -> None:
+    policy = fixture_catalog.policy_for("avahi", "creek")
+    (watch,) = fixture_catalog.active_watches(policy)
+    fact = evaluate_package_version(
+        "avahi", policy, None, None, None, spec_usable=False,
+        watches=(WatchedTrackFact(watch.track_id, watch.source, watch.fingerprint, "0.8"),),
+    )
+    assert fact.fact_state == "not_applicable"
+    assert fact.matches_tracking(policy, None, (watch,))
+    changed = VersionTrack(watch.track_id, "pypi", {"pypi": "other"})
+    assert not fact.matches_tracking(policy, None, (changed,))
+
+
 def test_candidate_binds_the_project_and_spec_but_not_the_display_label() -> None:
     track = VersionTrack("widget", "pypi", {"pypi": "widget"})
     policy = PackagePolicy("widget", comparison_track="widget")
@@ -286,7 +302,10 @@ def test_decode_rejects_type_coercion_without_exposing_payload() -> None:
 
 
 def test_custom_nvchecker_source_plugins_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
-    records = [{"vers": "2.1.0", "yanked": False}, {"vers": "2.2.0", "yanked": True}]
+    records = [
+        {"name": "widget", "vers": "2.1.0", "yanked": False},
+        {"name": "widget", "vers": "2.2.0", "yanked": True},
+    ]
     body = "\n".join(json.dumps(r) for r in records).encode("utf-8")
     get_mock = AsyncMock(return_value=SimpleNamespace(body=body))
     api = SimpleNamespace(GetVersionError=RuntimeError, session=SimpleNamespace(get=get_mock))

@@ -10,7 +10,6 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
-from types import MappingProxyType
 from typing import Any, TypeIs, cast
 from urllib.parse import SplitResult, urlsplit
 
@@ -157,28 +156,6 @@ def require_scalar(value: object, context: str) -> ScalarValue:
     if not isinstance(value, (str, int, bool)):
         raise ConfigError(f"{context}: expected a string, integer, or boolean scalar")
     return value
-
-
-def freeze_config_table(raw: Mapping[str, Any], context: str) -> Mapping[str, ConfigValue]:
-    """Validate a JSON-compatible TOML table recursively and freeze nested containers."""
-    frozen: dict[str, ConfigValue] = {}
-    for key, item in raw.items():
-        item_ctx = f"{context}.{key}"
-        validate_identifier(key, item_ctx)
-        frozen[key] = _freeze_config_value(item, item_ctx)
-    return MappingProxyType(frozen)
-
-
-def _freeze_config_value(value: object, context: str) -> ConfigValue:
-    if isinstance(value, (str, int, bool)):
-        return value
-    if _is_list(value):
-        return tuple(
-            _freeze_config_value(item, f"{context}[{idx}]") for idx, item in enumerate(value)
-        )
-    if is_table(value):
-        return freeze_config_table(value, context)
-    raise ConfigError(f"{context}: expected a string, integer, boolean, list, or table")
 
 
 def parse_tuple[T](

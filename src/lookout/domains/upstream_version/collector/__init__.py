@@ -6,6 +6,7 @@
 
 """Upstream track deduplication, bounded probing, and per-stream package version evaluation."""
 
+import json
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -19,6 +20,8 @@ from lookout.config import (
     VersionTrack,
     canonical_digest,
 )
+from lookout.config.versions import crate_series
+from lookout.domains.monitoring.models import resource_key
 from lookout.domains.rpm_spec.models import SPEC_DOMAIN_ID, SourceIdentity, current_source_identity
 from lookout.domains.upstream_version.collector._nvchecker import (
     NvcheckerRunner,
@@ -30,10 +33,14 @@ from lookout.domains.upstream_version.models import (
     VERSION_DOMAIN_ID,
     TrackProbeEvidence,
     WatchedTrackFact,
+    active_crate_releases,
     decode_track_probe_evidence,
     encode_track_probe_evidence,
     encode_upstream_version_fact,
     evaluate_package_version,
+    parse_semver,
+    resolve_plugin_request_url,
+    semver_sort_key,
 )
 from lookout.kernel import (
     ObservationWrite,
@@ -138,6 +145,13 @@ class _Slot:
     next_due: int
     error: str | None
     failures: int = 0
+    checked_at: int | None = None
+
+    def due(self, ts: int) -> bool:
+        # Backoff survives expiration of a retained success.
+        return self.next_due <= ts or (
+            not self.error and (self.stale_at is None or self.stale_at <= ts)
+        )
 
     def as_watch(self) -> WatchedTrackFact:
         ev = self.evidence
@@ -219,7 +233,7 @@ def _cached_tracks(
     for chunk in batched(tracks, SQL_CHUNK_SIZE, strict=False):
         rows = conn.execute(
             f"""
-            SELECT subject_key, input_fingerprint, observed_at, stale_at, failure_count,
+            SELECT subject_key, input_fingerprint, observed_at, checked_at, stale_at, failure_count,
                    next_due_at, last_error, evidence_json FROM upstream_evidence
             WHERE domain = ? AND subject_key IN ({",".join("?" * len(chunk))})
             """,
@@ -248,8 +262,80 @@ def _cached_tracks(
                 row["next_due_at"],
                 row["last_error"],
                 row["failure_count"],
+                row["checked_at"],
             )
     return cached
+
+
+def _series_heads(payload: str, project: str) -> dict[str, str]:
+    document = json.loads(payload)
+    if not isinstance(document, str):
+        raise ValueError("Expected a Cargo index")
+    heads: dict[str, str] = {}
+    for release in active_crate_releases(document, project):
+        parsed = parse_semver(release)
+        if not parsed or parsed[1] is not None:
+            continue
+        base = parsed[0]
+        line = crate_series(base)
+        if line not in heads or semver_sort_key(base) > semver_sort_key(heads[line]):
+            heads[line] = base
+    return heads
+
+
+def _due_indexes(
+    tracks: Mapping[str, VersionTrack], slots: Mapping[str, _Slot], ts: int
+) -> dict[str, list[VersionTrack]]:
+    groups: dict[str, list[VersionTrack]] = {}
+    for tid, track in tracks.items():
+        if not track.series or track.source != "crates_index":
+            continue
+        if (prior := slots.get(tid)) and (prior.error or not prior.due(ts)):
+            continue
+        url = resolve_plugin_request_url({"source": track.source, **track.options})
+        groups.setdefault(resource_key("index.crates.io", url), []).append(track)
+    return groups
+
+
+def _borrow_indexes(
+    conn: sqlite3.Connection,
+    tracks: Mapping[str, VersionTrack],
+    slots: dict[str, _Slot],
+    schedule: VersionScheduleConfig,
+    ts: int,
+) -> None:
+    """Borrow a fresh registry observation, never record it as a new network probe."""
+    groups = _due_indexes(tracks, slots, ts)
+    if not groups:
+        return
+
+    rows = conn.execute(
+        """
+        SELECT subject_key, observed_at, checked_at,
+               min(next_due_at, stale_at, checked_at + ?), evidence_json
+        FROM upstream_evidence
+        WHERE domain='monitor_http' AND subject_key IN (SELECT value FROM json_each(?))
+          AND input_fingerprint=subject_key AND check_state='ok' AND evidence_json IS NOT NULL
+          AND observed_at <= checked_at AND checked_at <= ?
+        """,
+        (min(schedule.poll_interval_sec, schedule.stale_after_sec), json.dumps(list(groups)), ts),
+    )
+    for key, observed, checked, until, payload in rows:
+        if not until or until <= ts:
+            continue
+        group = groups[key]
+        try:
+            heads = _series_heads(payload, str(group[0].options["cratesio"]))
+        except (ValueError, RecursionError):
+            continue  # An unusable cache is not evidence that a release is absent.
+        for track in group:
+            tid = track.track_id
+            prior = slots.get(tid)
+            if prior and prior.checked_at is not None and prior.checked_at >= checked:
+                continue
+            if version := heads.get(track.series or ""):
+                ev = TrackProbeEvidence(tid, track.source, track.fingerprint, version)
+                slots[tid] = _Slot(track, ev, observed, until, until, None, checked_at=checked)
 
 
 def _resolve_probe(
@@ -309,16 +395,7 @@ def _probe_due(
     schedule: VersionScheduleConfig,
     ts: int,
 ) -> dict[str, UpstreamEvidenceWrite]:
-    # A failed track obeys backoff even if the previous evidence has expired.
-    due: dict[str, VersionTrack] = {}
-    for tid, track in tracks.items():
-        slot = slots.get(tid)
-        if (
-            slot is None
-            or slot.next_due <= ts
-            or (not slot.error and (slot.stale_at is None or slot.stale_at <= ts))
-        ):
-            due[tid] = track
+    due = {k: t for k, t in tracks.items() if k not in slots or slots[k].due(ts)}
     if not due:
         return {}
     ordered = sorted(due, key=lambda k: (slots[k].next_due if k in slots else -1, k))
@@ -593,6 +670,7 @@ def collect_upstream_versions(
             plans = {sid: _plans(conn, catalog, sid, ts) for sid in targets}
             tracks = {t.track_id: t for group in plans.values() for p in group for t in p.tracks}
             slots = _cached_tracks(conn, tracks)
+            _borrow_indexes(conn, tracks, slots, schedule, ts)
         probed = _probe_due(tracks, slots, runner, catalog, github_token, schedule, ts)
 
         writes: list[ObservationWrite] = []

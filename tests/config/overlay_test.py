@@ -124,7 +124,7 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
                     },
                 },
                 "glibc": {
-                    "monitors": {"eol": {"product": "glibc"}},
+                    "monitors": {"eol": {"product": "glibc", "cycle_parts": 2}},
                 },
             },
         },
@@ -157,18 +157,24 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
         "product": "openssl",
         "cycle_parts": 2,
     }
-    assert dict(merged.policy_for("glibc").monitors["eol"]) == {"product": "glibc"}
+    assert dict(merged.policy_for("glibc").monitors["eol"]) == {
+        "product": "glibc", "cycle_parts": 2,
+    }
     assert merged.tracks is base.catalog.tracks
     with pytest.raises(TypeError):
         merged_openssl.monitors["security"]["name"] = "tampered"  # type: ignore[index]
 
     # Overriding one field inside a monitor replaces that monitor table rather than
     # synthesizing a hybrid identity with inherited fields from the base catalog.
-    vendor_only, _ = _apply_host_overlay(
+    with pytest.raises(ConfigError, match="security[.]product: missing required key"):
+        _apply_host_overlay(
+            base, {"packages": {"openssl": {"monitors": {"security": {"vendor": "new"}}}}}
+        )
+    updated, _ = _apply_host_overlay(
         base,
         {
             "packages": {
-                "openssl": {"monitors": {"security": {"vendor": "new"}, "eol": False}},
+                "openssl": {"monitors": {"eol": False}},
             },
             "versions": {
                 "__config__": {"http_timeout": 600},
@@ -177,12 +183,14 @@ def test_overlay_merges_partial_streams_and_replaces_monitor_identities_atomical
             },
         },
     )
-    assert dict(vendor_only.policy_for("openssl").monitors["security"]) == {"vendor": "new"}
-    assert "eol" not in vendor_only.policy_for("openssl").monitors
-    assert vendor_only.policy_for("openssl").disabled_monitors == frozenset({"eol"})
-    assert dict(vendor_only.track_options) == {"max_concurrency": 16, "http_timeout": 600}
-    assert "glibc" not in vendor_only.tracks
-    assert vendor_only.tracks["openssl"].options["github"] == "quictls/openssl"
+    assert updated.policy_for("openssl").monitors["security"] == (
+        base.catalog.policy_for("openssl").monitors["security"]
+    )
+    assert "eol" not in updated.policy_for("openssl").monitors
+    assert updated.policy_for("openssl").disabled_monitors == frozenset({"eol"})
+    assert dict(updated.track_options) == {"max_concurrency": 16, "http_timeout": 600}
+    assert "glibc" not in updated.tracks
+    assert updated.tracks["openssl"].options["github"] == "quictls/openssl"
 
     packages_only, _ = _apply_host_overlay(base, {"packages": {"glibc": {"compare": False}}})
     assert packages_only.streams is base.catalog.streams
@@ -301,7 +309,7 @@ def test_empty_overlay_patch_preserves_all_non_default_fields() -> None:
                 "watch": ["openssl_watch"],
                 "track_label": "3.x-lts",
                 "monitors": {
-                    "security": {"vendor": "openssl", "strict": True},
+                    "security": {"vendor": "openssl", "product": "openssl"},
                     "eol": False,
                 },
                 "notes": "operator remark",

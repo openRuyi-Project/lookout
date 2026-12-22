@@ -6,36 +6,29 @@
 
 """Non-yanked versions from the Cargo sparse index; selection stays in nvchecker."""
 
-import json
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any
+from urllib.parse import urlsplit
 
 from lookout.domains.upstream_version._plugin_api import (
     AsyncCacheLike,
     get_session,
     raise_version_error,
 )
-from lookout.domains.upstream_version.models import resolve_plugin_request_url
+from lookout.domains.upstream_version.models import (
+    active_crate_releases,
+    resolve_plugin_request_url,
+)
 
 
 async def _fetch_versions(url: str) -> tuple[str, ...]:
     response = await get_session().get(url)
-    versions: list[str] = []
-    for raw_line in response.body.splitlines():
-        try:
-            parsed = json.loads(raw_line)
-            if not isinstance(parsed, dict):
-                raise ValueError("Cargo sparse index line must be a JSON object")
-            record = cast(dict[str, object], parsed)
-            version = record["vers"]
-            yanked = record["yanked"]
-            if not isinstance(version, str) or not version or type(yanked) is not bool:
-                raise ValueError("Cargo sparse index record requires str vers and bool yanked")
-        except (ValueError, KeyError, TypeError) as err:
-            raise_version_error("invalid Cargo index record", cause=err)
-        if not yanked:
-            versions.append(version)
-    return tuple(versions)
+    parsed = urlsplit(url)
+    project = parsed.path.rsplit("/", 1)[-1] if parsed.hostname == "index.crates.io" else None
+    try:
+        return active_crate_releases(response.body, project)
+    except (ValueError, RecursionError) as err:
+        raise_version_error("invalid Cargo index record", cause=err)
 
 
 async def get_version(
