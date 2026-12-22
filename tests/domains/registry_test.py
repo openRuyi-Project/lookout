@@ -146,7 +146,7 @@ def test_rust_single_build_suffix_identifies_the_same_candidate_for_both_checks(
         (("2.0.1+build", "3.0.0"), None, "unknown"),
         (("2.0.1+a", "2.0.1+b"), "1.79.9", "unknown"),
         (("3.0.0",), "1.79.9", "unknown"),
-        (("2.0.1", "2.0.1+a", "2.0.1+b"), "1.79.9", "blocked"),
+        (("2.0.1", "2.0.1+a", "2.0.1+b"), "1.79.9", "unknown"),
     ],
 )
 def test_rust_msrv_uses_only_selected_release_and_branch_compiler(
@@ -240,3 +240,44 @@ def test_missing_or_invalid_response_cannot_clear_a_signal() -> None:
     fetch[_CURRENT] = _release("1.0", "A custom license")
     fetch[_NEXT] = _release("2.0", "MIT")
     assert _states(_PYPI, fetch)["license"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("current", "state", "expected"),
+    [
+        ("0.0.1", "untracked", "0.0.10+build.1 is on a new Cargo line"),
+        ("0.0.1", "current", "0.0.10+build.1 is on a new Cargo line"),
+        ("0.0.2-rc.1", "untracked", "0.0.2 is the stable release"),
+        ("0.0.3-rc.1", "untracked", None),  # A different final is not this preview's final.
+        ("0.0.1", "not_applicable", None),
+        ("0.0.1", None, None),  # No corroborated Source0.
+        ("1.2.1", "untracked", "1.2.3 is a newer stable release"),
+        ("1.2.1", "current", None),
+    ],
+)
+def test_release_review_is_not_an_upgrade(
+    current: str, state: str | None, expected: str | None,
+) -> None:
+    fetch = Responses()
+    versions = {"0.0.10+build.1", "0.0.9", "0.0.2", "3.0.0-alpha.1", "4.0.0", current}
+    if current.startswith("1."):
+        versions.add("1.2.3")
+    fetch[_INDEX] = b"\n".join(
+        json.dumps({"name": "syn", "vers": v, "yanked": v == "4.0.0"}).encode()
+        for v in sorted(versions)
+    )
+    source = replace(_RUST, version=current, candidate=None)
+    (fact,) = check(source, fetch, comparison_state=state)
+    assert (fact.domain, fact.state, fetch.calls) == ("yanked", "available", [_INDEX])
+    if expected:
+        assert len(fact.details) == 1 and fact.details[0].startswith(f"Release review: {expected}")
+    else:
+        assert not fact.details
+
+
+@pytest.mark.parametrize("other", ["2.0.1+b", "2.0.1"])
+def test_ambiguous_sibling_hides_only_review(other: str) -> None:
+    fetch = Responses()
+    fetch[_INDEX] = _index("2.0.1+a", other)
+    (fact,) = check(replace(_RUST, candidate=None), fetch, comparison_state="untracked")
+    assert (fact.state, fact.details) == ("yanked", ())

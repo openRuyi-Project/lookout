@@ -17,6 +17,7 @@ from urllib.parse import quote
 from packaging.version import Version
 
 from lookout.domains.upstream_version.models import (
+    go_release_from_source,
     go_root_module,
     is_valid_go_module_path,
     parse_semver,
@@ -48,15 +49,18 @@ def _escaped(name: str) -> str:
     return quote(re.sub("[A-Z]", lambda m: "!" + m[0].lower(), name), safe="/!")
 
 
-def go_proposal(s: Subject) -> dict[str, str] | None:
+def go_proposal(s: Subject, source0: str | None) -> dict[str, str] | None:
     """A repository alone cannot establish a module path or major version."""
     base = s.rpm_version
     if not base or parse_semver(base) != (base, None) or s.version != f"v{base}":
         return None
-    if not s.project or not s.project.startswith("https://github.com/"):
+    if not source0 or not s.project or not s.project.startswith("https://github.com/"):
         return None
     module = go_root_module(s.project.removeprefix("https://"), base)
     if module != s.go_module or not is_valid_go_module_path(module):
+        return None
+    # An asset attached to a GitHub release proves the tag, not a Go module archive.
+    if not go_release_from_source(source0, base, ("Go", module)):
         return None
     return {
         "source": "go_proxy", "url": f"https://proxy.golang.org/{_escaped(module)}/@latest",

@@ -16,8 +16,16 @@ from packaging.licenses import InvalidLicenseExpression, canonicalize_license_ex
 from packaging.utils import InvalidName, canonicalize_name, parse_sdist_filename
 from packaging.version import Version
 
+from lookout.config.versions import CRATE_NAME, crate_series
 from lookout.domains.upstream_requirements.models import public_pypi_version
-from lookout.domains.upstream_version.models import parse_semver, resolve_plugin_request_url
+from lookout.domains.upstream_version.models import (
+    active_crate_versions,
+    cargo_index,
+    crate_versions,
+    parse_semver,
+    resolve_plugin_request_url,
+    semver_sort_key,
+)
 
 from .models import Fetch, FetchError, Finding, Subject, mapped_package
 
@@ -43,11 +51,11 @@ def _failed(reason: str, **checks: object) -> list[Finding]:
     return [Finding(domain, "error", reason) for domain, active in checks.items() if active]
 
 
-def _withdrawal(value: object, scope: str) -> Finding:
+def _withdrawal(value: object, scope: str, details: tuple[str, ...] = ()) -> Finding:
     if not isinstance(value, bool):
         return Finding("yanked", "unknown", f"No withdrawal evidence for {scope}")
     state = "yanked" if value else "available"
-    return Finding("yanked", state, f"{scope}: {state}")
+    return Finding("yanked", state, f"{scope}: {state}", details)
 
 
 def _spdx(raw: object) -> str:
@@ -175,31 +183,11 @@ def _pypi_checks(s: Subject, name: str, fetch: Fetch) -> list[Finding]:
     return results
 
 
-def _crate_versions(
-    rows: list[_Row], name_key: str, version_key: str, crate: str
-) -> dict[str, _Row]:
-    result: dict[str, _Row] = {}
-    for row in rows:
-        project, release = row.get(name_key), row.get(version_key)
-        if not (
-            isinstance(project, str)
-            and project.lower() == crate.lower()
-            and isinstance(release, str)
-            and release not in result
-        ):
-            raise ValueError("Invalid or ambiguous crate record")
-        result[release] = row
-    if not result:
-        raise ValueError("Empty registry response")
-    return result
-
-
 def _candidate(rows: dict[str, _Row], target: str) -> _Row:
-    if target in rows:
-        return rows[target]
-    # Some tracks strip +build. An unambiguous upstream record can recover it;
-    # selecting between different builds would invent a candidate.
-    matches = [v for k, v in rows.items() if k.startswith(f"{target}+") and parse_semver(k)]
+    # Only the comparison may have stripped +build. Never guess between artifacts.
+    if "+" in target:
+        return rows.get(target, {})
+    matches = [row for v, row in rows.items() if v.partition("+")[0] == target]
     return matches[0] if len(matches) == 1 else {}
 
 
@@ -230,7 +218,40 @@ def _msrv(s: Subject, release: _Row) -> Finding:
     )
 
 
-def _cargo(s: Subject, project: str, fetch: Fetch) -> list[Finding]:
+def _release_review(
+    versions: dict[str, _Row], current: str, comparison_state: str | None
+) -> tuple[str, ...]:
+    # A 0.0.x line is exact. "Current" on it says nothing about other releases.
+    if comparison_state != "untracked" and not (
+        comparison_state == "current" and current.startswith("0.0.")
+    ):
+        return ()
+    base, stable, _ = semver_sort_key(current)
+    try:
+        active = active_crate_versions(versions)
+    except ValueError:
+        # Ambiguity elsewhere in the index does not invalidate an exact withdrawal.
+        return ()
+    latest, release = base, None
+    for version in active:
+        number, final, _ = semver_sort_key(version)
+        if not final:
+            continue
+        if not stable:
+            if number == base:
+                return (f"Release review: {version} is the stable release for this preview.",)
+        elif number > latest:
+            latest, release = number, version
+    if release is None:
+        return ()
+    if crate_series(current.partition("+")[0]) != crate_series(release.partition("+")[0]):
+        return (f"Release review: {release} is on a new Cargo line; consider a separate package.",)
+    return (f"Release review: {release} is a newer stable release; check packaging policy.",)
+
+
+def _cargo(
+    s: Subject, project: str, fetch: Fetch, comparison_state: str | None
+) -> list[Finding]:
     yanked = "yanked" not in s.disabled
     candidate = s.candidate if parse_semver(s.candidate) else None
     msrv = candidate if "toolchain" not in s.disabled else None
@@ -238,8 +259,7 @@ def _cargo(s: Subject, project: str, fetch: Fetch) -> list[Finding]:
     if yanked or msrv:
         url = _index_url(project)
         try:
-            records = [_row(json.loads(line)) for line in fetch(url).splitlines()]
-            versions = _crate_versions(records, "name", "vers", project)
+            versions = cargo_index(fetch(url), project)
         except _BAD_RESPONSE:
             results.extend(
                 _failed("Cargo index unavailable or invalid", yanked=yanked, toolchain=msrv)
@@ -247,7 +267,10 @@ def _cargo(s: Subject, project: str, fetch: Fetch) -> list[Finding]:
         else:
             if yanked:
                 results.append(
-                    _withdrawal(versions.get(s.version, {}).get("yanked"), f"{project} {s.version}")
+                    _withdrawal(
+                        versions.get(s.version, {}).get("yanked"), f"{project} {s.version}",
+                        _release_review(versions, s.version, comparison_state),
+                    )
                 )
             if msrv:
                 results.append(_msrv(s, _candidate(versions, msrv)))
@@ -263,7 +286,7 @@ def _crate_license(fetch: Fetch, project: str, version: str, candidate: str) -> 
     # Cargo's index does not carry SPDX declarations. Query once per project, not per line.
     url = f"https://crates.io/api/v1/crates/{project}"
     data = _row(json.loads(fetch(url, ttl=7 * 86400)))
-    records = _crate_versions(_rows(data.get("versions")), "crate", "num", project)
+    records = crate_versions(_rows(data.get("versions")), project, api=True)
     target = _candidate(records, candidate)
     if target.get("yanked") is not False:
         return Finding("license", "unknown", "Candidate release is withdrawn or unverified")
@@ -275,7 +298,9 @@ def _crate_license(fetch: Fetch, project: str, version: str, candidate: str) -> 
     return _license(declaration(records.get(version, {})), declaration(target))
 
 
-def check(subject: Subject, fetch: Fetch) -> tuple[Finding, ...]:
+def check(
+    subject: Subject, fetch: Fetch, *, comparison_state: str | None = None
+) -> tuple[Finding, ...]:
     """Assess current files without requiring a candidate or a comparison track."""
     project = subject.project
     if project and subject.ecosystem == "PyPI" and public_pypi_version(subject.version):
@@ -287,8 +312,8 @@ def check(subject: Subject, fetch: Fetch) -> tuple[Finding, ...]:
     if (
         project
         and subject.ecosystem == "crates.io"
-        and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", project)
+        and CRATE_NAME.fullmatch(project)
         and parse_semver(subject.version)
     ):
-        return tuple(_cargo(subject, project, fetch))
+        return tuple(_cargo(subject, project, fetch, comparison_state))
     return ()

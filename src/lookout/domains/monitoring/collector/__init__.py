@@ -44,13 +44,17 @@ type Results = dict[tuple[str, str], Finding]
 
 
 def _single_package(
-    check: str, s: Subject, fetch: EvidenceClient
+    check: str, entry: Entry, fetch: EvidenceClient
 ) -> tuple[Finding, ...]:
+    s = entry.subject
     read = fetch.for_signals(*((s.name, d) for d in SCOPES[check]))
     if check in {"registry", "license"}:
         # The sparse index does not need the lower-rate crates.io license endpoint.
         skipped = SCOPES["license" if check == "registry" else "registry"]
-        return registry.check(replace(s, disabled=s.disabled.union(skipped)), read)
+        return registry.check(
+            replace(s, disabled=s.disabled.union(skipped)), read,
+            comparison_state=entry.version_state if entry.origin == "source0" else None,
+        )
     if check == "eol":
         today = datetime.fromtimestamp(fetch.now, UTC).date()
         result = lifecycle.check(s, read, today)
@@ -106,7 +110,9 @@ def _evaluate(
         return _independent(order, fetch, assess)
     if check == "registry" and fetch.remaining:
         _order_registry(subjects, fetch)
-    return _independent(subjects, fetch, lambda s: _single_package(check, s, fetch))
+    return _independent(
+        subjects, fetch, lambda s: _single_package(check, inventory.entries[s.name], fetch)
+    )
 
 
 def _independent(

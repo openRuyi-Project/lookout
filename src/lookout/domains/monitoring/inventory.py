@@ -8,6 +8,7 @@
 
 import json
 import sqlite3
+from collections.abc import Set
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 
@@ -23,6 +24,7 @@ from lookout.domains.rpm_spec.models import (
 from lookout.domains.upstream_requirements.models import public_pypi_version
 from lookout.domains.upstream_version.models import (
     decode_upstream_version_fact,
+    extract_primary_source_url,
     parse_semver,
     resolve_source_release,
     source_snapshot,
@@ -32,6 +34,7 @@ from lookout.domains.upstream_version.models import (
 from lookout.kernel import StorageError, read_meta_state, read_published_head, read_tx
 
 from .models import Subject, mapped_package
+from .review import SourceReview, source_review
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,8 @@ class Entry:
     dependents: int
     tests: tuple[TargetSpecSummary, ...]
     bundled: bool
+    source0: str | None = None
+    review: SourceReview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,7 +89,9 @@ class Inventory:
 
 
 def _candidate(row: sqlite3.Row, policy: PackagePolicy, track: VersionTrack | None) -> str | None:
-    if not track or not row["version_json"]:
+    if not track or not row["version_json"] or not track_registry_identity(
+        track.source, track.options
+    ):
         return None
     fact = decode_upstream_version_fact(row["version_json"], expected_name=row["name"])
     candidate = fact.release_candidate(
@@ -119,8 +126,7 @@ def identify_source(
             version=release.version,
             source_url=release.url,
         ), ("source0_track_conflict" if conflict else "source0")
-    primary_count = sum(item.number == 0 for item in spec.sources)
-    if conflict or primary_count > 1:
+    if conflict:
         return base, "conflict"
     if snapshot := source_snapshot(spec):
         return replace(
@@ -135,53 +141,84 @@ def identify_source(
     rule = base.monitors.get("security", {})
     if (
         rule.get("ecosystem") == "GIT" and spec.url and spec.url == rule.get("name")
-        and not primary_count
+        and not any(item.number == 0 for item in spec.sources)
     ):
         return replace(base, source_repository=spec.url), "reviewed_repository"
     return base, "no_registry"
 
 
+@dataclass(frozen=True, slots=True)
+class TrackProposal:
+    review_reason: str
+    proposed_track: dict[str, str] | None = None
+    proposed_watch: dict[str, object] | None = None
+
+
 def track_proposal(
-    entry: Entry, policy: PackagePolicy, removed: frozenset[str] = frozenset()
-) -> tuple[dict[str, str] | None, str]:
-    """Propose a namesake track for review, never a new effective binding."""
+    entry: Entry, policy: PackagePolicy, *, known: Set[str], removed: frozenset[str]
+) -> TrackProposal:
+    """Suggestions for review only. A watch must never become a namesake rule."""
     s = entry.subject
     if entry.track or entry.version_state != "untracked":
-        return None, "already_bound"
+        return TrackProposal("already_bound")
     if s.name in removed:
-        return None, "overlay_removed"
+        return TrackProposal("overlay_removed")
+    if any(key in known for key in policy.watch):
+        return TrackProposal("watch_only")
     if policy.comparison_track != s.name or policy.watch:
-        return None, "explicit_policy"
+        return TrackProposal("explicit_policy")
     if entry.origin == "source_tag" and s.go_module:
         from .ecosystems import go_proposal
 
-        rule = go_proposal(s)
-        return rule, "go_root_release" if rule else "needs_module_review"
+        # A module probe must not replace the Git identity used for advisories.
+        rule = go_proposal(s, entry.source0)
+        if not rule:
+            return TrackProposal("needs_module_review")
+        key = f"{s.name}@release"
+        if key in removed:
+            return TrackProposal("overlay_removed")
+        if key in known:
+            return TrackProposal("auxiliary_exists")
+        return TrackProposal("go_root_release", proposed_watch={"track_id": key, "track": rule})
     if entry.origin != "source0":
-        return None, "needs_registry_identity"
+        return TrackProposal("needs_registry_identity")
     return _registry_proposal(s)
 
 
-def _registry_proposal(s: Subject) -> tuple[dict[str, str] | None, str]:
+def _registry_proposal(s: Subject) -> TrackProposal:
     if not s.project:
-        return None, "needs_registry_identity"
-    if s.version != s.rpm_version:
-        return None, "version_mismatch"
+        return TrackProposal("needs_registry_identity")
     if s.ecosystem == "PyPI":
+        if s.version != s.rpm_version:
+            return TrackProposal("version_mismatch")
         version = public_pypi_version(s.version)
         if version is None or version.is_prerelease:
-            return None, "needs_release_policy"
-        return {"source": "pypi", "pypi": s.project}, "pypi_release"
+            return TrackProposal("needs_release_policy")
+        return TrackProposal("pypi_release", {"source": "pypi", "pypi": s.project})
     if s.ecosystem != "crates.io":
-        return None, "needs_release_policy"
-    # Only a plain release round-trips; neither prerelease nor build labels may be lost.
-    if parse_semver(s.version) != (s.version, None):
-        return None, "needs_release_policy"
-    series = crate_series(s.version)
+        return TrackProposal("needs_release_policy")
+    # The series compares the numeric base. Withdrawal checks need the original +build.
+    base = s.rpm_version
+    if not base or parse_semver(s.version) != (base, None):
+        return TrackProposal("needs_release_policy")
+    series = crate_series(base)
     # The name can corroborate a maintenance line, never establish crate identity.
-    if series == s.version or s.name != f"rust-{s.project.replace('_', '-')}-{series}":
-        return None, "needs_series_policy"
-    return {"source": "crates_index", "cratesio": s.project, "series": series}, "crate_series"
+    if series == base or s.name != f"rust-{s.project.replace('_', '-')}-{series}":
+        return TrackProposal("needs_series_policy")
+    return TrackProposal(
+        "crate_series", {"source": "crates_index", "cratesio": s.project, "series": series}
+    )
+
+
+def _inspection(
+    spec: SpecFact | None, catalog: ResolvedCatalog, stream: str, enabled: bool
+) -> tuple[tuple[TargetSpecSummary, ...], SourceReview | None]:
+    # Architecture diagnostics survive version disagreement. Monitor polls do not
+    # consume the review or need to retain all package target declarations.
+    if not enabled or not spec:
+        return (), None
+    mode = catalog.tracking_mode(spec.name, stream)
+    return tuple(spec.targets.values()), source_review(spec, mode)
 
 
 def _entry(
@@ -201,8 +238,8 @@ def _entry(
         mappings=catalog.dependencies.packages,
     )
     origin = "unavailable"
-    # Per-target declarations survive version disagreement. A registry lookup cannot.
-    checks = tuple(spec.targets.values()) if spec and include_targets else ()
+    tag_archive = None
+    checks, review = _inspection(spec, catalog, stream, include_targets)
     if spec and spec.version and is_usable_rpm_version(spec.version):
         versions[name] = spec.version
         subject = replace(
@@ -214,12 +251,10 @@ def _entry(
             sources=tuple(ref.location for ref in spec.sources),
         )
         subject, origin = identify_source(subject, spec, track)
-        if (
-            origin in {"track", "source0"}
-            and track
-            and track_registry_identity(track.source, track.options)
-        ):
-            subject = replace(subject, candidate=_candidate(row, policy, track))
+        if origin == "source_tag":
+            tag_archive = extract_primary_source_url(spec)
+        elif origin in {"track", "source0"} and (candidate := _candidate(row, policy, track)):
+            subject = replace(subject, candidate=candidate)
     return Entry(
         subject,
         row["spec_commit"],
@@ -231,6 +266,8 @@ def _entry(
         row["reverse_dep_count"],
         checks,
         bool(spec and spec.has_bundled_vendor),
+        tag_archive,
+        review,
     )
 
 

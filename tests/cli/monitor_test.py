@@ -23,11 +23,12 @@ from lookout.cli import main
 from lookout.cli.collect import collection_writer
 from lookout.config import CatalogManager, PackagePolicy, SecretToken
 from lookout.config.packages import parse_packages
-from lookout.domains.monitoring import advisory
+from lookout.domains.monitoring import advisory, registry
 from lookout.domains.monitoring.collector import run_checks
 from lookout.domains.monitoring.collector.http import BudgetReached, EvidenceClient, FetchError
 from lookout.domains.monitoring.inventory import (
     Entry,
+    TrackProposal,
     load_inventory,
     monitor_scope,
     track_proposal,
@@ -41,8 +42,10 @@ from lookout.domains.monitoring.models import (
     Subject,
     resource_key,
 )
+from lookout.domains.monitoring.review import source_review
 from lookout.domains.rpm_spec.models import (
     DisabledCheck,
+    SourceIdentity,
     SpecFact,
     SpecFileRef,
     TargetSpecSummary,
@@ -221,12 +224,54 @@ def test_track_proposals_require_release_identity_and_policy(
     subject = Subject(name, version, ecosystem, project, rpm_version=version)
     entry = Entry(subject, _HEAD, 10, 0, "source0", None, "untracked", 0, (), False)
     policy = PackagePolicy(name, name)
-    assert track_proposal(entry, policy)[0] == expected
+    assert _suggest(entry, policy).proposed_track == expected
     if expected:
-        assert track_proposal(replace(entry, origin="conflict"), policy)[0] is None
-        assert track_proposal(entry, replace(policy, comparison_track=None))[0] is None
-        assert track_proposal(entry, replace(policy, watch=("foo",)))[0] is None
-        assert track_proposal(replace(entry, track=name), policy)[0] is None
+        assert _suggest(replace(entry, origin="conflict"), policy).proposed_track is None
+        assert _suggest(entry, replace(policy, comparison_track=None)).proposed_track is None
+        assert _suggest(entry, replace(policy, watch=("foo",))).proposed_track is None
+        assert _suggest(replace(entry, track=name), policy).proposed_track is None
+
+
+@pytest.mark.parametrize(
+    ("release", "series"), [("0.9.0+wasi-snapshot-preview1", "0.9"), ("0.9.0-rc.1+build", None)]
+)
+def test_cargo_series_is_not_the_exact_withdrawal_key(release: str, series: str | None) -> None:
+    name = "rust-wasi-0.9"
+    subject = Subject(name, release, "crates.io", "wasi", rpm_version="0.9.0")
+    entry = Entry(subject, _HEAD, 10, 0, "source0", None, "untracked", 0, (), False)
+    proposal = _suggest(entry, PackagePolicy(name, name)).proposed_track
+    assert (proposal and proposal["series"]) == series
+
+    def fetch(url: str, **kwargs: object) -> bytes:
+        return json.dumps({"name": "wasi", "vers": release, "yanked": True}).encode()
+
+    (withdrawal,) = registry.check(subject, fetch)
+    assert withdrawal.state == "yanked"
+
+
+def _suggest(entry: Entry, policy: PackagePolicy) -> TrackProposal:
+    return track_proposal(entry, policy, known=frozenset(), removed=frozenset())
+
+
+def test_source_review_keeps_distinct_inputs_without_inventing_a_branch() -> None:
+    url = "https://src.fedoraproject.org/rpms/example"
+    local = SourceIdentity("widget", _HEAD, "1", (SpecFileRef(0, "series"),), url)
+    ref = source_review(local, "untracked")
+    assert ref and ref.kind == "dist_git" and ref.reference == url
+    assert ref.distribution_url == "https://packages.fedoraproject.org/pkgs/example/"
+    for bad in (url + "?token=bad", url.replace("src.", "user@src."), url + "/../../other"):
+        ref = source_review(replace(local, url=bad), "untracked")
+        assert ref and ref.kind == "local" and ref.reference == "series"
+        assert ref.distribution_url is None
+    assert source_review(local, "disabled") is None
+    assert source_review(local, "watching") is None
+    archive = f"https://github.com/example/thing/archive/{_HEAD}.tar.gz"
+    parts = tuple(SpecFileRef(i, archive) for i in (0, 2))
+    review = source_review(replace(local, sources=parts), "untracked")
+    assert review and review.kind == "components"
+    assert [n for n, _, _ in review.components] == [0, 2]
+    ambiguous = source_review(replace(local, sources=parts[:1] * 2), "untracked")
+    assert ambiguous and ambiguous.kind == "unresolved"
 
 
 def test_go_proposal_requires_the_exact_module_and_a_root_tag() -> None:
@@ -234,13 +279,30 @@ def test_go_proposal_requires_the_exact_module_and_a_root_tag() -> None:
     subject = Subject(
         "widget", "v2.0.1", "GIT", f"https://{repo}", rpm_version="2.0.1", go_module=repo + "/v2"
     )
-    entry = Entry(subject, _HEAD, 10, 0, "source_tag", None, "untracked", 0, (), False)
+    entry = Entry(
+        subject, _HEAD, 10, 0, "source_tag", None, "untracked", 0, (), False,
+        source0=f"https://{repo}/archive/v2.0.1.tar.gz",
+    )
     policy = PackagePolicy("widget", "widget")
-    rule, _ = track_proposal(entry, policy)
-    assert rule and rule["url"] == "https://proxy.golang.org/github.com/!team/sample/v2/@latest"
+    result = _suggest(entry, policy)
+    key = "widget@release"
+    assert result.proposed_track is None
+    assert result.proposed_watch and result.proposed_watch["track_id"] == key
+    rule = result.proposed_watch["track"]
+    assert isinstance(rule, dict) and rule["source"] == "go_proxy"
+    assert rule["url"] == "https://proxy.golang.org/github.com/!team/sample/v2/@latest"
+    for known, removed, reason in (
+        ({key}, set[str](), "auxiliary_exists"), (set[str](), {key}, "overlay_removed")
+    ):
+        assert track_proposal(entry, policy, known=known, removed=frozenset(removed)) == (
+            TrackProposal(reason)
+        )
+    for asset in ("releases/download/v2.0.1/asset.tar.gz", "archive/v2.0.1.tar.xz"):
+        other = replace(entry, source0=f"https://{repo}/{asset}")
+        assert _suggest(other, policy).proposed_watch is None
     for module in (None, repo, repo + "/v3", repo + "/submodule/v2"):
         other = replace(entry, subject=replace(subject, go_module=module))
-        assert track_proposal(other, policy)[0] is None
+        assert _suggest(other, policy).proposed_watch is None
 
 
 @pytest.mark.parametrize("check", ["security", "registry"])
@@ -435,6 +497,11 @@ def test_one_index_two_lines_offline_replay_and_revision_guard(
         assert dict(conn.execute("select name,yanked_state from package_projection")) == dict(
             zip(_NAMES, ("yanked", "available"), strict=True)
         )
+        notes = dict(conn.execute(
+            "SELECT name,json_extract(fact_json,'$.details[0]') FROM observations "
+            "JOIN packages USING(pkg_id) WHERE domain='yanked'"
+        ))
+        assert notes[_NAMES[0]].startswith("Release review: 2.0.0") and not notes[_NAMES[1]]
         with pytest.raises(StalePublicationError):
             commit_package_batch(
                 conn,

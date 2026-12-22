@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from lookout.cli._common import add_catalog_arguments
 from lookout.cli.collect import CollectorBusy, collection_writer, exclusive_run
-from lookout.config import CatalogManager
+from lookout.config import CatalogManager, ResolvedCatalog
 from lookout.config.runtime import load_secret_file
 from lookout.domains.monitoring.inventory import (
     Entry,
@@ -39,9 +39,13 @@ from lookout.kernel.db import now_sec
 from lookout.kernel.projection import MONITOR_DOMAINS
 
 
-def _row(entry: Entry) -> dict[str, Any]:
+def _row(entry: Entry, catalog: ResolvedCatalog, stream: str) -> dict[str, Any]:
     s = entry.subject
+    policy = catalog.policy_for(s.name, stream)
     return {
+        "tracking_mode": catalog.tracking_mode(s.name, stream),
+        "watch": [track.track_id for track in catalog.active_watches(policy)],
+        "source_review": asdict(entry.review) if entry.review else None,
         "package": s.name,
         "reverse_dep_count": entry.dependents,
         "packaged_version": s.rpm_version,
@@ -92,10 +96,11 @@ def _inspect(
     if gaps:
         items: list[dict[str, Any]] = []
         for name, entry in inv.entries.items():
-            proposal, reason = track_proposal(
-                entry, catalog.policy_for(name, stream), manager.removed_tracks
+            proposal = track_proposal(
+                entry, catalog.policy_for(name, stream),
+                known=catalog.tracks.keys(), removed=manager.removed_tracks,
             )
-            items.append(_row(entry) | {"proposed_track": proposal, "review_reason": reason})
+            items.append(_row(entry, catalog, stream) | asdict(proposal))
         return data | {"total": inv.total, "items": items}
     name = str(args.package)
     entry = inv.entries.get(name)
@@ -120,10 +125,10 @@ def _inspect(
         ]
     return (
         data
-        | _row(entry)
+        | _row(entry, catalog, stream)
         | {
             "comparison_track": policy.comparison_track,
-            "watch": policy.watch,
+            "declared_watch": policy.watch,
             "declared_monitors": sorted(policy.monitors),
             "declared_disabled": sorted(policy.disabled_monitors),
             "disabled": sorted(disabled),
@@ -242,7 +247,7 @@ def _budget(raw: str) -> int:
 def configure_parsers(sub: Any) -> None:
     for command, help_text in (
         ("explain", "Inspect one published package and its rule provenance offline"),
-        ("gaps", "Rank untracked packages and suggest Source0 tracks for offline review"),
+        ("gaps", "Rank comparison gaps, distinguishing absent bindings from watch-only rules"),
         ("repo-check", "Index published RPM versions, providers and requirement owners"),
         ("monitor", "Check a published inventory against a bounded public provider"),
     ):

@@ -28,13 +28,21 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
   A nonempty %check is **not** proof of a passing test.
 * `gaps`: untracked version comparisons, ordered by descending reverse dependency
   count then name. An absent comparison does not imply absent source evidence.
-  Each row includes a proposed_track object or null and a review_reason. These
-  are suggestions, never writes. Review exact Source0, stream policy and current
-  release before adding a namesake rule to versions.toml. Explicit removals,
+  `tracking_mode` distinguishes missing rules from `watching` (observing
+  without a comparison). Review `source_review` and `review_reason` before
+  accepting a `proposed_track` or `proposed_watch`. Both are suggestions,
+  never writes. Local filenames, distribution packaging URLs and pinned
+  commits cannot select an upstream branch. A composite snapshot lists its
+  Source numbers, not a single inferred revision. Explicit removals,
   watches, pinned patches, prereleases and conflicting identities are not filled.
-  A Go suggestion requires the declared module to agree with the repository,
-  tag and major. Check the module proxy and review the change in advisory
-  identity before replacing Git evidence.
+  A stable Cargo archive with a +build suffix can establish a maintenance
+  line when its numeric base matches the RPM version. Withdrawal checks
+  still require the exact artifact. A Go suggestion must round-trip through
+  the same root-module archive parser as collection. A tag on a release asset
+  is insufficient. Go suggestions are auxiliary watches only: verify the
+  tagged go.mod, proxy response and intended series, then explicitly bind
+  `watch` for the stream. Do not replace Git evidence used by security.
+  An occupied or locally removed auxiliary key is not reused automatically.
 * `monitor`: repeat `--package` to sample a cohort. Omit it to consider the stream.
   A targeted registry check also reads the configured Rust compiler, but only
   checks and publishes the named packages. Ecosystem checks need the full
@@ -46,11 +54,19 @@ lookout monitor "$@" --check registry --package rust-syn-2 --max-requests 0
 
 A standard Cargo series can reuse a fresh registry index from the same project.
 One index supplies all requested lines; each excludes withdrawn and prerelease
-versions independently. Only due or new lines may borrow. Backoff, a newer
-track probe, an invalid index or an ambiguous identity cannot be overridden.
+versions independently. Backoff blocks borrowing until the retry is due.
+Only an index checked after the last attempt can then supersede a failure.
+A cached release outside the declared line is a miss; an out-of-line probe
+fails only its track. Neither may authorize an upgrade.
 The comparison expires no later than its inputs. Reuse does not count as a
 network probe, refresh the index or manufacture a last successful probe time.
 A cache miss uses the normal version runner.
+
+A **Release review** note on a crate withdrawal check is a packaging lead,
+not an upgrade verdict. It uses the same index response and cannot change
+the withdrawal state, candidate version or MSRV check. An exact `0.0.x`
+line may need a separate package. A preview can become stable at its own
+numeric version. An expired observation is historical, not a new finding.
 
 ## Cross-check a SPEC gap against published RPMs
 
