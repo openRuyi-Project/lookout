@@ -151,9 +151,10 @@ def withdrawal(settings, version, io):
     row = distribution(settings, version, io)
     if row is None:
         return metadata(settings, version, io)
-    status = row.get('yanked')
+    # Simple API yanking is optional and only truthy values mark a file withdrawn.
+    status = row.get('yanked', False)
     return Release(name=project(settings), source='PyPI', url=row['url'],
                    license_expression=None, license_declaration=None,
-                   yanked=True if isinstance(status, str) else status,
+                   yanked=bool(status) if isinstance(status, str) else status,
                    yanked_reason=status if isinstance(status, str) else None,
                    withdrawal_field='file yanked')
