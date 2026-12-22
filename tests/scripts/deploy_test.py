@@ -11,36 +11,38 @@ import subprocess
 from pathlib import Path
 from shutil import copyfile
 
-import pytest
-
 from lookout.cli import build_parser
 from lookout.domains.monitoring.models import SCOPES
 
 
-@pytest.mark.parametrize("trial", [False, True])
 def test_monitor_units_follow_the_cli_and_isolate_trial_data(
-    tmp_path: Path, repo_root: Path, trial: bool
+    tmp_path: Path, repo_root: Path
 ) -> None:
     render = repo_root / "deploy/optional/render-monitors.sh"
     stage = tmp_path / "units"
     image = "f" * 64
     command = ["bash", str(render), image, "/isolated/trial", str(stage)]
     assert subprocess.run([*command, "--typo"], capture_output=True).returncode == 2
-    if trial:
-        command.append("--capacity-trial")
     subprocess.run(command, check=True)
     parser = build_parser()
-    expected = {"registry": 120, "ecosystems": 90} if trial else {}
+    expected = {"registry": 120, "ecosystems": 90}
     scopes: set[str] = set()
     for unit in stage.glob("*.container"):
         lines = unit.read_text(encoding="utf-8").splitlines()
         assert f"Image={image}" in lines
-        assert [line for line in lines if line.startswith("Volume=")] == [
+        github = unit.stem == "lookout-ng-monitor-github"
+        token = "/config/monitor-github.token"
+        volumes = [
             "Volume=/isolated/trial/config/web.toml:/config/web.toml:ro,z",
             "Volume=/isolated/trial/data:/data:rw,z",
         ]
+        if github:
+            volumes.insert(1, f"Volume=/isolated/trial{token}:{token}:ro,z")
+        assert [line for line in lines if line.startswith("Volume=")] == volumes
         (cmd,) = [line.removeprefix("Exec=") for line in lines if line.startswith("Exec=")]
         args = parser.parse_args(shlex.split(cmd)[1:])
+        assert args.github_token_file == (token if github else None)
+        assert args.summary == github
         assert args.command == "monitor" and args.max_requests == 100
         assert args.max_seconds == expected.get(args.check, 30)
         assert f"TimeoutStartSec={args.max_seconds + 90}" in lines

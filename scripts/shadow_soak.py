@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, TypeAdapter
 
@@ -55,6 +55,34 @@ class Preflight(BaseModel):
             and self.catalog_digest == first.catalog_digest
             and self.stream_fingerprint == first.stream_fingerprint
         )
+
+
+class GitHubRun(BaseModel):
+    check: Literal["github"]
+    stream: str
+    catalog_digest: str
+    stream_fingerprint: str
+    github_complete: bool
+    github_full_scope: bool
+    github_pages_at: int | None
+    interrupted: str | None
+    github_deferred: list[str]
+
+
+def _full_scans(
+    runs: Sequence[GitHubRun], first: StatusView, last: StatusView,
+) -> tuple[int, int]:
+    # Package links prove presence, not absence. Replaying cached pages does
+    # not advance the oldest issue-page watermark of a complete scan.
+    stamps = sorted({
+        stamp for r in runs
+        if r.stream == first.stream_id and r.github_full_scope and r.github_complete
+        and r.catalog_digest == first.catalog_digest
+        and r.stream_fingerprint == first.stream_fingerprint
+        and r.interrupted is None and not r.github_deferred
+        and (stamp := r.github_pages_at) is not None and first.now <= stamp <= last.now
+    })
+    return len(stamps), max(b - a for a, b in pairwise((first.now, *stamps, last.now)))
 
 
 def _inventory_issues(s: StatusView, first: StatusView) -> set[str]:
@@ -185,13 +213,21 @@ def _health(
 
 
 def assess(
-    samples: Sequence[StatusView], preflight: Preflight | None, max_errors: int
+    samples: Sequence[StatusView], preflight: Preflight | None, max_errors: int,
+    github_runs: Sequence[GitHubRun] = (),
 ) -> dict[str, Any]:
     first, last = samples[0], samples[-1]
     blockers, recovery = _health(samples, max_errors)
     blockers.update(_window(samples))
     if not preflight or not preflight.matches(first):
         blockers.add("full_preflight_missing_or_mismatched")
+    scans, gap = _full_scans(github_runs, first, last)
+    github = recovery["github"]
+    github.update(full_scans=scans, max_full_scan_gap_sec=gap)
+    if not scans:
+        blockers.add("missing_full_scan:github")
+    elif gap > github["limit_sec"]:
+        blockers.add("full_scan_gap:github")
     return {
         "stream": first.stream_id, "samples": len(samples),
         "start": first.now, "end": last.now,
@@ -209,6 +245,7 @@ def assess(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--preflight", type=Path, help="Full preflight JSON; required to pass")
+    parser.add_argument("--github-runs", type=Path, help="GitHub monitor JSONL; required to pass")
     parser.add_argument("--max-error-packages", type=int, default=0)
     parser.add_argument("samples", nargs="+", type=Path, help="Status JSON files in time order")
     args = parser.parse_args(argv)
@@ -220,10 +257,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.preflight else None
         )
         samples = [_STATUS.validate_json(p.read_bytes(), strict=True) for p in args.samples]
+        runs: list[GitHubRun] = []
+        if args.github_runs:
+            with args.github_runs.open("rb") as lines:
+                runs = [GitHubRun.model_validate_json(line, strict=True) for line in lines]
     except OSError, ValueError:
-        print("Invalid or unreadable preflight/status input", file=sys.stderr)
+        print("Invalid or unreadable preflight/status/GitHub input", file=sys.stderr)
         return 2
-    result = assess(samples, preflight, args.max_error_packages)
+    result = assess(samples, preflight, args.max_error_packages, runs)
     print(json.dumps(result))
     return int(bool(result["blockers"]))
 

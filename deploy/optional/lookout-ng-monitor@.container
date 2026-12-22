@@ -18,6 +18,7 @@ Group=10001
 Network=pasta
 HttpProxy=false
 Volume=@MONITOR_ROOT@/config/web.toml:/config/web.toml:ro,z
+@AUTH_MOUNT@
 Volume=@MONITOR_ROOT@/data:/data:rw,z
 ReadOnly=true
 NoNewPrivileges=true
@@ -26,7 +27,7 @@ Tmpfs=/tmp:rw,nosuid,nodev,size=512m,mode=1777
 Memory=8g
 PidsLimit=512
 LogDriver=journald
-Exec=/opt/venv/bin/lookout monitor --catalog-dir /app/catalog/openruyi --overlay /config/web.toml --stream creek --check %i --max-requests @REQUESTS@ --max-seconds @SECONDS@
+Exec=/opt/venv/bin/lookout monitor --catalog-dir /app/catalog/openruyi --overlay /config/web.toml --stream creek --check %i --max-requests @REQUESTS@ --max-seconds @SECONDS@@AUTH_ARG@
 
 [Service]
 Type=oneshot

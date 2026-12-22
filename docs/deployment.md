@@ -271,9 +271,15 @@ partial or incomparable evidence as agreement. Keep old and new timestamps.
 
 The [template units](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html#template-files)
 in `deploy/optional/` are deliberately outside the default installation.
-Each instance runs **one** check against a published inventory. No secret
-mount, no background scheduler in the application. For an isolated trial
-prepare a separate `$ROOT/exp-monitors/` with its own restored `data/` and
+Each instance runs **one** check against a published inventory. Only the
+GitHub monitor receives a separate read-only bind of `config/monitor-github.token`
+(mode `0400` or `0600`). Provision a dedicated credential limited to public
+repository reads. Do not use the collector's token, mount a directory of secrets,
+or put a token in a unit, environment variable or log. The generated GitHub unit
+requires this file. Missing credentials must not cause an anonymous fallback.
+Manual runs without `--github-token-file` are anonymous.
+
+For an isolated trial prepare a separate `$ROOT/exp-monitors/` with its own restored `data/` and
 `config/web.toml` resolving the same catalog. Use the same pinned image as
 the trial's full collector. Render for inspection only:
 
@@ -288,27 +294,21 @@ done
 sha256sum "$STAGE"/*
 ```
 
-The table in `deploy/optional/render-monitors.sh` is the single source of
-UTC slots and per-check caps. It preserves the previous fallback (100 requests,
-30 seconds), not unverified values from host drop-ins. Before a switch,
-record each effective `ExecStart` and all overrides. Promote measured values
-into the table only after at least 12 hours of stable shadow measurements;
-review schedule overlap and rerender the committed revision. The service
-timeout reserves 90 seconds beyond its HTTP budget.
+Render the same schedule for shadow and release. The table in
+`deploy/optional/render-monitors.sh` is the only source of UTC slots and caps.
+Registry has 120 HTTP seconds every five minutes, ecosystems 90 every ten,
+and license 30 every ten. Each run allows at most 100 requests. The service
+timeout adds 90 seconds for non-HTTP work. Registry and license retain one
+lock: license can fetch candidate releases missing from the registry run.
+The separate `--capacity-trial` switch is retired. Do not run a second
+schedule or overlay host budget overrides.
 
-For an isolated throughput comparison only, use a new staging directory:
-
-```sh
-bash "$BUILD/deploy/optional/render-monitors.sh" "$IMAGE" "$ROOT/exp-monitors" \
-  "$BUILD/capacity-trial" --capacity-trial
-```
-
-The trial changes only registry (120 seconds) and ecosystems (90 seconds)
-plus their derived service timeouts. Registry and license share a process
-lock; keep license at 30 seconds and check for skipped ticks. Compare
-per-host `http_renewals`, overdue keys and service wall time, not just
-`requests`. Break down `yanked` by ecosystem: registry owns Rust and PyPI;
-ecosystems owns Go. Do not mix profiles in one soak window or run both schedules.
+These are candidate settings, not evidence of sustainable capacity. Measure
+at least two six-hour cycles in isolation before starting the final 24-hour
+window. Compare per-host `http_renewals`, overdue keys, skipped ticks and wall
+time. Do not count PyPI requests as Rust throughput. Even with zero latency,
+2,059 cold keys take at least 21 registry ticks; seed a cold inventory before
+measuring steady-state recovery.
 
 The renderer produces concrete `lookout-ng-monitor-<scope>` names so old
 `lookout-ng-monitor@<scope>.container.d/budget.conf` files cannot override
@@ -329,8 +329,8 @@ The default three timers do **not** renew optional checks. After approval
 for a specific DB, install only its matching rendered timers in the user systemd
 directory. Check the next firings before enabling any. These [calendar
 slots](https://man7.org/linux/man-pages/man7/systemd.time.7.html) repeat every
-ten minutes (five for registry refresh slots and GitHub pagination), leave headroom around the default 30-second HTTP
-budget and refresh EOL just after UTC midnight. They are not lock reservations. Review exit codes
+ten minutes (five for registry and GitHub). EOL starts just after UTC midnight.
+Slots are not lock reservations. Review exit codes
 and completed JSON reports: exit 75 is a skipped tick even if systemd treats it
 as success. Stop optional timers and OBS if full collection stops. Do not
 extend evidence deadlines to hide missed refreshes.
@@ -370,12 +370,29 @@ Record the actual image IDs of the running Web and writer units, full preflight,
 catalog digest, stream fingerprint and raw reports under one candidate directory.
 Restart the window after a change. Record a raw `/api/v1/status?stream=creek`
 JSON file every two minutes for at least 24 hours, in UTC timestamp order.
-Review the ordered samples in a project environment on the
-**analysis** machine (not the service container):
+Use the same candidate's GitHub monitor stdout, one original JSON object per
+invocation (`--summary` omits the long review list). Keep the raw journal
+and compare scheduled starts with reported completions and exit codes,
+including 75 and nonzero exits. Do not count a retry as a fresh scan.
+For example, with journald and UTC window boundaries on the service host:
+
+```sh
+set -o pipefail
+journalctl --user CONTAINER_NAME=lookout-ng-monitor-github \
+  --since "$START_UTC" --until "$END_UTC" -o cat --no-pager > "$RUN_DIR/github.log"
+jq -c 'select(.check == "github")' "$RUN_DIR/github.log" > "$RUN_DIR/github.jsonl"
+test -s "$RUN_DIR/github.jsonl"
+```
+
+Confirm the filter selects this instance and that the output is intact; if
+the journal includes non-JSON diagnostic lines, extract the original monitor
+records separately. No run file, no release pass. Review the ordered samples
+in a project environment on the **analysis** machine (not the service container):
 
 ```sh
 PYTHONPATH="$PWD/src:$PWD" .venv/bin/python scripts/shadow_soak.py \
-  --preflight "$RUN_DIR/preflight-container-full.json" "$RUN_DIR"/status-*.json
+  --preflight "$RUN_DIR/preflight-container-full.json" \
+  --github-runs "$RUN_DIR/github.jsonl" "$RUN_DIR"/status-*.json
 ```
 
 Exit 2 means invalid input. Exit 1 lists blockers, including gaps over five
@@ -390,7 +407,7 @@ check is not recovery. These are acceptance limits, not cache leases.
 | rpm_spec, obs_build, requires | Every package checked and zero stale at every sample. |
 | security, eol | Start clean. Recover within 15 minutes. |
 | upstream_version, upstream_requirements | Recover within 45 minutes. |
-| github | Recover within 75 minutes, including quota waits. |
+| github | Recover within 75 minutes. Full scans must also span the window with no gap over 75 minutes, including the first and last intervals. |
 | yanked, toolchain, license, ecosystem_requires | Recover within 90 minutes. While behind, set a new low for stale count with a newer successful check at least every 30 minutes. |
 
 For an allowed initial backlog the clock starts at the first sample. Aggregate
@@ -404,14 +421,23 @@ for a documented, reviewed baseline and verify the error identities separately.
 Check `min_active` against expected per-domain coverage; most release checks
 apply to subsets. Keep the original files: the gate cannot see between samples.
 
-Exit 0 is **only** the sampled health gate. Status cannot verify an image ID,
-individual findings, KEV freshness or scan completeness. Before routing traffic:
+Full GitHub scans require the same stream, catalog and stream fingerprint,
+no package filter, at least one enabled package, no interruption and no
+deferred links. Count each oldest issues-page timestamp once, not each
+successful replay. Missing scans or gaps block release independently of
+package freshness.
+
+Exit 0 is **only** the sampled health and GitHub coverage gate. It does not
+verify image IDs, individual findings, KEV freshness or host persistence. Before routing traffic:
 
 * Inspect `/api/v1/kev?stream=creek` (current feed, version and check/expiry
   times) and `/api/v1/security?stream=creek` (coverage counts and missing
   records). Recheck known KEV positives, withdrawals and license changes.
-* Require a complete GitHub scan with no deferred packages. Review source
-  failures, explicit ecosystem checks and any exceptions, not just timer status.
+* Confirm the dedicated account has `Linger=yes`. Log out all of its
+  interactive sessions, then verify a scheduled repo-check ran in their
+  absence: retain the actual start, successful exit (not 75), and later
+  repository check time for all targets. Review source failures, explicit
+  ecosystem checks and any exceptions, not just timer status.
 * Repeat same-window comparison and the isolated restore drill. Rehearse
   switching back to the previous endpoint. Keep the previous instance intact
   until a human signs off.

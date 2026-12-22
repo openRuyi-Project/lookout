@@ -14,7 +14,7 @@ import pytest
 
 from lookout.kernel.projection import MONITOR_DOMAINS
 from lookout.web.status import DomainStatus, StatusView
-from scripts.shadow_soak import Preflight, assess, main
+from scripts.shadow_soak import GitHubRun, Preflight, assess, main
 
 _PREFLIGHT = Preflight.model_validate({
     "stream": "creek", "catalog_digest": "catalog", "stream_fingerprint": "stream",
@@ -23,6 +23,14 @@ _PREFLIGHT = Preflight.model_validate({
         "host_and_paths", "rpm_sandbox", "git_remote", "obs_api", "nvchecker", "pypi_pool",
     )],
 })
+_SCANS = [
+    GitHubRun(
+        check="github", stream="creek", github_complete=True, github_full_scope=True,
+        catalog_digest="catalog", stream_fingerprint="stream",
+        github_pages_at=t, interrupted=None, github_deferred=[],
+    )
+    for t in range(7200, 90000, 3600)
+]
 
 
 def _status(t: int) -> StatusView:
@@ -61,6 +69,38 @@ def test_window_needs_continuity_and_renewals() -> None:
     assert "less_than_24h" in assess([start], _PREFLIGHT, 0)["blockers"]
 
 
+def test_fresh_links_do_not_certify_repository_coverage() -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["missing_full_scan:github"]
+    rejected = [
+        _SCANS[0].model_copy(update=change) for change in (
+            {"catalog_digest": "other"}, {"stream_fingerprint": "other"},
+            {"stream": "2027"}, {"github_complete": False}, {"github_full_scope": False},
+            {"interrupted": "page 2 unavailable"}, {"github_deferred": ["bash"]},
+            {"github_pages_at": None}, {"github_pages_at": 3599}, {"github_pages_at": 90001},
+        )
+    ]
+    assert assess(samples, _PREFLIGHT, 0, rejected)["blockers"] == ["missing_full_scan:github"]
+
+
+@pytest.mark.parametrize("missing", [0, 11, -1])
+def test_full_scan_gaps_include_window_edges_and_ignore_replays(missing: int) -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    runs = _SCANS.copy()
+    runs.pop(missing)
+    report = assess(samples, _PREFLIGHT, 0, runs * 2)
+    assert report["blockers"] == ["full_scan_gap:github"]
+    assert report["recovery"]["github"]["full_scans"] == len(runs)
+    assert report["recovery"]["github"]["max_full_scan_gap_sec"] == 7200
+
+
+@pytest.mark.parametrize(("gap", "blockers"), [(4500, []), (4501, ["full_scan_gap:github"])])
+def test_full_scan_limit_is_inclusive(gap: int, blockers: list[str]) -> None:
+    samples = [_status(t) for t in range(3600, 90001, 300)]
+    first = _SCANS[0].model_copy(update={"github_pages_at": samples[0].now + gap})
+    assert assess(samples, _PREFLIGHT, 0, [first, *_SCANS[1:]])["blockers"] == blockers
+
+
 def _backlog(s: StatusView, domain: str, count: int, *, errors: int = 0) -> StatusView:
     return replace(
         s, stale_packages=count, error_packages=errors,
@@ -75,12 +115,12 @@ def test_recovery_across_utc_midnight_is_bounded() -> None:
     samples = [_status(t) for t in range(3600, 90001, 300)]
     for index in range(276, 278):
         samples[index] = _backlog(samples[index], "eol", 1, errors=1)
-    result = assess(samples, _PREFLIGHT, 1)
+    result = assess(samples, _PREFLIGHT, 1, _SCANS)
     assert not result["blockers"] and result["manual_review_required"]
     assert result["utc_days_crossed"] == 1 and result["min_active"]["license"] == 1
-    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["error_budget_exceeded"]
+    assert assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"] == ["error_budget_exceeded"]
     samples[278] = _backlog(samples[278], "eol", 1)
-    assert "recovery_exceeded:eol" in assess(samples, _PREFLIGHT, 1)["blockers"]
+    assert "recovery_exceeded:eol" in assess(samples, _PREFLIGHT, 1, _SCANS)["blockers"]
 
 
 def test_staleness_is_scoped_to_each_domain_not_the_union() -> None:
@@ -89,14 +129,14 @@ def test_staleness_is_scoped_to_each_domain_not_the_union() -> None:
         samples[i] = _backlog(samples[i], "github", 1)
     for i in range(21, 28):
         samples[i] = _backlog(samples[i], "yanked", 2 if i < 25 else 1)
-    result = assess(samples, _PREFLIGHT, 0)
+    result = assess(samples, _PREFLIGHT, 0, _SCANS)
     assert result["blockers"] == []
     assert result["recovery"]["github"]["max_recovery_sec"] == 3600
     assert result["recovery"]["yanked"]["max_no_progress_sec"] == 1200
 
     # A decreasing backlog is insufficient if no new successes are recorded.
     samples[25:28] = [_backlog(s, "yanked", 2) for s in samples[25:28]]
-    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["stalled:yanked"]
+    assert assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"] == ["stalled:yanked"]
     samples[25:28] = [
         replace(s, stale_packages=1, domains=tuple(
             replace(r, stale=1, last_ok_at=samples[21].now) if r.domain == "yanked" else r
@@ -104,7 +144,7 @@ def test_staleness_is_scoped_to_each_domain_not_the_union() -> None:
         ))
         for s in samples[25:28]
     ]
-    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["stalled:yanked"]
+    assert assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"] == ["stalled:yanked"]
 
 
 @pytest.mark.parametrize(("domain", "ticks", "reason"), [
@@ -121,7 +161,7 @@ def test_recovery_limits_include_the_sample_before_first_expiry(
 ) -> None:
     samples = [_status(t) for t in range(3600, 90001, 300)]
     samples[1:ticks + 1] = [_backlog(s, domain, 1) for s in samples[1:ticks + 1]]
-    assert f"{reason}:{domain}" in assess(samples, _PREFLIGHT, 0)["blockers"]
+    assert f"{reason}:{domain}" in assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"]
 
 
 def test_partial_window_is_not_convergence() -> None:
@@ -129,7 +169,7 @@ def test_partial_window_is_not_convergence() -> None:
     samples[0] = _backlog(samples[0], "security", 1)
     samples[1] = replace(samples[1], stale_packages=1)  # No stale domain explains this package.
     samples[-1] = _backlog(samples[-1], "license", 1)
-    assert set(assess(samples, _PREFLIGHT, 0)["blockers"]) == {
+    assert set(assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"]) == {
         "stale_start:security", "inconsistent_counts", "stale_end:license",
     }
 
@@ -141,6 +181,14 @@ def test_cli_rejects_incomplete_and_malformed_files(
     path.write_text(json.dumps(asdict(_status(3600))), encoding="utf-8")
     assert main([str(path)]) == 1
     assert "less_than_24h" in json.loads(capsys.readouterr().out)["blockers"]
+    runs = tmp_path / "github.jsonl"
+    runs.write_text(_SCANS[0].model_dump_json() + "\n", encoding="utf-8")
+    args = ["--github-runs", str(runs), str(path)]
+    path.write_text(json.dumps(asdict(_status(7200))), encoding="utf-8")
+    assert main(args) == 1
+    assert json.loads(capsys.readouterr().out)["recovery"]["github"]["full_scans"] == 1
+    runs.write_text("{}", encoding="utf-8")
+    assert main(args) == 2
     path.write_text("{}", encoding="utf-8")
     assert main([str(path)]) == 2
 
@@ -154,4 +202,4 @@ def test_a_disappearing_check_is_not_a_recovery(end: int) -> None:
         replace(row, last_ok_at=samples[end - 1].now) if row.domain == "toolchain" else row
         for row in samples[end].domains
     ))
-    assert assess(samples, _PREFLIGHT, 0)["blockers"] == ["unconfirmed_recovery:toolchain"]
+    assert assess(samples, _PREFLIGHT, 0, _SCANS)["blockers"] == ["unconfirmed_recovery:toolchain"]
