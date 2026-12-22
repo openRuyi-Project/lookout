@@ -39,6 +39,8 @@ SPDX-License-Identifier: MulanPSL-2.0
   {% set others = detail.monitoring.values() | rejectattr("domain", "equalto", "security") | list %}
   {% set pkg = detail.item %}
   {% set tracking = detail.upstream_tracking %}
+  {% set watching = pkg.tracking_mode == "watching" %}
+  {% set review = detail.source_review %}
   {% set req_check = detail.requires_check %}
   {% set cross_stream = detail.streams | length > 1 %}
   {% set has_rpm = detail.requires or req_check or pkg.requires_state != "untracked" %}
@@ -80,7 +82,8 @@ SPDX-License-Identifier: MulanPSL-2.0
         {% if previous %}
           <span class="state warn">{{ "Pending" if pending else "Stale" if check.is_stale else "Check failed" }}</span>
         {% else %}
-          {{ verdict(ver) }}
+          {% if watching %}<span class="state neutral">Watch only</span>
+          {% else %}{{ verdict(ver) }}{% endif %}
           {% if pkg.upstream_version and pkg.upstream_version != pkg.packaged_version %}<code>{{ pkg.upstream_version }}</code>{% endif %}
         {% endif %}
       </a>
@@ -400,8 +403,11 @@ SPDX-License-Identifier: MulanPSL-2.0
     <h2 id="version-heading">Upstream Version Evidence</h2>
     <p>
       {% if previous and fact %}
-        Previous comparison: <span class="badge">Historical evidence</span>
+        {{ "Previous watch:" if watching and not fact.comparison_source else "Previous comparison:" }} <span class="badge">Historical evidence</span>
         {% if tracking.pending_collection %}<span class="badge badge-warn">Tracking changed. Awaiting collection.</span>{% endif %}
+      {% elif watching %}
+        <span class="badge">Watch only</span>
+        Upstream observations do not imply an upgrade.
       {% elif not previous %}
         Comparison: <span class="badge badge-{{ ver.kind }}">{{ ver.text }}</span>
       {% endif %}
@@ -413,6 +419,8 @@ SPDX-License-Identifier: MulanPSL-2.0
     </p>
     {% if tracking.comparison_track is none %}
       <p>Version comparison disabled.</p>
+    {% elif watching %}
+      {% if not fact %}<p class="meta-text">Awaiting the first observation.</p>{% endif %}
     {% elif not tracking.track_defined %}
       <p class="meta-text">No upstream track for <code>{{ tracking.comparison_track }}</code>.</p>
     {% elif tracking.pending_collection or (not fact and tracking.comparison_track != pkg.name) %}
@@ -422,13 +430,43 @@ SPDX-License-Identifier: MulanPSL-2.0
       {% if tracking.track_label %}<p>Series: <code>{{ tracking.track_label }}</code></p>{% endif %}
       {% if tracking.watches %}<p>Watching: <code>{{ tracking.watches | join(", ") }}</code></p>{% endif %}
     {% endif %}
+    {% if review and not summary_only %}
+      <p>
+        {{ review.instruction }}
+        {% if review.kind == "dist_git" %}
+          <a rel="noreferrer" href="{{ review.reference }}">Declared Fedora repository</a>
+          {% if review.distribution_url %}
+            · <a rel="noreferrer" href="{{ review.distribution_url }}">Fedora builds and updates</a>
+          {% endif %}
+        {% elif review.reference %}<code>{{ review.reference }}</code>{% endif %}
+        {% if detail.spec_url %}<a href="{{ detail.spec_url }}">View SPEC</a>{% endif %}
+      </p>
+      {% if review.components %}
+        <ul>
+          {% for number, repository, commit in review.components %}
+            <li>Source{{ number }}: <code>{{ repository }} @ {{ commit }}</code></li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+      {% if detail.runtime_links %}
+        <p>Declared runtime names matching packages in this stream:</p>
+        <ul>
+          {% for link in detail.runtime_links %}
+            <li><code>{{ link.owner }}</code> requires
+              <a href="{{ detail_href(link.name, '?stream=' ~ detail.stream_id) }}">{{ link.name }}</a>
+              {% if link.constraint %}<code>{{ link.constraint }}</code>{% endif %}
+              · {{ link.targets | join(", ") }}</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    {% endif %}
     {% if tracking.notes and not summary_only %}<p class="meta-text">{{ tracking.notes }}</p>{% endif %}
     {% if fact %}
       {% if detail.comparison_changed %}
         <p>Comparison pending.{% if fact.spec_commit %} Previous SPEC <code>{{ fact.spec_commit }}</code>{% endif %}</p>
       {% endif %}
       {% if check and check.checked_at is not none %}
-        <p class="meta-text">Local comparison checked {{ utc(check.checked_at) }}</p>
+        <p class="meta-text">{{ "Watch checked" if watching else "Local comparison checked" }} {{ utc(check.checked_at) }}</p>
       {% endif %}
       {% if fact.comparison_track and fact.comparison_source %}
         <p>
@@ -467,7 +505,7 @@ SPDX-License-Identifier: MulanPSL-2.0
         <p class="meta-text">Note: {{ fact.reason }}</p>
       {% endif %}
       {% if fact.watches %}
-        {% if tracking.pending_collection %}<p class="meta-text">Previously observed watches</p>{% endif %}
+        {% if previous %}<p class="meta-text">Previously observed watches</p>{% endif %}
         <div class="table-box" role="region" aria-label="Watched auxiliary upstream tracks" tabindex="0">
         <table aria-label="Watched auxiliary upstream tracks">
           <thead>
@@ -484,6 +522,7 @@ SPDX-License-Identifier: MulanPSL-2.0
                 <th scope="row"><code>{{ w.track_id }}</code></th>
                 <td><code>{{ w.source }}</code></td>
                 <td>
+                  {% if (w.error or previous) and (w.version or w.revision) %}<span class="meta-text">Last known: </span>{% endif %}
                   {% if w.version %}<code>{{ w.version }}</code>{% endif %}
                   {% if w.revision and w.revision != w.version %}<code>{{ w.revision }}</code>{% endif %}
                   {% if w.track_id in detail.probe_checked_at %}
@@ -726,7 +765,9 @@ SPDX-License-Identifier: MulanPSL-2.0
           {% set many_links = domain == "github" and signal.details | length > 16 %}
           {% if many_links %}<details><summary>Show all repository links</summary>{% endif %}
           {% for note in signal.details %}
-            {% if domain == "github" and note | github_link %}
+            {% if domain == "yanked" and signal.ecosystem == "crates.io" and not signal.historical %}
+              <p><strong>{{ note }}</strong></p>
+            {% elif domain == "github" and note | github_link %}
               <a href="{{ note }}" rel="noopener noreferrer">{{ note }}</a>
             {% else %}
               <div>{{ note }}</div>

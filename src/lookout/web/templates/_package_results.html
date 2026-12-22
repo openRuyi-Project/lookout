@@ -44,7 +44,7 @@ SPDX-License-Identifier: MulanPSL-2.0
 {% if active_chips or active_queue %}
   <div class="chips" role="group" aria-label="Active filters">
     {% if active_queue %}
-      <a href="{{ exit_queue }}" aria-label="Leave {{ active_queue }} queue">Current work: {{ active_queue }} <span aria-hidden="true">×</span></a>
+      <a href="{{ exit_queue }}" aria-label="Leave {{ active_queue }} queue">{{ "Upstream rule" if active_tracking else "Current work" }}: {{ active_queue }} <span aria-hidden="true">×</span></a>
     {% endif %}
     {% for chip in active_chips %}
       <a href="{{ chip.remove_href }}"
@@ -106,7 +106,15 @@ SPDX-License-Identifier: MulanPSL-2.0
           </td>
           <td data-key="Upstream">
             {%- set ver = pkg.version_state | version_status -%}
-            {%- if pkg.version_state == "current" and pkg.upstream_version == pkg.packaged_version and pkg.packaged_version -%}
+            {%- if pkg.tracking_mode == "watching" -%}
+              <a class="upstream" href="{{ url }}#version-heading">Watch only</a>
+            {%- elif pkg.tracking_mode == "untracked" -%}
+              <a class="quiet" href="{{ url }}#version-heading">Untracked</a>
+            {%- elif pkg.tracking_mode == "disabled" -%}
+              <span class="quiet">Disabled</span>
+            {%- elif pkg.version_state == "untracked" -%}
+              <a class="quiet" href="{{ url }}#version-heading">Pending</a>
+            {%- elif pkg.version_state == "current" and pkg.upstream_version == pkg.packaged_version and pkg.packaged_version -%}
               <span class="quiet">{{ "Last matched" if "upstream_version" in pkg.stale_domains else "Current" }}</span>
             {%- elif pkg.upstream_version -%}
               <a class="upstream" href="{{ url }}#version-heading" title="{{ ver.text }}">
@@ -171,7 +179,10 @@ SPDX-License-Identifier: MulanPSL-2.0
   </table>
 {% else %}
   <div class="empty">
-    {% if view.action %}
+    {% if active_tracking %}
+      <h2>No matching packages for this upstream rule.</h2>
+      <p><a href="{{ exit_queue }}">Include other tracking modes</a></p>
+    {% elif view.action %}
       <h2>No matching current evidence.</h2>
       {% if active_chips %}<p><a href="{{ clear_href }}">Remove filters and keep this queue</a></p>{% endif %}
       <p>Unrun and expired checks do not prove absence. <a href="/status?stream={{ view.stream_id }}">Check collection</a></p>

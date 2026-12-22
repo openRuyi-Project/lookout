@@ -402,7 +402,7 @@ def export_worklist(
         bound = listing_targets(conn, stream, query)
         query = action_scope(conn, catalog, query, params.action, now)
         rows = query.worklist(conn, now)
-        items = tuple(public_item(row, stream, bound, now) for row in rows)
+        items = tuple(public_item(row, catalog, bound, now) for row in rows)
         evidence = (
             worklist_monitoring(conn, catalog, stream.stream_id, tuple(i.name for i in items), now)
             if params.monitoring else {}

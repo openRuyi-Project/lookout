@@ -952,6 +952,7 @@ def test_web_renders_upstream_version_commit_and_watch_evidence(
         stale = client.get("/packages/glibc", headers={"If-None-Match": page.headers["etag"]})
         assert stale.status_code == 200
         assert "Stale evidence" in stale.text and "2.40" in stale.text
+        assert "Last known:" in stale.text and "Last known:" not in page.text
         assert "Previous comparison:" in stale.text and "Commit changed" not in stale.text
 
 
@@ -1465,7 +1466,8 @@ def test_published_providers_follow_target_and_both_clocks(
 
 
 def _identity(
-    stream: StreamConfig, directory: str, rpm: str, *, version: str = "1"
+    stream: StreamConfig, directory: str, rpm: str, *, version: str = "1",
+    sources: tuple[SpecFileRef, ...] = (),
 ) -> ObservationWrite:
     targets = {
         tid: TargetSpecSummary(
@@ -1493,7 +1495,7 @@ def _identity(
         description=None,
         buildsystem=None,
         go_module=None,
-        sources=(),
+        sources=sources,
         subpackages=(rpm + "-gui",),
         patch_cves=(),
         changelog_cves=(),
@@ -1503,6 +1505,38 @@ def _identity(
         targets=targets,
     )
     return _fresh(directory, "rpm_spec", "ok", encode_spec_fact(spec))
+
+
+def test_watch_retains_current_subpackage_dependency_evidence(
+    tmp_path: Path, fixture_catalog: ResolvedCatalog,
+) -> None:
+    stream = fixture_catalog.streams["creek"]
+    db = tmp_path / "links.db"
+    names = frozenset({"avahi", "tk"})
+    now = 101
+    with closing(open_writer(db)) as w:
+        sync_catalog_streams(w, fixture_catalog, now=100)
+        commit_package_batch(
+            w,
+            sources=[
+                PackageSourceWrite("creek", n, spec_commit="abc", packaged_version="1")
+                for n in names
+            ],
+            observations=[_identity(stream, "avahi", "main", sources=(SpecFileRef(0, "local"),))],
+            publication=SpecInventory("creek", fixture_catalog, None, "a" * 40, names),
+            now=100,
+        )
+    with TestClient(create_app(db_path=db, catalog=fixture_catalog, clock=lambda: now)) as client:
+        url = "/api/v1/packages/avahi?stream=creek"
+        data = client.get(url).raise_for_status().json()
+        assert data["item"]["tracking_mode"] == "watching"
+        (edge,) = data["runtime_links"]
+        assert (edge["owner"], edge["name"]) == ("main-gui", "tk")
+        assert set(edge["targets"]) == set(stream.targets)
+        html = client.get("/packages/avahi").raise_for_status().text
+        assert 'href="/packages/tk?stream=creek"' in html and "main-gui" in html
+        now = 3700
+        assert not client.get(url).raise_for_status().json()["runtime_links"]
 
 
 def test_dependency_review_has_two_independent_paging_units(published_client: TestClient) -> None:

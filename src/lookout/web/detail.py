@@ -23,6 +23,7 @@ from lookout.config import BuildTarget, PackagePolicy, ResolvedCatalog, StreamCo
 from lookout.domains.monitoring.inventory import identify_source
 from lookout.domains.monitoring.kev import KevFeed, read_kev
 from lookout.domains.monitoring.models import Finding, Subject, effective_disabled, rule_fingerprint
+from lookout.domains.monitoring.review import SourceReview, source_review
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -484,6 +485,14 @@ def _tracking(
 
 
 @dataclass(frozen=True, slots=True)
+class RuntimeLink:
+    name: str
+    owner: str
+    constraint: str | None
+    targets: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PackageDetailView:
     """Single-package evidence dossier evaluated in one consistent WAL snapshot."""
 
@@ -498,6 +507,8 @@ class PackageDetailView:
     obs_build: ObsDossierView | None
     upstream_version: UpstreamVersionFact | None
     upstream_tracking: UpstreamTracking
+    source_review: SourceReview | None
+    runtime_links: tuple[RuntimeLink, ...]
     requires: RequiresFact | None
     published_providers: dict[str, RepositoryView]
     rpm_names: dict[str, str]
@@ -666,6 +677,46 @@ def _current_names(
         if t.status == "ok" and t.rpm_name and tid in stream.targets
         and t.architecture == stream.targets[tid].architecture
     }
+
+
+def _tracking_review(
+    conn: sqlite3.Connection, stream: StreamConfig, item: PackageListItem, spec: SpecFact | None,
+    usable: bool, source: _Source, names: dict[str, str],
+) -> tuple[SourceReview | None, tuple[RuntimeLink, ...]]:
+    if not usable or not spec or not source.matches(spec):
+        return None, ()
+    review = source_review(spec, item.tracking_mode)
+    if review and review.kind == "local":
+        return review, _runtime_links(conn, stream, spec, names)
+    return review, ()
+
+
+def _runtime_links(
+    conn: sqlite3.Connection, stream: StreamConfig, spec: SpecFact, names: dict[str, str]
+) -> tuple[RuntimeLink, ...]:
+    # A default tool may be shipped by a subpackage. Keep its owner and predicate:
+    # a matching source name supports navigation, not proof of dependency closure.
+    edges: dict[tuple[str, str, str | None], dict[str, None]] = {}
+    for tid, rpm in names.items():
+        target = spec.targets[tid]
+        binaries = {rpm, *target.subpackages}
+        for cap, constraint, owners in target.runtime_owners:
+            if cap == spec.name or cap in binaries:
+                continue
+            for owner in owners:
+                if owner in binaries:
+                    edges.setdefault((cap, owner, constraint), {})[tid] = None
+    if not edges:
+        return ()
+    matches = {row[0] for row in conn.execute(
+        "SELECT name FROM packages WHERE stream_id=? AND name IN (SELECT value FROM json_each(?))",
+        (stream.stream_id, json.dumps(list({key[0] for key in edges}))),
+    )}
+    return tuple(
+        RuntimeLink(name, owner, constraint, tuple(targets))
+        for (name, owner, constraint), targets in edges.items()
+        if name in matches
+    )
 
 
 def _dependency_evidence(
@@ -933,7 +984,7 @@ def detail_snapshot(
         peers = _stream_peers(conn, catalog, name)
         published = peers[stream.stream_id].inventory_published
         usable_spec = _usable_spec(published, checks, ts)
-        item = public_item(row, stream, bound_build_targets(conn, stream), ts)
+        item = public_item(row, catalog, bound_build_targets(conn, stream), ts)
         # A matching validator must not fetch a potentially long SPEC changelog.
         facts: dict[str, str] = dict(
             conn.execute(
@@ -947,6 +998,7 @@ def detail_snapshot(
         dependents = static_dependents(conn, row.pkg_id) if item.reverse_dep_count else ()
         source = _Source(item.name, item.spec_commit, item.packaged_version)
         rpm_names = _current_names(spec, source, stream, usable_spec)
+        review, links = _tracking_review(conn, stream, item, spec, usable_spec, source, rpm_names)
         requires, different_inputs = _dependency_evidence(
             stream, item, facts.get(REQUIRES_DOMAIN_ID)
         )
@@ -977,6 +1029,8 @@ def detail_snapshot(
         obs_build=_obs_view(obs, match) if obs is not None else None,
         upstream_version=version,
         upstream_tracking=_tracking(catalog, policy, version),
+        source_review=review,
+        runtime_links=links,
         requires=requires,
         published_providers=providers,
         rpm_names=rpm_names,

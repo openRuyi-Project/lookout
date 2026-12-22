@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 from pydantic import BaseModel, ValidationError
 
 from lookout.config import BuildTarget, ResolvedCatalog, StreamConfig
+from lookout.config.catalog import TrackingMode
 from lookout.domains.monitoring.models import REVIEW_STATES
 from lookout.domains.obs_build.models import ObsStatusMeta, describe_obs_status
 from lookout.domains.requires.models import describe_requires_state
@@ -33,10 +34,16 @@ from lookout.kernel.query import PackageQuery
 from lookout.kernel.streams import bound_build_targets
 from lookout.web.cache import entity_tag, if_none_match_satisfied, stream_projection_stale_marker
 
-type Action = Literal[
+type Action = TrackingMode | Literal[
     "kev", "open_pr", "open_issue", "toolchain", "ecosystem_requires", "tests_disabled",
     "security", "yanked", "eol", "license",
 ]
+TRACKING_VIEWS: dict[Action, str] = {
+    "untracked": "No track",
+    "watching": "Watch only",
+    "comparison": "Comparison set",
+    "disabled": "Disabled",
+}
 # Queue key -> (maintainer-facing label, evidence section).
 ACTIONS: dict[Action, tuple[str, str]] = {
     "security": ("Active advisories", "monitor-security"),
@@ -100,6 +107,7 @@ class PackageListItem:
     source_state: str
     build_state: str
     version_state: str
+    tracking_mode: TrackingMode
     security_state: str
     eol_state: str
     license_state: str
@@ -201,8 +209,9 @@ def published_tabs(
 
 
 def public_item(
-    row: ProjectedPackageRow, stream: StreamConfig, bound: set[str], ts: int
+    row: ProjectedPackageRow, catalog: ResolvedCatalog, bound: set[str], ts: int
 ) -> PackageListItem:
+    stream = catalog.streams[row.stream_id]
     try:
         summary = _Summary.model_validate_json(row.summary_json, strict=True)
     except ValidationError as exc:
@@ -219,6 +228,7 @@ def public_item(
         source_state=row.source_state,
         build_state=row.build_state,
         version_state=row.version_state,
+        tracking_mode=catalog.tracking_mode(row.name, row.stream_id),
         security_state=row.security_state,
         eol_state=row.eol_state,
         license_state=row.license_state,
@@ -357,7 +367,7 @@ def listing_snapshot(
         pages=result.pages,
         total=result.total,
         exact_match=_exact_match(conn, query, ts, result.items, result.total),
-        items=tuple(public_item(row, stream, bound, ts) for row in result.items),
+        items=tuple(public_item(row, catalog, bound, ts) for row in result.items),
         facet_counts={
             key: dict(counts)
             for key, counts in result.facet_counts.items()
@@ -399,23 +409,27 @@ _REPORTED_VIEWS = (
     *_SUMMARY_REPORTS,
     ("New upgrade gaps", "upstream_requirements", ("blocked",)),
     ("SPEC conflicts", "requires", ("conflict",)),
-    ("Untracked versions", "version", ("untracked",)),
 )
 
 
 def _work_queues(
     view: PackageListView, priority: SortOrder, href: Callable[..., str]
 ) -> dict[str, object]:
-    active_title = ACTIONS[view.action][0] if view.action else None
+    action = view.action
+    queue = ACTIONS.get(action) if action else None
+    mode = TRACKING_VIEWS.get(action) if action else None
     return {
         "work_queues": [
             (title, href((), sort=priority, action=key), view.action == key)
             for key, (title, _) in ACTIONS.items()
         ] if view.inventory_published else [],
-        "active_queue": active_title,
-        "action_target": (
-            ACTIONS[view.action] if view.action and view.action not in _MONITOR_QUEUES else None
-        ),
+        "tracking_views": [
+            (label, href((), sort=priority, action=key), action == key)
+            for key, label in TRACKING_VIEWS.items()
+        ] if view.inventory_published else [],
+        "active_tracking": mode,
+        "active_queue": queue[0] if queue else mode,
+        "action_target": queue if action and action not in _MONITOR_QUEUES else None,
         "last_reported": bool(view.selections.keys() & _MONITOR_QUEUES),
     }
 
@@ -463,6 +477,8 @@ def listing_controls(view: PackageListView, *, summary_only: bool = False) -> di
     target_count = sum(key.startswith("build:") for key in view.selections)
 
     def facet_label(key: str, value: str) -> str:
+        if key == "version" and value == "untracked":
+            return "No comparison result"
         return describe_requires_state(value).text if key == "requires" else value
 
     def facet_options(facet: str, buckets: dict[str, int]) -> list[FacetOptionView]:

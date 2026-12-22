@@ -14,7 +14,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
-from lookout.config import load_catalog_dir
+from lookout.config import CatalogManager, load_catalog_dir
 from lookout.domains.obs_build.models import (
     ObsBuildFact,
     ObsFlavorBuild,
@@ -310,3 +310,30 @@ def test_report_backlinks_are_scoped_not_arbitrary_urls(published_client: TestCl
         results = [parse_qs(u.query) for u in urls if u.path == "/" + report]
         assert {**parse_qs(context), "stream": ["creek"]} in results
         assert all("context=" not in u.query for u in urls if u.path == "/")
+
+
+def test_rule_views_partition_an_inventory_before_first_probe(
+    fixture_catalog_dir: Path, tmp_path: Path,
+) -> None:
+    overlay = tmp_path / "local.toml"
+    overlay.write_text("[packages.local]\ncompare = false\n", encoding="utf-8")
+    catalog = CatalogManager(fixture_catalog_dir, overlay).current
+    names = {"avahi": "watching", "glibc": "comparison", "demo": "untracked", "local": "disabled"}
+    db = tmp_path / "unprobed.db"
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, catalog)
+        commit_package_batch(
+            writer,
+            sources=[PackageSourceWrite("creek", name) for name in names],
+            publication=SpecInventory("creek", catalog, None, "a" * 40, frozenset(names)),
+        )
+    with TestClient(create_app(db_path=db, catalog=catalog)) as client:
+        for name, mode in names.items():
+            params = {"stream": "creek", "action": mode}
+            for route in ("packages", "worklist"):
+                page = client.get(f"/api/v1/{route}", params=params).raise_for_status().json()
+                (item,) = page["items"]
+                assert (item["name"], item["tracking_mode"]) == (name, mode)
+        html = client.get("/?stream=creek&action=watching").raise_for_status().text
+        assert "Watch only" in html and "#version-heading" in html
+        assert 'id="pkg-avahi"' in html and 'id="pkg-demo"' not in html

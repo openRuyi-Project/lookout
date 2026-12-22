@@ -18,7 +18,7 @@ from lookout.domains.rpm_spec.models import decode_spec_fact
 from lookout.kernel import StorageError, read_published_head
 from lookout.kernel.query import PackageQuery
 from lookout.web.detail import MonitoringView, worklist_monitoring
-from lookout.web.listing import Action
+from lookout.web.listing import TRACKING_VIEWS, Action
 
 
 def _matches(action: Action, signal: MonitoringView) -> bool:
@@ -85,6 +85,11 @@ def action_scope(
     stream = catalog.streams[query.stream_id]
     if not read_published_head(conn, catalog, stream.stream_id):
         raise HTTPException(503, "No SPEC inventory published for the active catalog")
+    if action in TRACKING_VIEWS:
+        scope, params = query.search_scope_sql()
+        rows = conn.execute(f"SELECT p.name FROM packages p WHERE {scope} ORDER BY p.name", params)
+        names = tuple(n for (n,) in rows if catalog.tracking_mode(n, query.stream_id) == action)
+        return replace(query, names=names)
     if action == "tests_disabled":
         return replace(query, names=_disabled_tests(conn, stream, query, now))
 

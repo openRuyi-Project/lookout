@@ -64,6 +64,14 @@ SPDX-License-Identifier: MulanPSL-2.0
             </nav>
           </details>
         {% endif %}
+        {% if tracking_views %}
+          <nav class="presets" aria-label="Upstream tracking">
+            <h2>Upstream rules</h2>
+            {% for label, href, active in tracking_views %}
+              <a href="{{ href }}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
+            {% endfor %}
+          </nav>
+        {% endif %}
         <nav class="presets references" aria-label="Security references">
           <h2>Stream security</h2>
           <a href="/kev?stream={{ view.stream_id }}">KEV bulletin</a>
