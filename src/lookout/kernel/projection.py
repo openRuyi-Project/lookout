@@ -353,6 +353,9 @@ def _project_state(
     if domain == "upstream_version":
         return version.state
     if domain in MONITOR_DOMAINS and obs["anchor"] is not None:
+        # A retired fact retains its old anchors for history, not for the current facet.
+        if obs["check_state"] in ("not_applicable", "untracked"):
+            return str(obs["fact_state"])
         if obs["anchor"] != pkg["spec_commit"] or obs["rpm_version"] != pkg["packaged_version"]:
             return "unknown"
         if obs["candidate"] and version.candidate != (obs["project"], obs["candidate"]):

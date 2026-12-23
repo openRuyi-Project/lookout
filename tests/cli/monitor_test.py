@@ -56,6 +56,11 @@ from lookout.domains.upstream_requirements.models import (
     encode_release_requirements,
     pypi_subject_key,
 )
+from lookout.domains.upstream_version.models import (
+    UpstreamVersionFact,
+    encode_upstream_version_fact,
+    track_upstream_id,
+)
 from lookout.kernel import (
     ObservationWrite,
     PackageSourceWrite,
@@ -440,6 +445,7 @@ def test_go_queue_depends_only_on_this_manifest_and_its_compiler(
 
         upgrade("b")
         assert poll("a") == 0 and queue(now) == ("a",)
+        assert poll() == 2 and poll() == 0  # b: refresh retraction and retire sampled floor.
         compiler = replace(_spec("go", "1.21.0", now), stale_after_sec=10)
         commit_package_batch(conn, now=now, observations=[compiler])
         assert poll("a") == 0  # Only the local compiler lease changed.
@@ -1011,6 +1017,145 @@ def test_registry_cooldown_keeps_other_hosts_and_next_due_key_runnable(
         assert resumed["observations_written"] == 1
 
 
+@pytest.mark.parametrize(
+    ("name", "old", "latest", "track"),
+    [
+        ("perl-Net-SSLeay", "1.96", "2.00", 'source="cpan", cpan="Net-SSLeay"'),
+        ("go-getopt", "2.1.0", "2.2.0",
+         'source="go_proxy", url="https://proxy.golang.org/example.org/getopt/v2/@latest"'),
+    ],
+)
+def test_landed_candidate_retires_even_during_a_partial_poll(
+    fixture_catalog_dir: Path, tmp_path: Path, name: str, old: str, latest: str, track: str,
+) -> None:
+    cfg = copytree(fixture_catalog_dir, tmp_path / "cfg")
+    with (cfg / "versions.toml").open("a", encoding="utf-8") as file:
+        file.write(f"\n{name} = {{{track}}}\n")
+        file.write(
+            'cold = {source="go_proxy", url="https://proxy.golang.org/example.org/cold/@latest"}\n'
+        )
+    cat = CatalogManager(cfg).current
+    db, _ = _publish(tmp_path, cfg, {name: old, "cold": "1.0.0"})
+    now = int(time.time())
+    domain = "ecosystem_requires"
+    binding = cat.tracks[name]
+
+    def comparison(version: str) -> ObservationWrite:
+        fact = UpstreamVersionFact(
+            name, "outdated" if version == old else "current", version, _HEAD, name,
+            binding.source, binding.fingerprint, None, latest, track_upstream_id(binding),
+        )
+        return ObservationWrite.fresh(
+            stream_id="creek", name=name, domain="upstream_version", fact_state=fact.fact_state,
+            input_fingerprint=version, fact_json=encode_upstream_version_fact(fact),
+            stale_after_sec=60, next_due_at=now + 60,
+        )
+
+    def serve(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == "fastapi.metacpan.org":
+            terms = json.loads(request.content)["query"]["bool"]["filter"]
+            row = {k: v for term in terms for k, v in term["term"].items()}
+            row["metadata"] = {"dynamic_config": False, "meta-spec": {"version": 2}}
+            body = json.dumps({"hits": {"hits": [{"_source": row}]}})
+        else:
+            body = "v2.1.0" if request.url.path.endswith("/list") else (
+                "module example.org/getopt/v2\ngo 1.22.0"
+            )
+        return httpx2.Response(200, stream=httpx2.ByteStream(body.encode()))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(serve)) as http,
+    ):
+        def poll(ts: int, budget: int) -> int:
+            report = run_checks(
+                conn, load_inventory(conn, cat, "creek", ts), cat, "ecosystems",
+                frozenset({name}) if budget else frozenset(),
+                EvidenceClient(conn, http, ts, budget, 10),
+            )
+            if not budget:
+                assert report["interrupted"] and report["requests"] == {}
+            return report["observations_written"]
+
+        def stored() -> tuple[str, int | None, str, str]:
+            return tuple(conn.execute(
+                "SELECT o.check_state, o.stale_at, o.fact_json, "
+                "json_extract(x.summary_json,'$.domains.ecosystem_requires.fact_state') "
+                "FROM observations o JOIN package_projection x USING(pkg_id) WHERE o.domain=?",
+                (domain,),
+            ).fetchone())
+
+        commit_package_batch(conn, observations=[comparison(old)], now=now)
+        assert poll(now, 5) >= 1
+        check, expiry, payload, _ = stored()
+        assert (check, expiry, json.loads(payload)["candidate"]) == ("ok", now + 60, latest)
+        assert poll(now + 60, 0) == 0  # Candidate lease expiry alone is not an upgrade.
+        commit_package_batch(
+            conn, now=now + 61,
+            sources=[PackageSourceWrite("creek", name, spec_commit=_HEAD, packaged_version=latest)],
+            observations=[_spec(name, latest, now), comparison(latest)],
+        )
+        assert poll(now + 61, 0) == (2 if name == "go-getopt" else 1)
+        assert stored() == ("not_applicable", None, payload, "not_applicable")
+        assert poll(now + 62, 0) == 0
+
+        # Re-sampling a current release is an independent, non-renewable lease.
+        assert poll(now + 63, 5) == 1
+        state, until, sample, _ = stored()
+        assert state == "ok" and until and json.loads(sample)["candidate"] is None
+        assert poll(now + 64, 0) == 0
+        commit_package_batch(
+            conn, now=until,
+            observations=[_spec(name, latest, until), _spec("cold", "1.0.0", until)],
+        )
+        assert poll(until, 0) == 1
+        assert stored() == ("not_applicable", None, sample, "not_applicable")
+    with TestClient(create_app(db_path=db, catalog=cat, clock=lambda: until + 1)) as client:
+        rows = client.get("/api/v1/status?stream=creek").raise_for_status().json()["domains"]
+        row = next(r for r in rows if r["domain"] == domain)
+        assert (row["active"], row["stale"], row["not_applicable"]) == (0, 0, 1)
+
+
+def test_license_prioritizes_the_first_missing_release_not_a_retrying_crate(
+    tmp_path: Path, fixture_catalog_dir: Path,
+) -> None:
+    cat = CatalogManager(fixture_catalog_dir).current
+    db, _ = _publish(tmp_path, fixture_catalog_dir, {"a": "1.0.0", "z": "1.0.0"})
+    now = int(time.time())
+    calls: list[str] = []
+
+    def serve(req: httpx2.Request) -> httpx2.Response:
+        calls.append(req.url.path)
+        if req.url.host == "crates.io":
+            return httpx2.Response(503)
+        info = {"name": "demo", "version": req.url.path.split("/")[-2],
+                "license_expression": "MIT", "yanked": False}
+        return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps({"info": info}).encode()))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(serve)) as http,
+    ):
+        def poll(ts: int) -> dict[str, Any]:
+            inv = load_inventory(conn, cat, "creek", ts)
+            for n, eco, project in (("a", "crates.io", "syn"), ("z", "PyPI", "demo")):
+                e = inv.entries[n]
+                s = replace(e.subject, ecosystem=eco, project=project, candidate="1.1.0")
+                inv.entries[n] = replace(e, subject=s, candidate_deadline=now + 86400)
+            return run_checks(
+                conn, inv, cat, "license", frozenset(), EvidenceClient(conn, http, ts, 1, 5),
+            )
+
+        checked = now - 20999
+        seed = EvidenceClient(conn, http, checked, 1, 5)
+        seed("https://pypi.org/pypi/demo/1.0.0/json")
+        commit_package_batch(conn, upstream_evidence=list(seed.writes.values()), now=checked)
+        assert poll(now)["interrupted"]
+        # The current release has only one second left. Do not prefetch it over a cold candidate.
+        assert poll(now + 600)["outcomes"] == {"license:same": 1}
+        assert calls == ["/pypi/demo/1.0.0/json", "/api/v1/crates/syn", "/pypi/demo/1.1.0/json"]
+
+
 def test_revalidating_spec_revives_a_matching_finding_without_rewriting_it(
     tmp_path: Path, fixture_catalog_dir: Path,
 ) -> None:
@@ -1038,6 +1183,9 @@ def test_revalidating_spec_revives_a_matching_finding_without_rewriting_it(
 
         assert poll(due - 1, 1) == 1
         assert active(due - 1) and not active(due)
+        revision = read_meta_state(conn).revision
+        assert poll(due, 0) == 0 and not active(due)
+        assert read_meta_state(conn).revision == revision
         commit_package_batch(conn, observations=[_spec(_NAMES[0], "1.0.0", due)], now=due)
         assert active(due) and poll(due + 1, 0) == 0
         assert conn.execute(

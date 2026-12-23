@@ -174,8 +174,11 @@ Never derive a repository from an RPM package name or a project homepage.
 | ecosystems | [Go](https://go.dev/ref/mod#go-mod-file-retract): check exact tags and retractions, language floor and explicitly managed current components, not suggested toolchains. [CPAN](https://metacpan.org/pod/CPAN::Meta::Spec): static runtime minimums only, verify provided module versions. Dynamic or ambiguous declarations are unknown. No transitive resolver. |
 
 For Go and CPAN, dependency checks use candidates, explicit rules or a package
-sample. A bulk pass that skips a sampled check neither clears it nor extends
-its expiry. Go retractions also apply to current releases. Use `dependencies.toml`
+sample. A bulk pass leaves a fresh current-only sample alone while its source,
+release and rule still match. It retires expired samples and superseded upgrade
+checks as `not_applicable`, retaining their evidence as history. Expiry of the
+upstream comparison alone is not proof that an upgrade landed.
+Go retractions also apply to current releases. Use `dependencies.toml`
 package mappings for rust, go, perl and exceptions such as
 `"cpanmodule.example.util" = "perl-Example"`. The distribution must still prove
 the module. In a package policy use `monitors.<domain> = false` to disable a
@@ -199,8 +202,11 @@ retry from a new inventory. Failed publication stores neither cache nor results.
 Defaults: 100 requests, 45 seconds of request budget, 8 MiB per
 response. These are not wall-clock guarantees for the entire command.
 Zero requests permits cache reads and **can publish** local decisions. It is
-not a dry run. An interrupted pass retains completed HTTP work. It never
-retires unseen rows. Completed work can publish on exit 1:
+not a dry run. An interrupted pass retains completed HTTP work. Only a
+local decision (e.g. explicit disablement or a landed upgrade) can retire a
+check without probing it. A missing SPEC lease makes dependent evidence
+historical at read time; it does not overwrite that evidence, renew its
+deadline or disable GitHub. Completed work can publish on exit 1:
 
 * Registry, license, ecosystem and EOL checks retain completed packages.
   After a budget stop they continue with cached responses only. A skipped
@@ -244,8 +250,11 @@ or three distinct failed resources without an intervening HTTP response on
 that host in one pass, trigger a ten-minute host cooldown. Cache hits do not
 reset this streak. Local time exhaustion is not a provider failure.
 
-Registry reads prioritize new and expired keys, oldest attempt first, with
-impact breaking ties. When both direct HTTP and exact PyPI release evidence exist, a newer
+Registry and license reads prioritize new and expired keys, oldest attempt first,
+with impact breaking ties. License polls rank the Cargo project document
+(not the sparse index) or the first missing PyPI document in current → candidate
+order. They do not spend a cold candidate's slot on an early refresh of the
+current release. When both direct HTTP and exact PyPI release evidence exist, a newer
 usable release can supersede an older response or retry marker. A borrowed
 profile never supplies the HTTP validator for a direct request. Both direct
 and borrowed six-hour registry entries become eligible

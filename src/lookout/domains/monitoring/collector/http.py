@@ -155,7 +155,9 @@ class EvidenceClient:
         """Scheduling hint only; _take_slot still enforces cooldown and budgets."""
         return self._resume.get(_host(url), 0.0) <= time.monotonic()
 
-    def refresh_order(self, urls: set[str]) -> dict[str, tuple[bool, int]]:
+    def refresh_order(
+        self, urls: set[str], *, early: bool = True,
+    ) -> dict[str, tuple[bool, int]]:
         """Cold first; use spare capacity for a stable early slot, never a longer lease."""
         # Failed keys have no package observation. Schedule by HTTP resource,
         # shared by all maintenance lines, and only load the requested slice.
@@ -194,7 +196,7 @@ class EvidenceClient:
             lead = (1 + slot % 12) * 300
             if key.startswith("services.nvd.nist.gov:"):
                 lead = (2 + slot % 5) * 600
-            if ttl == _DEFAULT_TTL and 0 < left <= lead:
+            if early and ttl == _DEFAULT_TTL and 0 < left <= lead:
                 self._early.add(key)
             order[keys[key]] = (left > 0, attempted)
         return order

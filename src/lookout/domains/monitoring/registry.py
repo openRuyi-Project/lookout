@@ -87,18 +87,35 @@ def _index_url(project: str) -> str:
     return resolve_plugin_request_url({"source": "crates_index", "cratesio": project})
 
 
-def registry_url(subject: Subject) -> str | None:
-    """Key for ordering only; eligibility is still decided by check()."""
-    if not subject.project:
+def _crate_url(project: str) -> str:
+    return f"https://crates.io/api/v1/crates/{project}"
+
+
+def _project(s: Subject) -> str | None:
+    if not s.project:
         return None
-    try:
-        if subject.ecosystem == "PyPI":
-            return _pypi_url(canonicalize_name(subject.project, validate=True), subject.version)
-        if subject.ecosystem == "crates.io":
-            return _index_url(subject.project)
-    except (InvalidName, ValueError):
-        return None
+    if s.ecosystem == "PyPI" and public_pypi_version(s.version):
+        try:
+            return canonicalize_name(s.project, validate=True)
+        except InvalidName:
+            return None
+    if s.ecosystem == "crates.io" and CRATE_NAME.fullmatch(s.project) and parse_semver(s.version):
+        return s.project
     return None
+
+
+def refresh_urls(s: Subject, *, license_only: bool) -> tuple[str, ...]:
+    """In fetch order: a PyPI candidate is reachable only after the current release."""
+    if license_only and (not s.candidate or "license" in s.disabled):
+        return ()
+    if not (project := _project(s)):
+        return ()
+    if s.ecosystem == "crates.io":
+        return (_crate_url(project) if license_only else _index_url(project),)
+    current = _pypi_url(project, s.version)
+    if license_only and s.candidate:
+        return current, _pypi_url(project, s.candidate)
+    return (current,)
 
 
 def _pypi(fetch: Fetch, project: str, version: str) -> tuple[_Row, _Row]:
@@ -285,8 +302,7 @@ def _cargo(
 
 def _crate_license(fetch: Fetch, project: str, version: str, candidate: str) -> Finding:
     # Cargo's index does not carry SPDX declarations. Query once per project, not per line.
-    url = f"https://crates.io/api/v1/crates/{project}"
-    data = _row(json.loads(fetch(url, ttl=7 * 86400)))
+    data = _row(json.loads(fetch(_crate_url(project), ttl=7 * 86400)))
     records = crate_versions(_rows(data.get("versions")), project, api=True)
     target = _candidate(records, candidate)
     if target.get("yanked") is not False:
@@ -303,18 +319,8 @@ def check(
     subject: Subject, fetch: Fetch, *, comparison_state: str | None = None
 ) -> tuple[Finding, ...]:
     """Assess current files without requiring a candidate or a comparison track."""
-    project = subject.project
-    if project and subject.ecosystem == "PyPI" and public_pypi_version(subject.version):
-        try:
-            name = canonicalize_name(project, validate=True)
-        except InvalidName:
-            return ()
-        return tuple(_pypi_checks(subject, name, fetch))
-    if (
-        project
-        and subject.ecosystem == "crates.io"
-        and CRATE_NAME.fullmatch(project)
-        and parse_semver(subject.version)
-    ):
-        return tuple(_cargo(subject, project, fetch, comparison_state))
-    return ()
+    if not (project := _project(subject)):
+        return ()
+    if subject.ecosystem == "PyPI":
+        return tuple(_pypi_checks(subject, project, fetch))
+    return tuple(_cargo(subject, project, fetch, comparison_state))

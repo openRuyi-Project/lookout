@@ -36,6 +36,7 @@ from ..models import (
     Finding,
     ProbeDeferred,
     Subject,
+    monitor_disabled,
     rule_fingerprint,
 )
 from .http import EvidenceClient
@@ -81,12 +82,24 @@ def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, 
     return _by_domain("security", advisory.prioritize(findings, fetch)), reason
 
 
-def _order_registry(subjects: list[Subject], fetch: EvidenceClient) -> None:
-    urls = {s.name: url for s in subjects if (url := registry.registry_url(s))}
-    order = fetch.refresh_order(set(urls.values()))
-    # Stable ties preserve impact order. A retrying high-impact crate
-    # cannot consume the first slot on every timer tick.
-    subjects.sort(key=lambda s: order.get(urls.get(s.name, ""), (False, 0)))
+def _order_registry(
+    subjects: list[Subject], fetch: EvidenceClient, *, license_only: bool
+) -> None:
+    urls = {s.name: registry.refresh_urls(s, license_only=license_only) for s in subjects}
+    # An early refresh of a warm current release must not spend the candidate's last slot.
+    order = fetch.refresh_order(
+        {url for group in urls.values() for url in group}, early=not license_only
+    )
+
+    def priority(s: Subject) -> tuple[bool, int]:
+        rank = (True, 0)
+        for url in urls[s.name]:
+            rank = order.get(url, (False, 0))
+            if not rank[0]:
+                break  # A failed first read cannot borrow an untried second key's priority.
+        return rank
+
+    subjects.sort(key=priority)  # Keep impact order for ties.
 
 
 def _evaluate(
@@ -110,8 +123,8 @@ def _evaluate(
         assess = ecosystems.prepare(usable, fetch, explicit=bool(selected))
         order = ecosystems.poll_order(subjects, fetch.now, explicit=bool(selected))
         return _independent(order, fetch, assess)
-    if check == "registry" and fetch.remaining:
-        _order_registry(subjects, fetch)
+    if check in {"registry", "license"} and fetch.remaining:
+        _order_registry(subjects, fetch, license_only=check == "license")
     return _independent(
         subjects, fetch, lambda s: _single_package(check, inventory.entries[s.name], fetch)
     )
@@ -241,17 +254,66 @@ def _observation(
     )
 
 
-def _owned(check: str, entry: Entry, *, explicit: bool) -> tuple[str, ...]:
-    # A Go retract and a Cargo withdrawal share a public facet but not an input source.
-    if check == "registry" and entry.subject.ecosystem == "Go":
+def _owned(check: str, entry: Entry) -> tuple[str, ...]:
+    # Only the Go poll owns Go retractions. Sampling affects scheduling, not ownership.
+    go = entry.subject.ecosystem == "Go"
+    if check == "registry" and go:
         return ("toolchain",)
-    if check == "ecosystems":
-        go = entry.subject.ecosystem == "Go"
-        if ecosystems.requirements_scope(entry.subject, explicit=explicit) == "skip":
-            return ("yanked",) if go else ()
-        if not go:
-            return ("ecosystem_requires",)
+    if check == "ecosystems" and not go:
+        return ("ecosystem_requires",)
     return SCOPES[check]
+
+
+def _unscheduled(s: Subject, domain: str, explicit: bool) -> bool:
+    if domain == "ecosystem_requires":
+        return ecosystems.requirements_scope(s, explicit=explicit) == "skip"
+    return domain in ("license", "toolchain") and not s.candidate
+
+
+def _keep_unscheduled(entry: Entry, domain: str, prior: sqlite3.Row, now: int) -> bool:
+    if not prior["fact_json"] or prior["check_state"] == "not_applicable":
+        return False
+    fact = json.loads(prior["fact_json"])
+    anchors = _anchors(entry, domain)
+    anchors.pop("candidate")
+    if any(fact.get(k) != v for k, v in anchors.items()):
+        return False
+    if fact.get("rule_fingerprint") != rule_fingerprint(domain, entry.subject.monitors):
+        return False
+    if fact.get("candidate"):
+        # A comparison lease can expire before the next upstream poll. That
+        # is not evidence of an upgrade, even when new candidates are absent.
+        return entry.version_state == "outdated" and not entry.candidate_deadline
+    return (
+        domain == "ecosystem_requires" and prior["check_state"] == "ok"
+        and prior["stale_at"] > now and prior["input_fingerprint"] == prior["attempt_fingerprint"]
+    )
+
+
+def _retirement(
+    stream: str, entry: Entry, domain: str, prior: sqlite3.Row, now: int,
+    *, explicit: bool, partial: bool,
+) -> ObservationWrite | None:
+    s = entry.subject
+    state = "not_applicable"
+    if not monitor_disabled(domain, s.disabled):
+        if domain != "github" and not entry.deadline:
+            # An absent SPEC lease suspends use at read time, not the remote evidence.
+            return None
+        if domain != "github" and not s.version:
+            state = "untracked"
+        elif _unscheduled(s, domain, explicit):
+            # A landed upgrade is known locally, even if another probe ran out of budget.
+            if _keep_unscheduled(entry, domain, prior, now):
+                return None
+        elif partial:
+            return None
+    if prior["check_state"] == state:
+        return None
+    return ObservationWrite.inactive(
+        stream_id=stream, name=s.name, domain=domain, state=state,
+        input_fingerprint="inactive", next_due_at=now, retain_prior_fact=True,
+    )
 
 
 def _loses_links(prior: sqlite3.Row | None, result: Finding) -> bool:
@@ -293,7 +355,7 @@ def _writes(
     writes: list[ObservationWrite] = []
     for name in sorted(selected or inv.entries):
         entry = inv.entries[name]
-        for domain in _owned(check, entry, explicit=bool(selected)):
+        for domain in _owned(check, entry):
             prior = previous.get((name, domain))
             result = results.get((name, domain))
             if result:
@@ -303,28 +365,15 @@ def _writes(
                 write = _observation(
                     entry, inv, result, now, client.expires(name, domain), prior
                 )
-                if write:
-                    writes.append(write)
-            elif prior and not partial:
-                # An unavailable SPEC cannot establish that a monitor no longer applies.
-                state = (
-                    "untracked"
-                    if check != "github" and not entry.subject.version
-                    else "not_applicable"
+            elif prior:
+                write = _retirement(
+                    inv.stream_id, entry, domain, prior, now,
+                    explicit=bool(selected), partial=partial,
                 )
-                if prior["check_state"] == state:
-                    continue
-                writes.append(
-                    ObservationWrite.inactive(
-                        stream_id=inv.stream_id,
-                        name=name,
-                        domain=domain,
-                        state=state,
-                        input_fingerprint="inactive",
-                        next_due_at=now,
-                        retain_prior_fact=True,
-                    )
-                )
+            else:
+                continue
+            if write:
+                writes.append(write)
     return writes, deferred
 
 

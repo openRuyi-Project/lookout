@@ -459,7 +459,7 @@ def _compare(s: Subject, project: str, packages: _Packages) -> Finding:
 
 
 def requirements_scope(s: Subject, *, explicit: bool) -> Literal["check", "skip", "inactive"]:
-    """An unscheduled current-only check cannot withdraw a sampled observation."""
+    """A skipped probe can still have a superseded candidate to retire."""
     if (
         s.ecosystem not in {"Go", "CPAN"} or not s.version or not s.project
         or monitor_disabled(_DOMAIN, s.disabled)
