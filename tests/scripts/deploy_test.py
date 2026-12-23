@@ -27,7 +27,7 @@ def test_monitor_units_follow_the_cli_and_isolate_trial_data(
     assert subprocess.run([*command, "--typo"], capture_output=True).returncode == 2
     subprocess.run(command, check=True)
     parser = build_parser()
-    expected = {"registry": 120, "ecosystems": 90, "security": 90}
+    expected = {"registry": 120, "ecosystems": 90, "security": 90, "license": 60}
     scopes: set[str] = set()
     for unit in stage.glob("*.container"):
         lines = unit.read_text(encoding="utf-8").splitlines()

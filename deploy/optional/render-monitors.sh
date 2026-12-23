@@ -34,6 +34,6 @@ kev         01/10   100 30
 security    02/10   100 90
 registry    03/5    100 120
 github      04/5    100 30
-license     06/10   100 30
+license     06/10   100 60
 ecosystems  07/10   100 90
 BUDGETS

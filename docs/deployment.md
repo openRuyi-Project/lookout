@@ -285,16 +285,21 @@ sha256sum "$STAGE"/*
 Render the same schedule for shadow and release. The table in
 `deploy/optional/render-monitors.sh` is the only source of UTC slots and caps.
 Registry has 120 HTTP seconds every five minutes, security and ecosystems
-90 each every ten minutes, and license 30 every ten. Each run allows at most 100 requests. The service
-timeout adds 90 seconds for non-HTTP work. Registry and license retain one
-lock: license can fetch candidate releases missing from the registry run.
+90 each every ten minutes, and license 60 every ten. The cap is 100 requests
+per run. The service timeout adds 90 seconds for non-HTTP work. Registry
+and license share a probe lock. Between the :03 and :08 registry starts,
+the :06 license slot leaves one nominal minute on either side after HTTP
+budgets. Timer jitter, startup and publication consume that margin.
 The separate `--capacity-trial` switch is retired. Do not run a second
 schedule or overlay host budget overrides.
 
 These are candidate settings, not evidence of sustainable capacity. Measure
 at least two six-hour cycles in isolation before starting the final 24-hour
 window. Compare per-host `http_renewals`, overdue keys, skipped ticks and wall
-time. Do not count PyPI requests as Rust throughput. Even with zero latency,
+time. For license, measure shared-cache operation and isolated recovery
+separately. Count missing current and candidate release keys, not packages:
+nine ten-minute slots can fetch at most 900 keys even without retries.
+Do not count PyPI requests as Rust throughput. Even with zero latency,
 2,059 cold keys take at least 21 registry ticks; seed a cold inventory before
 measuring steady-state recovery. At 6.5 seconds between NVD request starts,
 90 seconds permits at most 14 starts, not 14 guaranteed renewals. Even 42
@@ -430,7 +435,12 @@ legacy collector's last attempt is not the export time. If either snapshot
 moves, capture a new window. Never re-date a historical export.
 
 In a new private `$CLOSURE` directory, restore the backup as `restored.sqlite3`
-(not a copy of a live WAL file). Copy `$LEGACY.window.json` to `legacy-window.json`,
+(not a copy of a live WAL file). New snapshots need no writable mount.
+For an older WAL-mode snapshot use a private, writable scratch directory
+for the restored copy so SQLite can create sidecars. Keep the archive
+read-only. Never use the live database directory for this check.
+
+Copy `$LEGACY.window.json` to `legacy-window.json`,
 the reconciliation output to `comparison.json` and the trusted candidate's
 `candidate.txt` unchanged. Only a complete frozen JSON export has a digest
 for closure; live URLs and summary ZIPs remain diagnostic inputs.
