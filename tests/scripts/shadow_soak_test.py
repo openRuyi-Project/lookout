@@ -242,9 +242,13 @@ def test_closure_requires_the_served_image_and_one_quiet_snapshot(
     )
     sample = root / "status.json"
     sample.write_bytes(json.dumps(asdict(status)).encode())
+    freeze = root / "legacy-window.json"
+    capture = dict(started_at=89700, finished_at=89999, sha256="e" * 64)
+    freeze.write_bytes(json.dumps(capture).encode())
     counts = Comparison(matched=2).summary()
     report = dict(
-        stream_id="creek", ng_revision=meta.revision, ng_head=head, legacy={"head": head},
+        stream_id="creek", ng_revision=meta.revision, ng_head=head,
+        legacy={"head": head, "export_sha256": capture["sha256"], "sampled_at": 300},
         ng_catalog_digest=meta.catalog_digest, ng_stream_fingerprint=stream, ng_sampled_at=90000,
         ng_total=2, legacy_total=2, only_in_legacy=[], only_in_ng=[], target_coord_mismatches=[],
         dimensions=dict.fromkeys(("spec_version", "obs_target", "upstream_version"), counts),
@@ -258,6 +262,13 @@ def test_closure_requires_the_served_image_and_one_quiet_snapshot(
     assert good["closure"]["image"] == image
     assert good["blockers"] == assess([status], None, 0)["blockers"]
 
+    # Both endpoints are within 300 s of the last sample but 301 s apart.
+    freeze.write_bytes(json.dumps({**capture, "sha256": "f" * 64}).encode())
+    comparison.write_bytes(json.dumps({**report, "ng_sampled_at": 90001}).encode())
+    assert main(args) == 1
+    assert {"comparison_outside_window", "legacy_export_mismatch"} <= set(
+        json.loads(capsys.readouterr().out)["blockers"]
+    )
     web.write_text("d" * 64, encoding="ascii")
     sample.write_bytes(json.dumps(asdict(replace(status, revision=meta.revision + 1))).encode())
     comparison.write_bytes(json.dumps({**report, "only_in_ng": ["bravo"]}).encode())

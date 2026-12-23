@@ -6,6 +6,7 @@
 
 """Offline operational checks. A difference is evidence to inspect, not a verdict."""
 
+import hashlib
 import json
 import zipfile
 from dataclasses import replace
@@ -202,7 +203,7 @@ def test_reconcile_requires_same_published_complete_inventory(
 
 
 def test_reject_wrong_legacy_branch_and_duplicate_packages(
-    fixture_catalog: ResolvedCatalog,
+    fixture_catalog: ResolvedCatalog, tmp_path: Path,
 ) -> None:
     stream = fixture_catalog.streams["creek"]
     source = dict(url=stream.git_repo_url, branch=stream.git_branch, revision="h")
@@ -218,6 +219,11 @@ def test_reject_wrong_legacy_branch_and_duplicate_packages(
         return export
 
     assert rec.load_legacy_export("http://localhost", fetch, stream).packages.keys() == {"x"}
+    path = tmp_path / "legacy.json"
+    raw = json.dumps(export, indent=2).encode() + b"\n"
+    path.write_bytes(raw)
+    frozen = rec.load_legacy_export(path, fetch, stream)
+    assert frozen.meta["export_sha256"] == hashlib.sha256(raw).hexdigest()
     with pytest.raises(ValueError, match="branch"):
         rec.load_legacy_export("http://localhost", fetch, replace(stream, git_branch="other"))
     export["packages"] *= 2

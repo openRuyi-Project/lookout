@@ -192,10 +192,17 @@ curl -fsS 'http://127.0.0.1:18732/api/v1/status?stream=creek'
 Download the complete legacy `/api/v2/export` once, record its SHA-256 digest, and run `shadow_reconcile.py` inside a read-only container against `--legacy-file` so subsequent checks replay against identical frozen legacy evidence:
 
 ```sh
+set -euo pipefail
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 LEGACY="$ROOT/legacy-export-$STAMP.json"
+test ! -e "$LEGACY"
+START=$(date +%s)
 curl -fsS https://lookout.openruyi.cn/api/v2/export -o "$LEGACY"
+END=$(date +%s)
 sha256sum "$LEGACY" > "$LEGACY.sha256"
+read -r DIGEST _ < "$LEGACY.sha256"
+printf '{"started_at":%s,"finished_at":%s,"sha256":"%s"}\n' \
+  "$START" "$END" "$DIGEST" > "$LEGACY.window.json"
 
 # Replays start here: use the original LEGACY and a new output timestamp.
 sha256sum -c "$LEGACY.sha256"
@@ -404,8 +411,8 @@ even before early refresh, retries and skipped ticks.
 
 No package errors are accepted by default: pass `--max-error-packages N` only
 for a documented, reviewed baseline and verify the error identities separately.
-Check `min_active` against expected per-domain coverage; most release checks
-apply to subsets. Keep the original files: the gate cannot see between samples.
+Zero active checks trigger `missing_success:<domain>`. Review the reported
+`min_active` against expected coverage separately; most checks apply to subsets. Keep the original files: the gate cannot see between samples.
 
 Full GitHub scans require the same stream, catalog and stream fingerprint,
 no package filter, at least one enabled package, no interruption and no
@@ -414,11 +421,19 @@ successful replay. Missing scans or gaps block release independently of
 package freshness.
 
 Exit 0 here covers sampled health and GitHub scans only. For the final
-gate, take the last sample, unfiltered JSON reconciliation and fresh backup
-in one quiet window (same revision, comparison within five minutes). Use the
-same Git HEAD on both sides. Restore the backup into a new isolated directory
-as `restored.sqlite3`, not a copy of a live WAL file. Put it in `$CLOSURE`
-beside `comparison.json` and the trusted candidate's `candidate.txt`.
+gate, wait for both inventories to publish the same Git HEAD. With writers
+quiet, take the last sample, freeze the legacy export as in §5, reconcile
+that exact file and take a fresh backup at the same NextGen revision.
+Use synchronized clocks: the last status, both ends of the export download
+and the NextGen worklist must fit inside **one** 300-second interval. The
+legacy collector's last attempt is not the export time. If either snapshot
+moves, capture a new window. Never re-date a historical export.
+
+In a new private `$CLOSURE` directory, restore the backup as `restored.sqlite3`
+(not a copy of a live WAL file). Copy `$LEGACY.window.json` to `legacy-window.json`,
+the reconciliation output to `comparison.json` and the trusted candidate's
+`candidate.txt` unchanged. Only a complete frozen JSON export has a digest
+for closure; live URLs and summary ZIPs remain diagnostic inputs.
 Capture `podman container inspect --format '{{.Image}}' lookout-ng-web`
 on the service host as `web-image.txt`. Transfer the files privately to
 the analysis host, then run:

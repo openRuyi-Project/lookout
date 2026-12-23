@@ -8,6 +8,7 @@
 """Compare observations, never infer fault or release readiness from equality."""
 
 import argparse
+import hashlib
 import json
 import sys
 import zipfile
@@ -86,6 +87,7 @@ def _legacy_pages(first: Row, get_page: Callable[[int], Row]) -> Iterable[Row]:
 
 def load_legacy_export(source: Path | str, fetch: Fetch, stream: StreamConfig) -> Snapshot:
     """A ZIP holds list summaries, not the complete observations in /export."""
+    digest = None
     if isinstance(source, Path) and source.suffix == ".zip":
         with zipfile.ZipFile(source) as archive:
 
@@ -95,11 +97,13 @@ def load_legacy_export(source: Path | str, fetch: Fetch, stream: StreamConfig) -
             data = read_page(1)
             rows = _index(_legacy_pages(data, read_page), "name")
     else:
-        data = (
-            json.loads(source.read_bytes())
-            if isinstance(source, Path)
-            else fetch(source.rstrip("/") + "/api/v2/export")
-        )
+        if isinstance(source, Path):
+            raw = source.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            data = json.loads(raw)
+            del raw
+        else:
+            data = fetch(source.rstrip("/") + "/api/v2/export")
         if data["schema"] != 2:
             raise ValueError("expected legacy export schema 2")
         rows = _index(data["packages"], "name")
@@ -114,6 +118,7 @@ def load_legacy_export(source: Path | str, fetch: Fetch, stream: StreamConfig) -
         "head": repo["revision"],
         "branch": repo["branch"],
         "sampled_at": info["last_attempt"],
+        "export_sha256": digest,
         "summary_only": isinstance(source, Path) and source.suffix == ".zip",
     }
     return Snapshot(meta, _coordinates(data["targets"], "id"), rows)

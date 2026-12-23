@@ -18,7 +18,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter
 
 from lookout.kernel import StorageError, open_reader, read_meta_state, read_tx
 from lookout.kernel.query import PackageQuery
@@ -254,6 +254,12 @@ class _Counts(BaseModel):
     not_comparable: int
 
 
+class _Freeze(BaseModel):
+    started_at: int
+    finished_at: int
+    sha256: str = Field(pattern="^[a-f0-9]{64}$")
+
+
 class _Comparison(BaseModel):
     stream_id: str
     ng_revision: int
@@ -269,15 +275,20 @@ class _Comparison(BaseModel):
     target_coord_mismatches: list[str]
     dimensions: dict[str, _Counts]
 
-    def issues(self, last: StatusView) -> set[str]:
+    def issues(self, last: StatusView, freeze: _Freeze) -> set[str]:
         issues: set[str] = set()
+        # Legacy last_attempt dates a collection, not the capture of the exported bytes.
+        times = (freeze.started_at, freeze.finished_at, last.now, self.ng_sampled_at)
+        if freeze.started_at > freeze.finished_at or max(times) - min(times) > 300:
+            issues.add("comparison_outside_window")
+        if self.legacy.get("export_sha256") != freeze.sha256:
+            issues.add("legacy_export_mismatch")
         if (
             (self.stream_id, self.ng_revision, self.ng_head, self.ng_catalog_digest,
              self.ng_stream_fingerprint, self.ng_total)
             != (last.stream_id, last.revision, last.git_head_commit, last.catalog_digest,
                 last.stream_fingerprint, last.total)
             or self.legacy.get("head") != last.git_head_commit
-            or abs(self.ng_sampled_at - last.now) > 300
         ):
             issues.add("comparison_snapshot_mismatch")
         if (self.legacy_total != self.ng_total or self.only_in_legacy or self.only_in_ng
@@ -316,7 +327,10 @@ def _closure(directory: Path, last: StatusView) -> tuple[set[str], dict[str, Any
     report = _Comparison.model_validate_json(
         (directory / "comparison.json").read_bytes(), strict=True,
     )
-    issues = report.issues(last)
+    freeze = _Freeze.model_validate_json(
+        (directory / "legacy-window.json").read_bytes(), strict=True,
+    )
+    issues = report.issues(last, freeze)
     running = (directory / "web-image.txt").read_text(encoding="ascii").strip()
     if running.removeprefix("sha256:") != image:
         issues.add("candidate_image_mismatch")
@@ -324,6 +338,7 @@ def _closure(directory: Path, last: StatusView) -> tuple[set[str], dict[str, Any
         issues.add("restored_snapshot_mismatch")
     return issues, {
         "source": revision, "image": image, "revision": last.revision,
+        "legacy_window": freeze.model_dump(), "worklist_sampled_at": report.ng_sampled_at,
         "dimensions": {key: row.model_dump() for key, row in report.dimensions.items()},
     }
 
