@@ -486,10 +486,13 @@ def test_backup_database_creates_verified_online_snapshot_without_overwriting(
         # Hot backup succeeds while writer still holds an open WAL connection.
         created = backup_database(db_path, backup_path)
         assert created == backup_path.resolve()
-        assert list(backup_path.parent.glob(".snapshot-*.tmp")) == []
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
         snap_reader = open_reader(backup_path)
         try:
+            # A snapshot must open without a writable directory for WAL sidecars.
+            assert snap_reader.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert list(backup_path.parent.iterdir()) == [backup_path]
             assert read_meta_state(snap_reader) == read_meta_state(writer)
             ev = snap_reader.execute(
                 "SELECT evidence_json FROM upstream_evidence "

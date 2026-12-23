@@ -76,8 +76,10 @@ Use `backup_database(source_path, output_path, timeout_sec=30.0)` to capture a v
 
 1. Refuses to overwrite `output_path` if any file or dangling symlink exists at that path.
 2. Copies pages from `source_path` (`?mode=ro`) into a sibling `.snapshot-*.tmp` file in `output_path.parent`.
-3. Runs `PRAGMA integrity_check` and Schema v3 verification under the `timeout_sec` deadline.
-4. Calls `fsync` on the temporary file, publishes `output_path` atomically via `os.link()`, removes the temporary link, and `fsync`s `output_path.parent`.
+3. Switches **only the copy** to `journal_mode=DELETE` and verifies that SQLite accepted it.
+   The snapshot opens on a read-only volume without WAL sidecars. The live database stays in WAL mode.
+4. Runs `PRAGMA integrity_check` and Schema v3 verification under the `timeout_sec` deadline.
+5. Calls `fsync` on the temporary file, publishes `output_path` atomically via `os.link()`, removes the temporary link, and `fsync`s `output_path.parent`.
 
 Run this command from the repository root to verify live write, online snapshot isolation, and dynamic staleness:
 
@@ -131,7 +133,8 @@ Stage and verify the new file before retiring the old file set:
 2. Copy the snapshot to a staged file in `<db_path>`'s directory, verify it with `open_reader()`, and `fsync` the staged file before touching live files.
 3. Move `<db_path>`, `<db_path>-wal`, and `<db_path>-shm` together into a rollback directory so no old `-wal` or `-shm` sidecar remains at the destination.
 4. Atomically move the verified staged file to `<db_path>` and `fsync` the parent directory. Do not start the service on partial failure.
-5. Start the service processes.
+5. Start the writer first. `open_writer()` re-enables WAL on the writable restored copy.
+   Start Web after that transition, not while a reader could block the mode switch.
 
 ## 3. Schema Ownership and Write Transactions
 

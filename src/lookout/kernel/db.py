@@ -483,7 +483,7 @@ def open_writer(db_path: Path, *, now: int | None = None) -> sqlite3.Connection:
 
 
 def open_reader(db_path: Path) -> sqlite3.Connection:
-    """Open an engine-enforced read-only SQLite connection against an existing WAL database."""
+    """Open a live database or offline snapshot with engine-enforced read-only access."""
     clean_path = _validate_db_path(db_path)
     try:
         conn = _connect_uri(clean_path, "ro", timeout=2.0)
@@ -674,6 +674,10 @@ def backup_database(
                 target.row_factory = sqlite3.Row
                 target.execute("PRAGMA trusted_schema = OFF")
                 source.backup(target, pages=256, progress=check_deadline, sleep=0.01)
+                # The copied WAL header would require sidecars on a read-only restore volume.
+                mode = target.execute("PRAGMA journal_mode = DELETE").fetchone()
+                if mode is None or mode[0] != "delete":
+                    raise StorageError(f"{output_path}: cannot make backup self-contained")
                 target.set_progress_handler(
                     lambda: int(time.monotonic() >= deadline),
                     1000,
