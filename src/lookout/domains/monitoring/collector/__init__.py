@@ -11,7 +11,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -44,6 +44,17 @@ from .http import EvidenceClient
 type Results = dict[tuple[str, str], Finding]
 
 
+@dataclass(frozen=True, slots=True)
+class _Evaluation:
+    findings: Results
+    reason: str | None
+    # GitHub and security share one scan. Independent probes know exactly who was deferred.
+    pending: frozenset[str] | None = None
+
+    def incomplete(self, name: str) -> bool:
+        return self.reason is not None and (self.pending is None or name in self.pending)
+
+
 def _single_package(
     check: str, entry: Entry, fetch: EvidenceClient
 ) -> tuple[Finding, ...]:
@@ -67,7 +78,7 @@ def _by_domain(domain: str, findings: dict[str, Finding]) -> Results:
     return {(n, domain): f for n, f in findings.items()}
 
 
-def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, str | None]:
+def _security(subjects: list[Subject], fetch: EvidenceClient) -> _Evaluation:
     findings: dict[str, Finding] = {}
     reason = None
     try:
@@ -79,7 +90,7 @@ def _security(subjects: list[Subject], fetch: EvidenceClient) -> tuple[Results, 
         reason = str(exc)
         if not isinstance(exc, ProbeDeferred):
             fetch.remaining = 0  # A real budget stop allows only cached KEV evidence.
-    return _by_domain("security", advisory.prioritize(findings, fetch)), reason
+    return _Evaluation(_by_domain("security", advisory.prioritize(findings, fetch)), reason)
 
 
 def _order_registry(
@@ -108,12 +119,12 @@ def _evaluate(
     selected: frozenset[str],
     fetch: EvidenceClient,
     repo: str,
-) -> tuple[Results, str | None]:
+) -> _Evaluation:
     names = selected or frozenset(inventory.entries)
     if check == "github":
         enabled = frozenset(n for n in names if check not in inventory.entries[n].subject.disabled)
         links, reason = github.check(repo, enabled, fetch) if enabled else ({}, None)
-        return _by_domain(check, links), reason
+        return _Evaluation(_by_domain(check, links), reason)
 
     usable = [e.subject for e in inventory.entries.values() if e.subject.version]
     subjects = [s for s in usable if s.name in names]
@@ -133,8 +144,9 @@ def _evaluate(
 def _independent(
     subjects: list[Subject], fetch: EvidenceClient,
     assess: Callable[[Subject], Iterable[Finding]],
-) -> tuple[Results, str | None]:
+) -> _Evaluation:
     results: Results = {}
+    incomplete: set[str] = set()
     reason = None
     for s in subjects:
         try:
@@ -142,10 +154,11 @@ def _independent(
                 results[s.name, finding.domain] = finding
         except BudgetReached as exc:
             # One cold key must not starve warm packages later in the stream.
+            incomplete.add(s.name)
             reason = reason or str(exc)
             if not isinstance(exc, ProbeDeferred):
                 fetch.remaining = 0
-    return results, reason
+    return _Evaluation(results, reason, frozenset(incomplete))
 
 
 def _anchors(entry: Entry, domain: str) -> dict[str, str | None]:
@@ -345,19 +358,19 @@ def _writes(
     inv: Inventory,
     check: str,
     selected: frozenset[str],
-    results: Results,
+    evaluation: _Evaluation,
     now: int,
     client: EvidenceClient,
-    partial: bool,
 ) -> tuple[list[ObservationWrite], set[str]]:
     previous = _previous(conn, inv.stream_id, SCOPES[check], selected)
     deferred: set[str] = set()
     writes: list[ObservationWrite] = []
     for name in sorted(selected or inv.entries):
         entry = inv.entries[name]
+        partial = evaluation.incomplete(name)
         for domain in _owned(check, entry):
             prior = previous.get((name, domain))
-            result = results.get((name, domain))
+            result = evaluation.findings.get((name, domain))
             if result:
                 if partial and domain == "github" and _loses_links(prior, result):
                     deferred.add(name)
@@ -437,18 +450,15 @@ def run_checks(
     sid = inventory.stream_id
     repo = catalog.streams[sid].git_repo_url
     now = client.now
-    results: Results = {}
     writes: list[ObservationWrite] = []
     deferred: set[str] = set()
-    reason = None
     try:
-        results, reason = _evaluate(check, inventory, selected, client, repo)
-        writes, deferred = _writes(
-            conn, inventory, check, selected, results, now, client, reason is not None
-        )
+        evaluation = _evaluate(check, inventory, selected, client, repo)
+        writes, deferred = _writes(conn, inventory, check, selected, evaluation, now, client)
     except (BudgetReached, FetchError) as exc:
-        # Keep bounded warm-up work. An interrupted scan proves no negative findings.
-        reason = str(exc)
+        # No complete evaluation: publish cache progress only.
+        evaluation = _Evaluation({}, str(exc))
+    results, reason = evaluation.findings, evaluation.reason
     if writes or client.writes:
         revision = _publication_revision(conn, inventory, catalog, check, selected, now)
         with publish or nullcontext(conn) as writer:

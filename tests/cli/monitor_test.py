@@ -1116,6 +1116,62 @@ def test_landed_candidate_retires_even_during_a_partial_poll(
         assert (row["active"], row["stale"], row["not_applicable"]) == (0, 0, 1)
 
 
+def test_removed_track_retires_each_owned_check_despite_unrelated_cold_keys(
+    tmp_path: Path, fixture_catalog_dir: Path,
+) -> None:
+    cfg = copytree(fixture_catalog_dir, tmp_path / "cfg")
+    with (cfg / "versions.toml").open("a", encoding="utf-8") as file:
+        for name in ("demo", "cold"):
+            file.write(
+                f'\n{name} = {{source="go_proxy", '
+                f'url="https://proxy.golang.org/example.org/{name}/@latest"}}\n'
+            )
+    packages: dict[str, str] = dict.fromkeys(("demo", "cold", _NAMES[0]), "1.0.0")
+    db, _ = _publish(tmp_path, cfg, packages)
+    cat = CatalogManager(cfg).current
+    now = int(time.time())
+
+    def serve(req: httpx2.Request) -> httpx2.Response:
+        module, suffix = req.url.path.strip("/").split("/@v/")
+        body = b"v1.0.0" if suffix == "list" else f"module {module}\ngo 1.22".encode()
+        return httpx2.Response(200, stream=httpx2.ByteStream(body))
+
+    with (
+        closing(open_writer(db)) as conn,
+        httpx2.Client(transport=httpx2.MockTransport(serve)) as http,
+    ):
+        def poll(scope: str, budget: int) -> int:
+            result = run_checks(
+                conn, load_inventory(conn, cat, "creek", now), cat, scope,
+                frozenset({"demo", "cold"}) if budget else frozenset(),
+                EvidenceClient(conn, http, now, budget, 10),
+            )
+            if not budget:
+                assert result["interrupted"] and not result["requests"]
+            return int(result["observations_written"])
+
+        assert poll("ecosystems", 5) == 4
+        now += 6 * 3600  # Both Go lists expire. Only demo loses its track.
+        overlay = tmp_path / "remove.toml"
+        overlay.write_text("[versions]\ndemo = false\n", encoding="utf-8")
+        cat = CatalogManager(cfg, overlay).current
+        sync_catalog_streams(conn, cat)
+        commit_package_batch(
+            conn, now=now,
+            observations=[_spec(n, v, now) for n, v in packages.items()],
+            publication=SpecInventory("creek", cat, _HEAD, _HEAD, frozenset(packages)),
+        )
+
+        # No Go identity remains. The two checks now have different owners.
+        for scope, domain in (("ecosystems", "ecosystem_requires"), ("registry", "yanked")):
+            assert poll(scope, 0) == 1 and poll(scope, 0) == 0
+            rows = conn.execute(
+                "SELECT json_extract(fact_json, '$.project'), check_state "
+                "FROM observations WHERE domain=?", (domain,),
+            )
+            assert dict(rows) == {"example.org/demo": "not_applicable", "example.org/cold": "ok"}
+
+
 def test_license_prioritizes_the_first_missing_release_not_a_retrying_crate(
     tmp_path: Path, fixture_catalog_dir: Path,
 ) -> None:

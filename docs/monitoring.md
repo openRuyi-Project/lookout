@@ -209,8 +209,9 @@ historical at read time; it does not overwrite that evidence, renew its
 deadline or disable GitHub. Completed work can publish on exit 1:
 
 * Registry, license, ecosystem and EOL checks retain completed packages.
-  After a budget stop they continue with cached responses only. A skipped
-  check is not a negative observation.
+  After a budget stop they continue with cached responses only. A deferred
+  package cannot prevent retirement of a different package's removed binding.
+  A missing result for the deferred probe is not a negative observation.
 
 * Ecosystem checks alternate Go and CPAN packages, preserving impact order
   within each queue. The first queue alternates every ten minutes. One package
