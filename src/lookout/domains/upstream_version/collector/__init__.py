@@ -9,6 +9,7 @@
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import batched
 from typing import Final
@@ -646,6 +647,60 @@ def _evaluate_stream(
     )
 
 
+def _publish_revision(
+    writer: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    targets: tuple[str, ...],
+    revision: int,
+    catalog_digest: str,
+    plans: Mapping[str, list[_Plan]],
+    tracks: Mapping[str, VersionTrack],
+    cached: Mapping[str, _Slot],
+    ts: int,
+) -> int:
+    current = read_meta_state(writer)
+    if current.revision == revision:
+        return revision
+    if (
+        current.catalog_digest != catalog_digest
+        or {sid: _plans(writer, catalog, sid, ts) for sid in targets} != plans
+        or _cached_tracks(writer, tracks) != cached
+    ):
+        raise StalePublicationError("upstream_version inputs changed during collection; rerun")
+    return current.revision
+
+
+def _commit_versions(
+    conn: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    targets: tuple[str, ...],
+    revision: int,
+    catalog_digest: str,
+    plans: Mapping[str, list[_Plan]],
+    tracks: Mapping[str, VersionTrack],
+    cached: Mapping[str, _Slot],
+    writes: Sequence[ObservationWrite],
+    probed: Mapping[str, UpstreamEvidenceWrite],
+    ts: int,
+    publish: AbstractContextManager[sqlite3.Connection] | None,
+) -> ProjectionCommitResult:
+    with publish or nullcontext(conn) as writer:
+        pub_rev = (
+            _publish_revision(
+                writer, catalog, targets, revision, catalog_digest, plans, tracks, cached, ts
+            )
+            if publish is not None
+            else revision
+        )
+        return commit_package_batch(
+            writer,
+            observations=writes,
+            upstream_evidence=tuple(probed.values()),
+            publication=VersionPoll(pub_rev, frozenset(sid for sid in targets if plans[sid])),
+            now=ts,
+        )
+
+
 def collect_upstream_versions(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
@@ -655,16 +710,18 @@ def collect_upstream_versions(
     github_token: SecretToken | None = None,
     schedule: VersionScheduleConfig = _DEFAULT_SCHEDULE,
     now: int | None = None,
+    publish: AbstractContextManager[sqlite3.Connection] | None = None,
 ) -> dict[str, VersionCollectionSummary]:
     """Share each probe across the selected streams, not the package verdicts."""
     targets = tuple(catalog.streams if stream_ids is None else dict.fromkeys(stream_ids))
     ts = now_sec(now)
     try:
         with read_tx(conn):
-            revision = read_meta_state(conn).revision
+            meta = read_meta_state(conn)
             plans = {sid: _plans(conn, catalog, sid, ts) for sid in targets}
             tracks = {t.track_id: t for group in plans.values() for p in group for t in p.tracks}
             slots = _cached_tracks(conn, tracks)
+            initial_cached = dict(slots) if publish is not None else {}
             _borrow_indexes(conn, tracks, slots, schedule, ts)
         probed = _probe_due(tracks, slots, runner, catalog, github_token, schedule, ts)
 
@@ -675,12 +732,19 @@ def collect_upstream_versions(
         }
         if writes or probed:
             # A single-writer pass publishes shared evidence and all consumers together.
-            result = commit_package_batch(
+            result = _commit_versions(
                 conn,
-                observations=writes,
-                upstream_evidence=tuple(probed.values()),
-                publication=VersionPoll(revision, frozenset(sid for sid in targets if plans[sid])),
-                now=ts,
+                catalog,
+                targets,
+                meta.revision,
+                meta.catalog_digest,
+                plans,
+                tracks,
+                initial_cached,
+                writes,
+                probed,
+                ts,
+                publish,
             )
             for sid in {w.stream_id for w in writes}:
                 reports[sid] = replace(reports[sid], commit_result=result)

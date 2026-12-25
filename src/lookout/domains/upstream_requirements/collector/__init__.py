@@ -10,7 +10,7 @@ import hashlib
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import batched
 from typing import TYPE_CHECKING, Final
@@ -610,6 +610,46 @@ def _collect_needed_releases(
     return needed
 
 
+def _load_contexts(
+    conn: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    targets: tuple[str, ...],
+    ts: int,
+) -> dict[str, _StreamContext]:
+    contexts: dict[str, _StreamContext] = {}
+    for sid in targets:
+        stream = catalog.streams.get(sid)
+        if stream is None:
+            raise UpstreamRequirementsCollectError(f"unknown stream_id {sid!r} in catalog")
+        ctx = _load_stream_context(conn, catalog, stream, ts)
+        if ctx is not None:
+            contexts[sid] = ctx
+    return contexts
+
+
+def _publish_revision(
+    writer: sqlite3.Connection,
+    catalog: ResolvedCatalog,
+    targets: tuple[str, ...],
+    revision: int,
+    catalog_digest: str,
+    contexts: Mapping[str, _StreamContext],
+    needed: Mapping[str, tuple[str, str]],
+    cached: Mapping[str, _ReleaseSlot],
+    ts: int,
+) -> int:
+    current = read_meta_state(writer)
+    if current.revision == revision:
+        return revision
+    if (
+        current.catalog_digest != catalog_digest
+        or _load_contexts(writer, catalog, targets, ts) != contexts
+        or _cached_releases(writer, needed) != cached
+    ):
+        raise StalePublicationError("upstream_requirements inputs changed during collection; rerun")
+    return current.revision
+
+
 def collect_upstream_requirements(
     conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
@@ -618,23 +658,18 @@ def collect_upstream_requirements(
     stream_ids: Sequence[str] | None = None,
     schedule: UpstreamRequirementsScheduleConfig = _DEFAULT_SCHEDULE,
     now: int | None = None,
+    publish: AbstractContextManager[sqlite3.Connection] | None = None,
 ) -> dict[str, UpstreamRequirementsCollectionSummary]:
     """Share exact-release PyPI fetches across streams and evaluate per-target upgrade impact."""
     targets = tuple(catalog.streams if stream_ids is None else dict.fromkeys(stream_ids))
     ts = now_sec(now)
     try:
         with read_tx(conn):
-            revision = read_meta_state(conn).revision
-            contexts: dict[str, _StreamContext] = {}
-            for sid in targets:
-                stream = catalog.streams.get(sid)
-                if stream is None:
-                    raise UpstreamRequirementsCollectError(f"unknown stream_id {sid!r} in catalog")
-                ctx = _load_stream_context(conn, catalog, stream, ts)
-                if ctx is not None:
-                    contexts[sid] = ctx
+            meta = read_meta_state(conn)
+            contexts = _load_contexts(conn, catalog, targets, ts)
             needed = _collect_needed_releases(contexts)
             slots = _cached_releases(conn, needed)
+            initial_cached = dict(slots) if publish is not None else {}
 
         fetched = _fetch_due_releases(needed, slots, client, schedule, ts)
         writes: list[ObservationWrite] = []
@@ -647,13 +682,29 @@ def collect_upstream_requirements(
             for sid in targets
         }
         if writes or fetched:
-            result = commit_package_batch(
-                conn,
-                observations=writes,
-                upstream_evidence=tuple(fetched.values()),
-                publication=UpstreamRequirementsPoll(revision, frozenset(contexts)),
-                now=ts,
-            )
+            with publish or nullcontext(conn) as writer:
+                pub_rev = (
+                    _publish_revision(
+                        writer,
+                        catalog,
+                        targets,
+                        meta.revision,
+                        meta.catalog_digest,
+                        contexts,
+                        needed,
+                        initial_cached,
+                        ts,
+                    )
+                    if publish is not None
+                    else meta.revision
+                )
+                result = commit_package_batch(
+                    writer,
+                    observations=writes,
+                    upstream_evidence=tuple(fetched.values()),
+                    publication=UpstreamRequirementsPoll(pub_rev, frozenset(contexts)),
+                    now=ts,
+                )
             for sid in {w.stream_id for w in writes}:
                 reports[sid] = replace(reports[sid], commit_result=result)
         return reports

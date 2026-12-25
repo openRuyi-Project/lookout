@@ -207,22 +207,25 @@ def _collect_obs(
 
 
 def _attach_upstream_versions(
-    writer: sqlite3.Connection,
+    conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
     reports: Sequence[StreamCollectReport],
     version_runner_factory: Callable[[], TrackRunner],
     github_token: SecretToken | None,
+    *,
+    publish: AbstractContextManager[sqlite3.Connection] | None = None,
 ) -> tuple[StreamCollectReport, ...]:
     authorized = [r.stream_id for r in reports if r.upstream_version_error is None]
     if not authorized:
         return tuple(reports)
     try:
         summaries = collect_upstream_versions(
-            writer,
+            conn,
             catalog,
             version_runner_factory(),
             stream_ids=authorized,
             github_token=github_token,
+            publish=publish,
         )
     except VersionCollectError as err:
         err_text = str(err)
@@ -266,15 +269,19 @@ def _attach_requires(
 
 
 def _attach_upstream_requirements(
-    writer: sqlite3.Connection,
+    conn: sqlite3.Connection,
     catalog: ResolvedCatalog,
     reports: Sequence[StreamCollectReport],
+    *,
+    publish: AbstractContextManager[sqlite3.Connection] | None = None,
 ) -> tuple[StreamCollectReport, ...]:
     authorized = [r.stream_id for r in reports if r.upstream_requirements_error is None]
     if not authorized:
         return tuple(reports)
     try:
-        summaries = collect_upstream_requirements(writer, catalog, stream_ids=authorized)
+        summaries = collect_upstream_requirements(
+            conn, catalog, stream_ids=authorized, publish=publish
+        )
     except UpstreamRequirementsCollectError as err:
         err_text = str(err)
         return tuple(
@@ -334,6 +341,66 @@ def collection_writer(
             yield writer
 
 
+def _collect_full(
+    db: Path,
+    data_dir: Path,
+    catalog: ResolvedCatalog,
+    targets: tuple[StreamConfig, ...],
+    github_token: SecretToken | None,
+    sandbox_factory: Callable[[], AbstractContextManager[SandboxPool]],
+    obs_client_factory: Callable[[str], AbstractContextManager[ObsTransport]],
+    version_runner_factory: Callable[[], TrackRunner],
+) -> CollectRunReport:
+    from lookout.domains.monitoring.kev import KEV_KEY
+
+    db.resolve().parent.mkdir(parents=True, exist_ok=True)
+    # Serialize full passes without blocking minute OBS ticks or monitors during upstream probes.
+    with exclusive_run(db, "collect-pipeline", wait=True):
+        drained = 0
+        with collection_writer(db, catalog, targets, status_only=False) as writer:
+            sync_catalog_streams(writer, catalog)
+            with sandbox_factory() as sandbox:
+                reports = tuple(
+                    _collect_spec(writer, catalog, stream, data_dir, sandbox)
+                    for stream in targets
+                )
+            reports = tuple(
+                _collect_obs(writer, catalog, r, obs_client_factory, status_only=False)
+                for r in reports
+            )
+            if any(r.requires_error is None for r in reports):
+                drained = drain_pending_requires(writer)
+                reports = _attach_requires(writer, catalog, reports)
+
+        with closing(open_reader(db)) as reader:
+            reports = _attach_upstream_versions(
+                reader,
+                catalog,
+                reports,
+                version_runner_factory,
+                github_token,
+                publish=collection_writer(db, catalog, (), status_only=False),
+            )
+            reports = _attach_upstream_requirements(
+                reader,
+                catalog,
+                reports,
+                publish=collection_writer(db, catalog, (), status_only=False),
+            )
+
+        with collection_writer(db, catalog, (), status_only=False) as writer:
+            # The KEV bulletin reads even an empty failed key to distinguish missing from failed.
+            prune_failed_http_keys(writer, keep=KEV_KEY)
+            meta = read_meta_state(writer)
+
+    return CollectRunReport(
+        revision=meta.revision,
+        catalog_digest=meta.catalog_digest,
+        drained_dirty_packages=drained,
+        streams=reports,
+    )
+
+
 def collect_once(
     manager: CatalogManager,
     *,
@@ -347,42 +414,32 @@ def collect_once(
     catalog = manager.current
     settings = manager.settings
     targets = select_target_streams(catalog, streams)
-
-    with collection_writer(
-        settings.db_path, catalog, targets, status_only=obs_status_only
-    ) as writer:
-        if obs_status_only:
-            reports = tuple(StreamCollectReport(t.stream_id) for t in targets)
-        else:
-            sync_catalog_streams(writer, catalog)
-            with sandbox_factory() as sandbox:
-                reports = tuple(
-                    _collect_spec(writer, catalog, stream, settings.data_dir, sandbox)
-                    for stream in targets
-                )
-        reports = tuple(
-            _collect_obs(writer, catalog, r, obs_client_factory, status_only=obs_status_only)
-            for r in reports
+    if not obs_status_only:
+        return _collect_full(
+            settings.db_path,
+            settings.data_dir,
+            catalog,
+            targets,
+            settings.github_token,
+            sandbox_factory,
+            obs_client_factory,
+            version_runner_factory,
         )
-        drained = 0
-        if not obs_status_only:
-            from lookout.domains.monitoring.kev import KEV_KEY
 
-            reports = _attach_upstream_versions(
-                writer, catalog, reports, version_runner_factory, settings.github_token
+    with collection_writer(settings.db_path, catalog, targets, status_only=True) as writer:
+        reports = tuple(
+            _collect_obs(
+                writer, catalog, StreamCollectReport(t.stream_id), obs_client_factory,
+                status_only=True,
             )
-            if any(r.requires_error is None for r in reports):
-                drained = drain_pending_requires(writer)
-                reports = _attach_requires(writer, catalog, reports)
-            reports = _attach_upstream_requirements(writer, catalog, reports)
-            # The KEV bulletin reads even an empty failed key to distinguish missing from failed.
-            prune_failed_http_keys(writer, keep=KEV_KEY)
+            for t in targets
+        )
         meta = read_meta_state(writer)
 
     return CollectRunReport(
         revision=meta.revision,
         catalog_digest=meta.catalog_digest,
-        drained_dirty_packages=drained,
+        drained_dirty_packages=0,
         streams=reports,
     )
 

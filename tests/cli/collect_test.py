@@ -7,7 +7,7 @@
 """Contract tests for the `lookout collect` CLI subcommand and stage isolation."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import closing, nullcontext
 from functools import partial
 from pathlib import Path
@@ -70,6 +70,7 @@ class _StubVersionRunner:
         self.versions: dict[str, str] = {"openssl": "3.4.0", "openssl@3.0": "3.0.15"}
         self.fail_all = False
         self.calls: list[tuple[str, ...]] = []
+        self.on_probe: Callable[[], None] | None = None
 
     def probe_tracks(
         self,
@@ -80,6 +81,8 @@ class _StubVersionRunner:
     ) -> dict[str, TrackProbeOutcome]:
         del track_options, github_token
         self.calls.append(tuple(tracks))
+        if self.on_probe is not None:
+            self.on_probe()
         if self.fail_all:
             return {tid: TrackProbeOutcome(error="nvchecker HTTP 503") for tid in tracks}
         return {
@@ -434,3 +437,75 @@ def test_same_repo_shares_objects_not_branch_heads(
             "2027": lts,
             "creek": main_head,
         }
+
+
+def test_obs_tick_runs_during_upstream_version_probe_and_both_publish(
+    fixture_catalog_dir: Path,
+    tmp_path: Path,
+    obs: FakeObsServer,
+) -> None:
+    origin = tmp_path / "origin"
+    _seed_origin(origin)
+    db = tmp_path / "concurrent.db"
+    overlay = tmp_path / "overlay.toml"
+    _write_test_overlay(overlay, db_path=db, data_dir=tmp_path / "data", git_origin=origin)
+    manager = CatalogManager(fixture_catalog_dir, overlay)
+
+    tick_reports: list[Any] = []
+    ver_runner = _StubVersionRunner()
+
+    def run_obs_tick() -> None:
+        ver_runner.on_probe = None
+        obs.set_status("rva23", "openssl", "succeeded")
+        tick_reports.append(
+            collect_once(
+                manager, obs_status_only=True, obs_client_factory=lambda _: nullcontext(obs)
+            )
+        )
+
+    ver_runner.on_probe = run_obs_tick
+    full = collect_once(
+        manager,
+        sandbox_factory=_fixture_sandbox,
+        obs_client_factory=lambda _: nullcontext(obs),
+        version_runner_factory=lambda: ver_runner,
+    )
+    assert not full.has_stage_error
+    assert len(tick_reports) == 1 and not tick_reports[0].has_stage_error
+    assert tick_reports[0].streams[0].obs_build.updated_packages == 1
+    ver = full.streams[0].upstream_version
+    assert ver is not None and ver.updated_packages == 1
+    with closing(open_reader(db)) as reader:
+        page = query_packages(reader, stream_id="creek", filters=EMPTY_FILTERS)
+        row = page.items[0]
+        rva23 = reader.execute(
+            "SELECT build_state FROM package_builds WHERE pkg_id = ? AND target_id = 'rva23'",
+            (row.pkg_id,),
+        ).fetchone()[0]
+        assert rva23 == "succeeded"
+        assert row.version_state == "outdated"
+
+    # Mutating version inputs during a probe still aborts stale publication cleanly.
+    ver_runner.versions["openssl"] = "3.5.0"
+
+    def mutate_version_input() -> None:
+        ver_runner.on_probe = None
+        with closing(open_writer(db)) as writer:
+            commit_package_batch(
+                writer,
+                sources=(PackageSourceWrite("creek", "openssl", packaged_version="3.4.0"),),
+            )
+
+    ver_runner.on_probe = mutate_version_input
+    with closing(open_writer(db)) as writer:
+        writer.execute(
+            "UPDATE upstream_evidence SET next_due_at = 0 WHERE domain = 'upstream_version'"
+        )
+    stale = collect_once(
+        manager,
+        sandbox_factory=_fixture_sandbox,
+        obs_client_factory=lambda _: nullcontext(obs),
+        version_runner_factory=lambda: ver_runner,
+    )
+    assert stale.streams[0].upstream_version_error
+    assert "changed during collection" in stale.streams[0].upstream_version_error

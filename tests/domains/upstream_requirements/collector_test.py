@@ -36,6 +36,7 @@ from lookout.domains.rpm_spec.models import (
     encode_spec_fact,
 )
 from lookout.domains.upstream_requirements.collector import (
+    UpstreamRequirementsCollectError,
     UpstreamRequirementsScheduleConfig,
     collect_upstream_requirements,
 )
@@ -53,6 +54,7 @@ from lookout.kernel import (
     PackageSourceWrite,
     SpecInventory,
     commit_package_batch,
+    open_reader,
     open_writer,
     read_meta_state,
     sync_catalog_streams,
@@ -696,3 +698,58 @@ def test_upgrade_history_tracks_comparison_not_auxiliary_rules(
         data = web.get("/api/v1/packages/python-demo").raise_for_status().json()
         assert data["upstream_tracking"]["pending_collection"]
         assert data["upstream_requirements_historical"] is historical
+
+
+def test_publish_tolerates_unrelated_revision_advance_and_rejects_input_drift(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "publish.db"
+    cat = _catalog(dep_packages={"python": "python"})
+    with closing(open_writer(db)) as writer:
+        sync_catalog_streams(writer, cat, now=100)
+        _seed_stream(
+            writer, cat, "creek", python_ver="3.11", torch_ver="2.4", demo_latest=None, head="h"
+        )
+
+    def serve(mutate: ObservationWrite | PackageSourceWrite) -> httpx2.Client:
+        fired = False
+
+        def respond(_request: httpx2.Request) -> httpx2.Response:
+            nonlocal fired
+            if not fired:
+                fired = True
+                with closing(open_writer(db)) as w:
+                    if isinstance(mutate, ObservationWrite):
+                        commit_package_batch(w, observations=(mutate,), now=201)
+                    else:
+                        commit_package_batch(w, sources=(mutate,), now=202)
+            body = b'{"info":{"name":"demo","version":"1.0","requires_python":">=3.9"}}'
+            return httpx2.Response(200, stream=httpx2.ByteStream(body))
+
+        return httpx2.Client(transport=httpx2.MockTransport(respond), trust_env=False)
+
+    obs_write = ObservationWrite.fresh(
+        stream_id="creek", name="python-demo", domain="obs_build", fact_state="succeeded",
+        fact_json="{}", input_fingerprint="obs1", stale_after_sec=300, next_due_at=501,
+    )
+    with closing(open_reader(db)) as reader, serve(obs_write) as client:
+        res = collect_upstream_requirements(
+            reader, cat, client, now=200, publish=closing(open_writer(db))
+        )
+        summary = res["creek"]
+        assert summary.tracked_packages == 1 and summary.fetched_releases == 1
+        assert summary.commit_result is not None
+
+    with closing(open_writer(db)) as writer:
+        writer.execute(
+            "UPDATE upstream_evidence SET next_due_at = 0 WHERE domain = 'upstream_requirements'"
+        )
+    drift = PackageSourceWrite("creek", "python-demo", packaged_version="1.1")
+    with (
+        closing(open_reader(db)) as reader,
+        serve(drift) as client,
+        pytest.raises(UpstreamRequirementsCollectError, match="changed during collection"),
+    ):
+        collect_upstream_requirements(
+            reader, cat, client, now=210, publish=closing(open_writer(db))
+        )

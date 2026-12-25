@@ -148,7 +148,10 @@ systemctl --user daemon-reload
 
 * `lookout-ng-obs.timer` requests a status pass once a minute. It uses web.toml
   without secrets; both overlays must resolve identical business rules. A lock
-  collision skips the tick (75). Run it only alongside a healthy full collector:
+  collision skips the tick (75). Full collection releases the shared write lock
+  during upstream version and PyPI probes so minute OBS ticks and optional
+  monitors continue publishing while upstream probes run. Run it only alongside
+  a healthy full collector:
   a tick cannot renew the 3,600-second project metadata lease. It never drains
   dependency cursors or evaluates SPEC requirements. Stop OBS polling if the
   full collector is paused; backup remains independent.
