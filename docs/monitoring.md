@@ -204,9 +204,9 @@ response. These are not wall-clock guarantees for the entire command.
 Zero requests permits cache reads and **can publish** local decisions. It is
 not a dry run. An interrupted pass retains completed HTTP work. Only a
 local decision (e.g. explicit disablement or a landed upgrade) can retire a
-check without probing it. A missing SPEC lease makes dependent evidence
-historical at read time; it does not overwrite that evidence, renew its
-deadline or disable GitHub. Completed work can publish on exit 1:
+check without probing it. A missing SPEC or comparison lease makes dependent evidence
+historical at read time; it does not overwrite that evidence, shorten or renew its
+remote deadline, or disable GitHub. Completed work can publish on exit 1:
 
 * Registry, license, ecosystem and EOL checks retain completed packages.
   After a budget stop they continue with cached responses only. A deferred

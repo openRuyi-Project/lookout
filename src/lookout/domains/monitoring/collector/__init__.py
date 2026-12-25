@@ -240,11 +240,9 @@ def _observation(
     if not result.providers:
         del fields["providers"]
     payload = json.dumps(fields | anchors, ensure_ascii=False, separators=(",", ":"))
-    # SPEC and local provider leases are checked at read time. A renewal of
-    # either does not change when the remote evidence was last checked.
+    # SPEC, local provider and comparison leases are checked at read time.
+    # Renewing any of them does not change when remote evidence was checked.
     until = deadline
-    if anchors.get("candidate"):
-        until = min(until, entry.candidate_deadline)
     if domain == "eol":
         until = min(until, (now // 86400 + 1) * 86400)
     if (

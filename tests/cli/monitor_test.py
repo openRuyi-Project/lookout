@@ -1085,11 +1085,24 @@ def test_landed_candidate_retires_even_during_a_partial_poll(
                 (domain,),
             ).fetchone())
 
+        expected_expiry = now + (7 * 86400 if name == "go-getopt" else 21600)
         commit_package_batch(conn, observations=[comparison(old)], now=now)
         assert poll(now, 5) >= 1
         check, expiry, payload, _ = stored()
-        assert (check, expiry, json.loads(payload)["candidate"]) == ("ok", now + 60, latest)
+        assert (check, expiry, json.loads(payload)["candidate"]) == ("ok", expected_expiry, latest)
         assert poll(now + 60, 0) == 0  # Candidate lease expiry alone is not an upgrade.
+        with TestClient(create_app(db_path=db, catalog=cat, clock=lambda: now + 60)) as client:
+            rows = client.get("/api/v1/status?stream=creek").raise_for_status().json()["domains"]
+            assert next(r for r in rows if r["domain"] == domain)["stale"] == 0
+            detail = client.get(f"/api/v1/packages/{name}?stream=creek").raise_for_status().json()
+            assert detail["monitoring"][domain]["historical"] is True
+        # Renewing the same comparison does not rewrite remote evidence; read plane revives it.
+        commit_package_batch(conn, observations=[comparison(old)], now=now + 60)
+        assert poll(now + 60, 0) == 0
+        assert stored()[:2] == ("ok", expected_expiry)
+        with TestClient(create_app(db_path=db, catalog=cat, clock=lambda: now + 60)) as client:
+            detail = client.get(f"/api/v1/packages/{name}?stream=creek").raise_for_status().json()
+            assert detail["monitoring"][domain]["historical"] is False
         commit_package_batch(
             conn, now=now + 61,
             sources=[PackageSourceWrite("creek", name, spec_commit=_HEAD, packaged_version=latest)],
