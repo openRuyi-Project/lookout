@@ -12,7 +12,9 @@ Run these checks at the root of the Lookout repository. GitHub Actions uses
 the same two scripts. They have different jobs: source checks catch defects
 quickly; acceptance tests must exercise what will actually ship.
 
-## Pull requests, merge queue and main
+## Pull requests, merge queue and branch pushes
+
+Pushes to `main` and `nextgen` run both checks. Only `main` can produce a release candidate.
 
 1. **Fast** — use Python 3.14 and uv 0.13.14. Install only from the committed
    lock. The project itself comes from this checkout, not an editable install.
